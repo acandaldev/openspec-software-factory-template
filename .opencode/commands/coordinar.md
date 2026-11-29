@@ -8,7 +8,7 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
 ## Reglas de esta sesión (coordinador)
 
-1. **No implementes ni revises aquí.** Delega siempre en `implementer` y `reviewer` con el mismo brief y los mismos gates que `/implementar` y `/revisar`; esta sesión escribe el brief, verifica y encadena.
+1. **No implementes ni revises aquí.** Delega siempre en `implementer` y `reviewer` con el mismo brief y los mismos gates que `/implementar` y `/revisar`; esta sesión escribe el brief, verifica y encadena. No uses `/opsx-apply` para implementar tareas: el cauce es este comando.
 2. **El orden lo da el plan, no la memoria**: `node scripts/docs-sync.mjs --plan <cambio>` y toma, en orden, las tareas con `bloque == <bloque>`, `estado: pendiente` y todas sus `deps` en `hecha`. Si el plan falla (ciclo, dependencia rota), PARA y muestra el error.
 3. **Antes de empezar**: worktree del bloque limpio y al día con `main`; si no lo está, PARA y dilo. No abras un carril nuevo.
 4. **Nivel de cada tarea**: aplica la columna «Ejecución» de `AGENTS.md` § Comandos («Modelo por nivel»). No mezcles niveles en un lote: el modelo lo fija el nivel más alto.

@@ -275,4 +275,44 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
   assert.match(out, /\| `completo` \| 2\/2 \| 1 \| — \| — \| — \| completo \| — \|/);
   assert.match(out, /\| `pendiente` \| 1\/3 \| 2 \| — \| — \| — \| listo \| — \|/);
   assert.match(out, /^COMANDO: \/opsx-archive completo$/m);
+  assert.match(out, /^SECUENCIA completo$/m);
+  assert.match(out, /^\[siguiente\] \/opsx-archive completo$/m);
+});
+
+async function makeEstadoProjectNuevo() {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-estado-nuevo-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await mkdir(path.join(root, "openspec", "changes", "nuevo"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
+  await writeFile(
+    path.join(root, "MEMORY.md"),
+    "# Memoria\n\n| Cambio | Hechas/Total | Estado |\n|---|---|---|\n| `nuevo` | 0/2 | en curso |\n",
+    "utf8",
+  );
+  await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
+  await writeFile(
+    path.join(root, "openspec", "changes", "nuevo", "tasks.md"),
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Pendiente\n- [ ] 1.2 Pendiente\n",
+    "utf8",
+  );
+  spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
+  return root;
+}
+
+test("--estado propone revisar los artefactos antes de coordinar un cambio sin empezar", async () => {
+  const root = await makeEstadoProjectNuevo();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: \/openspec-review nuevo$/m);
+  assert.match(out, /^SECUENCIA nuevo$/m);
+  assert.match(out, /^\[siguiente\] \/openspec-review nuevo$/m);
+  assert.match(out, /^\[pendiente\] \/coordinar nuevo 1$/m);
 });

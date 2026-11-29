@@ -6,7 +6,8 @@
 //
 //   node scripts/docs-sync.mjs           corrige lo que esté desfasado
 //   node scripts/docs-sync.mjs --check   solo valida; falla si algo no cuadra
-//   node scripts/docs-sync.mjs --estado  tabla determinista de estado y siguiente comando
+//   node scripts/docs-sync.mjs --estado  tabla determinista de estado, secuencia de
+//                                        comandos del usuario y siguiente comando
 //
 // Reglas:
 // - Todo .md bajo docs/ lleva frontmatter con `type` (excepto index.md y los
@@ -295,10 +296,38 @@ function planSummary(plan) {
 function rowCommand(row, plan) {
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
   if (row.estado !== "listo") return "—";
+  if (!row.lane && row.done === 0) return `/openspec-review ${row.change}`;
   const next = plan.siguientes[0];
   if (!next) return "—";
   if (next.nivel === "HARD") return `/implementar ${row.change} ${next.id}`;
   return `/coordinar ${row.change} ${next.bloque}`;
+}
+
+// Secuencia de comandos que teclea el usuario, con su estado. Los comandos de
+// git, gates y PR los ejecuta el coordinador y no aparecen aquí.
+function userSequence(row, plan) {
+  const reviewed = Boolean(row.lane) || row.done > 0;
+  const implemented = row.total > 0 && row.done === row.total;
+  const next = plan.siguientes[0];
+  const implementation = next?.nivel === "HARD"
+    ? `/implementar ${row.change} ${next.id}`
+    : `/coordinar ${row.change} ${row.block}`;
+  const steps = [
+    { command: `/openspec-review ${row.change}`, done: reviewed },
+    { command: implementation, done: implemented },
+    { command: `/opsx-verify ${row.change}`, done: false },
+    { command: `/curar ${row.change}`, done: false },
+    { command: `/opsx-archive ${row.change}`, done: false },
+  ];
+  const nextIndex = row.estado === "completo"
+    ? steps.length - 1
+    : row.estado === "listo"
+      ? steps.findIndex((step) => !step.done)
+      : -1;
+  return steps.map((step, index) => ({
+    ...step,
+    status: step.done ? "hecho" : index === nextIndex ? "siguiente" : "pendiente",
+  }));
 }
 
 function formatEstado(rows, command) {
@@ -312,7 +341,11 @@ function formatEstado(rows, command) {
         return `| \`${row.change}\` | ${tasks} | ${row.block} | ${lane} | ${pr} | ${row.ci} | ${row.estado} | ${row.motivo} |`;
       })
     : ["| — | — | — | — | — | — | — | — |"];
-  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}\n`;
+  const sequences = rows.map((row) =>
+    [`SECUENCIA ${row.change}`, ...row.sequence.map((step) => `[${step.status}] ${step.command}`)].join("\n"),
+  );
+  const tail = sequences.length > 0 ? `\n${sequences.join("\n\n")}\n` : "";
+  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}\n${tail}`;
 }
 
 async function buildEstado() {
@@ -366,6 +399,7 @@ async function buildEstado() {
       motivo,
     };
     row.command = rowCommand(row, plan);
+    row.sequence = userSequence(row, plan);
     rows.push(row);
   }
   const command = rows.find((row) => row.command !== "—")?.command ??

@@ -72,7 +72,7 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | Comando | Cuándo | Qué hace |
 |---|---|---|
 | `/opsx-propose` | Antes de código | Crea proposal, spec, design y tasks. |
-| `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija por cambio y siguiente comando. Solo lectura. |
+| `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija por cambio, secuencia de comandos del usuario y siguiente comando. Solo lectura. |
 | `/implementar` | Una tarea | Brief + `implementer`; gates y commit en el worktree del bloque. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
 | `/coordinar` | Bloque | Encadena las tareas listas y para en las paradas. |
