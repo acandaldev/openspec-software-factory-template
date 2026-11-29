@@ -248,6 +248,7 @@ Necesitas: nombre del cambio, alcance (IDs de tarea) y la rama del bloque con su
 6. Recorre los **escenarios** de los requisitos ADDED/MODIFIED del alcance uno a uno, no solo los requisitos. Para cada escenario indica: código que lo implementa (`archivo:línea`), test o mutación que lo cubre y resultado. Estado: `CUBIERTO`, `PARCIAL`, `NO CUBIERTO` o `NO VERIFICADO`. Un requisito con varios escenarios no está cubierto si falta uno.
    **Entrega:** si el escenario **o su requisito** dice «entregar/enviar/notificar», la evidencia debe llegar al borde de entrega (`IEmailSender`, pasarela, webhook o bandeja). Un test que solo comprueba la fila de `outbox_messages` es `PARCIAL` o `NO CUBIERTO`, nunca `CUBIERTO`, aunque el escenario concreto solo diga «se encola».
    **Delegado:** si el escenario pertenece a otro cambio y el brief lo cita con cambio/tarea, no lo exijas en este diff: márcalo `CUBIERTO (delegado)` si la referencia es verificable o `NO VERIFICADO` con el cambio/tarea.
+   **Idioma:** un escenario que mencione idioma (`es`, `gl`, `en`, `fr`) se valida en los cuatro locales con el valor formateado real (ICU), no con la etiqueta o la clave.
 7. Revisa los principios que declare `openspec/config.yaml`.
 8. Busca específicamente: secretos, migraciones ya aplicadas editadas, tests borrados o debilitados, excepciones silenciadas y cambios fuera de alcance.
 

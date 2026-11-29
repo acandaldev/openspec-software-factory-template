@@ -55,6 +55,7 @@ Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda ev
 - Haz commit de `docs(harness): registra <resumen>` con las filas. Si la tanda se propagó al sitio, empuja también este commit de origen en la misma tanda (si no, quedan dos verdades); si no se propagó, se queda local salvo que el usuario pida empujar.
 - No edites `MEMORY.md` a mano.
 - **Tandas**: cada tanda se aprueba, se aplica, se valida y se commitea antes de empezar la siguiente; nunca dos tandas sin aprobación entre medias. Si el usuario para a mitad, no apliques las filas restantes: lístalas en la salida como pendientes, con su evidencia y el motivo por el que no entraron.
+- El commit de archivo solo registra filas ya aprobadas o el «no hay nada que curar»; el coordinador no sustituye a `/curar`.
 
 ## 6. Paradas
 
@@ -63,6 +64,7 @@ Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda ev
 - La causa es un bug de producto, no del harness: deriva a triaje (`Ahora`, `Bloque`, `Después`, `Fuera`).
 - La decisión cambia el alcance o el contrato: pide al usuario antes de tocar nada.
 - El usuario no aprueba la tanda o para a mitad: no insistas; deja las filas restantes como pendientes con su evidencia.
+- El cambio ya está archivado: `openspec/changes/<cambio>/tasks.md` no existe; usa `--semana` o para.
 
 ## Salida
 
