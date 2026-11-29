@@ -303,8 +303,12 @@ function rowCommand(row, plan) {
   return `/coordinar ${row.change} ${next.bloque}`;
 }
 
-// Secuencia de comandos que teclea el usuario, con su estado. Los comandos de
-// git, gates y PR los ejecuta el coordinador y no aparecen aquí.
+// Secuencia de comandos que teclea el usuario, con su estado. Solo lista pasos
+// con traza legible: revisión, implementación y archivo. La verificación
+// (`/opsx-verify`) es advisory y la cubren la revisión y los gates del cierre
+// de bloque más el CI de la PR; la curación se registra en el commit de archivo
+// (fila de harness.md o «no hay nada que curar»). Los comandos de git, gates y
+// PR los ejecuta el coordinador y no aparecen aquí.
 function userSequence(row, plan) {
   const reviewed = Boolean(row.lane) || row.done > 0;
   const implemented = row.total > 0 && row.done === row.total;
@@ -315,8 +319,6 @@ function userSequence(row, plan) {
   const steps = [
     { command: `/openspec-review ${row.change}`, done: reviewed },
     { command: implementation, done: implemented },
-    { command: `/opsx-verify ${row.change}`, done: false },
-    { command: `/curar ${row.change}`, done: false },
     { command: `/opsx-archive ${row.change}`, done: false },
   ];
   const nextIndex = row.estado === "completo"

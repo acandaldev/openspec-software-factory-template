@@ -277,6 +277,8 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
   assert.match(out, /^COMANDO: \/opsx-archive completo$/m);
   assert.match(out, /^SECUENCIA completo$/m);
   assert.match(out, /^\[siguiente\] \/opsx-archive completo$/m);
+  assert.ok(!out.includes("/opsx-verify"), "verify no deja traza y no debe aparecer");
+  assert.ok(!out.includes("/curar"), "curar se registra en el commit de archivo y no debe aparecer");
 });
 
 async function makeEstadoProjectNuevo() {
