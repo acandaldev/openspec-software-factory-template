@@ -7,7 +7,8 @@
 //   node scripts/docs-sync.mjs           corrige lo que esté desfasado
 //   node scripts/docs-sync.mjs --check   solo valida; falla si algo no cuadra
 //   node scripts/docs-sync.mjs --estado  tabla determinista de estado, secuencia de
-//                                        comandos del usuario y siguiente comando
+//                                        comandos del usuario y siguiente comando;
+//                                        `--estado --historial` añade los archivados
 //
 // Reglas:
 // - Todo .md bajo docs/ lleva frontmatter con `type` (excepto index.md y los
@@ -332,7 +333,45 @@ function userSequence(row, plan) {
   }));
 }
 
-function formatEstado(rows, command) {
+async function archivedChangeNames() {
+  const entries = await readdir(path.join(CHANGES, "archive"), { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+}
+
+// Filas de los cambios ya archivados: solo tareas y bloque, sin carril, PR ni
+// secuencia. Se añaden al final con `--estado --historial`.
+async function archivedRows() {
+  const names = await archivedChangeNames();
+  const rows = [];
+  for (const change of names) {
+    const raw = await readFile(path.join(CHANGES, "archive", change, "tasks.md"), "utf8").catch(() => null);
+    if (raw === null) continue;
+    const { done, total, block } = planSummary(parseTaskPlan(raw, change));
+    rows.push({
+      change,
+      done,
+      total,
+      block,
+      lane: null,
+      pr: null,
+      prUnknown: false,
+      ci: "—",
+      estado: "archivado",
+      motivo: "—",
+    });
+  }
+  return rows;
+}
+
+function archivedHint(names) {
+  if (names.length === 0) return null;
+  return `ARCHIVADOS: ${names.length} (último: ${names[names.length - 1]}) — usa --historial para verlos`;
+}
+
+function formatEstado(rows, command, hint = null) {
   const header = "| CAMBIO | TAREAS | BLOQUE | CARRIL | PR | CI | ESTADO | MOTIVO |";
   const separator = "|---|---|---|---|---|---|---|---|";
   const body = rows.length > 0
@@ -343,14 +382,17 @@ function formatEstado(rows, command) {
         return `| \`${row.change}\` | ${tasks} | ${row.block} | ${lane} | ${pr} | ${row.ci} | ${row.estado} | ${row.motivo} |`;
       })
     : ["| — | — | — | — | — | — | — | — |"];
-  const sequences = rows.map((row) =>
-    [`SECUENCIA ${row.change}`, ...row.sequence.map((step) => `[${step.status}] ${step.command}`)].join("\n"),
-  );
-  const tail = sequences.length > 0 ? `\n${sequences.join("\n\n")}\n` : "";
-  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}\n${tail}`;
+  const sequences = rows
+    .filter((row) => Array.isArray(row.sequence) && row.sequence.length > 0)
+    .map((row) =>
+      [`SECUENCIA ${row.change}`, ...row.sequence.map((step) => `[${step.status}] ${step.command}`)].join("\n"),
+    );
+  const hintLine = hint ? `\n${hint}` : "";
+  const sequenceBlock = sequences.length > 0 ? `\n\n${sequences.join("\n\n")}\n` : "\n";
+  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}${hintLine}${sequenceBlock}`;
 }
 
-async function buildEstado() {
+async function buildEstado(historico = false) {
   const entries = await readdir(CHANGES, { withFileTypes: true });
   const memory = await readFile(MEMORY, "utf8").catch(() => "");
   const order = memoryOrder(memory);
@@ -406,13 +448,17 @@ async function buildEstado() {
   }
   const command = rows.find((row) => row.command !== "—")?.command ??
     (rows.length === 0 ? '/opsx-propose "<descripción>"' : "—");
-  return { rows, command };
+  const archivedNames = await archivedChangeNames();
+  const hint = historico ? null : archivedHint(archivedNames);
+  if (historico) rows.push(...await archivedRows());
+  return { rows, command, hint };
 }
 
 const estadoFlag = process.argv.indexOf("--estado");
+const historicoFlag = process.argv.includes("--historial");
 if (estadoFlag !== -1) {
-  const { rows, command } = await buildEstado();
-  process.stdout.write(formatEstado(rows, command), () => process.exit(0));
+  const { rows, command, hint } = await buildEstado(historicoFlag);
+  process.stdout.write(formatEstado(rows, command, hint), () => process.exit(0));
 }
 
 const planFlag = process.argv.indexOf("--plan");

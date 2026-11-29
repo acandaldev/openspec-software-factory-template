@@ -256,6 +256,12 @@ async function makeEstadoProject() {
     "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n\n## 2. B\n\n- [ ] 2.1 Pendiente\n- [ ] 2.2 Pendiente\n",
     "utf8",
   );
+  await mkdir(path.join(root, "openspec", "changes", "archive", "2026-11-01-viejo"), { recursive: true });
+  await writeFile(
+    path.join(root, "openspec", "changes", "archive", "2026-11-01-viejo", "tasks.md"),
+    "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n",
+    "utf8",
+  );
   spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
   return root;
 }
@@ -279,6 +285,32 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
   assert.match(out, /^\[siguiente\] \/opsx-archive completo$/m);
   assert.ok(!out.includes("/opsx-verify"), "verify no deja traza y no debe aparecer");
   assert.ok(!out.includes("/curar"), "curar se registra en el commit de archivo y no debe aparecer");
+});
+
+test("--estado resume los archivados y --historial los pinta", async () => {
+  const root = await makeEstadoProject();
+  const estado = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(estado.status, 0, estado.stderr);
+  assert.match(
+    estado.stdout,
+    /^ARCHIVADOS: 1 \(último: 2026-11-01-viejo\) — usa --historial para verlos$/m,
+  );
+
+  const historial = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado", "--historial"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(historial.status, 0, historial.stderr);
+  assert.match(
+    historial.stdout,
+    /\| `2026-11-01-viejo` \| 2\/2 \| 1 \| — \| — \| — \| archivado \| — \|/,
+  );
+  assert.ok(!historial.stdout.includes("ARCHIVADOS:"));
 });
 
 async function makeEstadoProjectNuevo() {
