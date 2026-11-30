@@ -8,11 +8,13 @@ Argumentos: `$ARGUMENTS`
 
 - `<cambio> [bloque]`: traza de un cambio o de un bloque concreto.
 - `--semana`: barrido opcional de mantenimiento de los últimos 7 días; no sustituye el cierre de bloque o cambio.
+- Sin argumentos: retoma la tanda pendiente anotada en `MEMORY.md` § Pendiente.
 
 ## 1. Alcance
 
 - La cadencia la fija `AGENTS.md` § Comandos; este comando no la redefine.
 - Si es `--semana`, usa `git log --since="7 days ago"` y revisa `MEMORY.md` § Pendiente; si no hay traza, para.
+- Sin argumentos, lee la línea `**Curación**` de `MEMORY.md` § Pendiente y trabaja con la evidencia de la tanda anterior; no rebarre la semana.
 - Si es `<cambio> [bloque]`, lee solo `openspec/changes/<cambio>/tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero. Usa el rango de commits del bloque o del cambio; si está en un worktree, usa su ruta.
 - No leas código de producción salvo que la traza lo exija. El curador trabaja con evidencia, no con el diff completo.
 
@@ -53,7 +55,8 @@ Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda ev
 - Añade las filas aprobadas al final de `docs/harness.md` §2, sin reordenar las existentes.
 - Ejecuta `node scripts/docs-sync.mjs --check`; si falla, corrige solo lo que haya introducido el curador.
 - Haz commit de `docs(harness): registra <resumen>` con las filas. Si la tanda se propagó al sitio, empuja también este commit de origen en la misma tanda (si no, quedan dos verdades); si no se propagó, se queda local salvo que el usuario pida empujar.
-- No edites `MEMORY.md` a mano.
+- No edites `MEMORY.md` salvo la línea `**Curación**` de § Pendiente: escríbela al dejar filas pendientes y retírala al aplicarlas o rechazarlas.
+- Al terminar una tanda con filas pendientes, anota en `MEMORY.md` § Pendiente la línea `- **Curación**: N filas pendientes (<resumen>); ejecuta /curar.`
 - **Tandas**: cada tanda se aprueba, se aplica, se valida y se commitea antes de empezar la siguiente; nunca dos tandas sin aprobación entre medias. Si el usuario para a mitad, no apliques las filas restantes: lístalas en la salida como pendientes, con su evidencia y el motivo por el que no entraron.
 - El commit de archivo solo registra filas ya aprobadas o el «no hay nada que curar»; el coordinador no sustituye a `/curar`.
 
@@ -65,6 +68,7 @@ Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda ev
 - La decisión cambia el alcance o el contrato: pide al usuario antes de tocar nada.
 - El usuario no aprueba la tanda o para a mitad: no insistas; deja las filas restantes como pendientes con su evidencia.
 - El cambio ya está archivado: `openspec/changes/<cambio>/tasks.md` no existe; usa `--semana` o para.
+- Sin argumentos y sin línea `**Curación**`: no hay nada pendiente; para.
 
 ## Salida
 

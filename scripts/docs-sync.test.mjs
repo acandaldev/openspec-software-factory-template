@@ -313,6 +313,38 @@ test("--estado resume los archivados y --historial los pinta", async () => {
   assert.ok(!historial.stdout.includes("ARCHIVADOS:"));
 });
 
+async function makeEstadoProjectSoloCura() {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-estado-cura-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await mkdir(path.join(root, "openspec", "changes"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
+  await writeFile(
+    path.join(root, "MEMORY.md"),
+    "# Memoria\n\n## Pendiente\n\n- **Curación**: 2 filas pendientes (guard, fixtures); ejecuta `/curar`.\n",
+    "utf8",
+  );
+  await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
+  spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
+  return root;
+}
+
+test("--estado recomienda /curar cuando solo hay curación pendiente", async () => {
+  const root = await makeEstadoProjectSoloCura();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^COMANDO: \/curar$/m);
+  assert.match(
+    result.stdout,
+    /^CURACIÓN: 2 filas pendientes \(guard, fixtures\); ejecuta `\/curar`\.$/m,
+  );
+});
+
 async function makeEstadoProjectNuevo() {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-estado-nuevo-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });

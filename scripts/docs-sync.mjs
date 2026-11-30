@@ -366,12 +366,17 @@ async function archivedRows() {
   return rows;
 }
 
+function curationPending(memory) {
+  const match = memory.match(/^\s*[-*]\s+\*\*Curación\*\*:\s*(.+)$/m);
+  return match ? match[1].trim() : null;
+}
+
 function archivedHint(names) {
   if (names.length === 0) return null;
   return `ARCHIVADOS: ${names.length} (último: ${names[names.length - 1]}) — usa --historial para verlos`;
 }
 
-function formatEstado(rows, command, hint = null) {
+function formatEstado(rows, command, hint = null, curation = null) {
   const header = "| CAMBIO | TAREAS | BLOQUE | CARRIL | PR | CI | ESTADO | MOTIVO |";
   const separator = "|---|---|---|---|---|---|---|---|";
   const body = rows.length > 0
@@ -388,8 +393,9 @@ function formatEstado(rows, command, hint = null) {
       [`SECUENCIA ${row.change}`, ...row.sequence.map((step) => `[${step.status}] ${step.command}`)].join("\n"),
     );
   const hintLine = hint ? `\n${hint}` : "";
+  const curationLine = curation ? `\nCURACIÓN: ${curation}` : "";
   const sequenceBlock = sequences.length > 0 ? `\n\n${sequences.join("\n\n")}\n` : "\n";
-  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}${hintLine}${sequenceBlock}`;
+  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}${curationLine}${hintLine}${sequenceBlock}`;
 }
 
 async function buildEstado(historico = false) {
@@ -446,19 +452,22 @@ async function buildEstado(historico = false) {
     row.sequence = userSequence(row, plan);
     rows.push(row);
   }
+  const curation = curationPending(memory);
   const command = rows.find((row) => row.command !== "—")?.command ??
-    (rows.length === 0 ? '/opsx-propose "<descripción>"' : "—");
+    (rows.length === 0
+      ? curation ? "/curar" : '/opsx-propose "<descripción>"'
+      : "—");
   const archivedNames = await archivedChangeNames();
   const hint = historico ? null : archivedHint(archivedNames);
   if (historico) rows.push(...await archivedRows());
-  return { rows, command, hint };
+  return { rows, command, hint, curation };
 }
 
 const estadoFlag = process.argv.indexOf("--estado");
 const historicoFlag = process.argv.includes("--historial");
 if (estadoFlag !== -1) {
-  const { rows, command, hint } = await buildEstado(historicoFlag);
-  process.stdout.write(formatEstado(rows, command, hint), () => process.exit(0));
+  const { rows, command, hint, curation } = await buildEstado(historicoFlag);
+  process.stdout.write(formatEstado(rows, command, hint, curation), () => process.exit(0));
 }
 
 const planFlag = process.argv.indexOf("--plan");
