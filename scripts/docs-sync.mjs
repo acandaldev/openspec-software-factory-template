@@ -458,6 +458,9 @@ async function buildEstado(historico = false) {
   const branches = (gitOutput(["branch", "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
+  const mergedBranches = (gitOutput(["branch", "--merged", "main", "--format=%(refname:short)"]) ?? "")
+    .split("\n")
+    .filter(Boolean);
   const worktrees = worktreePaths();
   const lanes = changes.map((change) => laneFor(change, branches)).filter(Boolean);
   const prs = lanes.length > 0 ? openPullRequests() : [];
@@ -472,6 +475,16 @@ async function buildEstado(historico = false) {
     const next = plan.siguientes[0];
     const blockLane = next ? laneForBlock(change, next.bloque, branches) : null;
     const needsLane = Boolean(next) && !blockLane;
+    let previousBlock = null;
+    let previousBlockUnmerged = false;
+    if (next && next.bloque > 1) {
+      previousBlock = next.bloque - 1;
+      const previousBranch = [
+        `feat/${change}-${previousBlock}`,
+        `paralelo/${change}-${previousBlock}`,
+      ].find((branch) => branches.includes(branch));
+      previousBlockUnmerged = previousBranch !== undefined && !mergedBranches.includes(previousBranch);
+    }
     const pr = pullRequestFor(lane, prs);
     const ci = pr ? ciState(pr.number) : lane && prs === null ? "?" : "—";
     const dirty = laneDirty(lane, worktrees);
@@ -485,6 +498,9 @@ async function buildEstado(historico = false) {
       motivo = "CI en curso";
     } else if (total > 0 && done === total) {
       estado = "completo";
+    } else if (previousBlockUnmerged) {
+      estado = "bloqueado";
+      motivo = `mergea el bloque ${previousBlock}`;
     } else if (plan.siguientes.length === 0) {
       estado = "aparcado";
       motivo = "sin tarea lista";
@@ -504,6 +520,8 @@ async function buildEstado(historico = false) {
       reviewed: Boolean(lane) || done > 0 || review.status === "approved",
       blockLane,
       needsLane,
+      previousBlock,
+      previousBlockUnmerged,
     };
     row.command = rowCommand(row, plan);
     row.reason = commandReason(row, plan);

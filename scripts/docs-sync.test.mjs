@@ -537,3 +537,70 @@ test("los comandos del harness declaran el cierre con --siguiente", async () => 
     assert.match(text, /<!-- cierre:siguiente -->/, `${name} no declara el cierre`);
   }
 });
+
+async function makeEstadoProjectBloque2() {
+  const root = await makeEstadoProjectNuevo();
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [x] 1.1 Hecha",
+    "",
+    "## 2. B",
+    "",
+    "- [ ] 2.1 Pendiente",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |",
+    "",
+  ].join("\n");
+  await writeFile(path.join(root, "openspec", "changes", "nuevo", "tasks.md"), tasks, "utf8");
+  spawnSync("git", ["switch", "-c", "feat/nuevo-1"], { cwd: root, encoding: "utf8" });
+  await writeFile(path.join(root, "rama.txt"), "x\n", "utf8");
+  spawnSync("git", ["add", "rama.txt"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "rama"],
+    { cwd: root, encoding: "utf8" },
+  );
+  spawnSync("git", ["switch", "main"], { cwd: root, encoding: "utf8" });
+  return root;
+}
+
+test("--estado bloquea el bloque siguiente si el carril anterior no está mergeado", async () => {
+  const root = await makeEstadoProjectBloque2();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: —$/m);
+  assert.match(out, /\| `nuevo` \| 1\/2 \| 2 \| .* \| bloqueado \| mergea el bloque 1 \|/);
+  assert.ok(!out.includes("[siguiente]"), "sin bloque anterior mergeado no hay siguiente paso");
+});
+
+test("--estado avanza al bloque siguiente cuando el carril anterior está mergeado", async () => {
+  const root = await makeEstadoProjectBloque2();
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "merge", "--no-ff", "feat/nuevo-1", "-m", "merge"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: \/preparar-carril nuevo 2$/m);
+  assert.match(out, /^\[siguiente\] \/preparar-carril nuevo 2$/m);
+});
