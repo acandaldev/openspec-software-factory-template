@@ -344,7 +344,10 @@ function userSequence(row, plan) {
   const implemented = row.total > 0 && row.done === row.total;
   const next = plan.siguientes[0];
   const laneBlock = next?.bloque ?? row.block;
-  const laneReady = row.estado === "completo" || Boolean(row.blockLane);
+  const laneReady =
+    row.estado === "completo" ||
+    Boolean(row.blockLane) ||
+    (implemented && row.lane !== null);
   const implementation = next?.nivel === "HARD"
     ? `/implementar ${row.change} ${next.id}`
     : `/coordinar ${row.change} ${row.block}`;
@@ -490,6 +493,15 @@ async function buildEstado(historico = false) {
       ].find((branch) => branches.includes(branch));
       previousBlockUnmerged = previousBranch !== undefined && !mergedBranches.includes(previousBranch);
     }
+    // Un cambio con todas las tareas hechas no se archiva hasta que su carril
+    // está en `main`: la PR y el merge son del coordinador, pero el estado no
+    // puede proponer `/opsx-archive` con la rama del bloque sin mergear.
+    let blockUnmerged = false;
+    if (total > 0 && done === total) {
+      const completeLane = [`feat/${change}-${block}`, `paralelo/${change}-${block}`]
+        .find((branch) => branches.includes(branch));
+      blockUnmerged = completeLane !== undefined && !mergedBranches.includes(completeLane);
+    }
     const pr = pullRequestFor(lane, prs);
     const ci = pr ? ciState(pr.number) : lane && prs === null ? "?" : "—";
     const dirty = laneDirty(lane, worktrees);
@@ -502,7 +514,12 @@ async function buildEstado(historico = false) {
       estado = "esperando";
       motivo = "CI en curso";
     } else if (total > 0 && done === total) {
-      estado = "completo";
+      if (blockUnmerged) {
+        estado = "bloqueado";
+        motivo = `mergea el bloque ${block}`;
+      } else {
+        estado = "completo";
+      }
     } else if (previousBlockUnmerged) {
       estado = "bloqueado";
       motivo = `mergea el bloque ${previousBlock}`;

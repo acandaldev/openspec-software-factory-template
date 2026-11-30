@@ -723,3 +723,70 @@ test("--check exige comandos.md en los cambios activos", async () => {
   assert.doesNotMatch(present.stderr, /comandos\.md no existe/);
   assert.doesNotMatch(present.stderr, /no tiene la tabla de comandos/);
 });
+
+async function makeEstadoProjectCompleto() {
+  const root = await makeEstadoProjectNuevo();
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [x] 1.1 Hecha",
+    "- [x] 1.2 Hecha",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |",
+    "",
+  ].join("\n");
+  await writeFile(path.join(root, "openspec", "changes", "nuevo", "tasks.md"), tasks, "utf8");
+  spawnSync("git", ["switch", "-c", "feat/nuevo-1"], { cwd: root, encoding: "utf8" });
+  await writeFile(path.join(root, "rama.txt"), "x\n", "utf8");
+  spawnSync("git", ["add", "rama.txt"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "rama"],
+    { cwd: root, encoding: "utf8" },
+  );
+  spawnSync("git", ["switch", "main"], { cwd: root, encoding: "utf8" });
+  return root;
+}
+
+test("--estado no propone archivar con el carril del cambio sin mergear", async () => {
+  const root = await makeEstadoProjectCompleto();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: —$/m);
+  assert.match(out, /\| bloqueado \| mergea el bloque 1 \|/);
+  assert.match(out, /^\[hecho\] \/preparar-carril nuevo 1$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+  assert.ok(!out.includes("[siguiente]"), "con el carril sin mergear no hay siguiente paso");
+});
+
+test("--estado propone archivar con el carril del cambio mergeado", async () => {
+  const root = await makeEstadoProjectCompleto();
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "merge", "--no-ff", "feat/nuevo-1", "-m", "merge"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: \/opsx-archive nuevo$/m);
+  assert.match(out, /\| completo \| — \|/);
+  assert.match(out, /^\[siguiente\] \/opsx-archive nuevo$/m);
+});
