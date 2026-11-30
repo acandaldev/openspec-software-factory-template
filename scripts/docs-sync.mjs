@@ -225,6 +225,12 @@ function laneFor(change, branches) {
   return lanes[0] ?? null;
 }
 
+/** Carril exacto de un bloque: no confunde el bloque 1 con el 10 ni con otro bloque. */
+function laneForBlock(change, block, branches) {
+  const names = [`feat/${change}-${block}`, `paralelo/${change}-${block}`];
+  return branches.find((branch) => names.includes(branch)) ?? null;
+}
+
 function worktreePaths() {
   const out = gitOutput(["worktree", "list", "--porcelain"]);
   const map = new Map();
@@ -305,6 +311,7 @@ function rowCommand(row, plan) {
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
   if (row.estado !== "listo") return "—";
   if (!row.reviewed) return `/openspec-review ${row.change}`;
+  if (row.needsLane) return `/preparar-carril ${row.change} ${plan.siguientes[0].bloque}`;
   return nextTaskCommand(row, plan) ?? "—";
 }
 
@@ -316,6 +323,7 @@ function commandReason(row, plan) {
     return "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review";
   }
   if (!row.reviewed) return "artefactos sin revisar";
+  if (row.needsLane) return `falta el carril del bloque ${plan.siguientes[0].bloque}`;
   const next = plan.siguientes[0];
   return next ? `siguiente tarea lista del bloque ${next.bloque}` : "—";
 }
@@ -330,11 +338,14 @@ function userSequence(row, plan) {
   const reviewed = row.reviewed;
   const implemented = row.total > 0 && row.done === row.total;
   const next = plan.siguientes[0];
+  const laneBlock = next?.bloque ?? row.block;
+  const laneReady = row.estado === "completo" || Boolean(row.blockLane);
   const implementation = next?.nivel === "HARD"
     ? `/implementar ${row.change} ${next.id}`
     : `/coordinar ${row.change} ${row.block}`;
   const steps = [
     { command: `/openspec-review ${row.change}`, done: reviewed },
+    { command: `/preparar-carril ${row.change} ${laneBlock}`, done: laneReady },
     { command: implementation, done: implemented },
     { command: `/opsx-archive ${row.change}`, done: false },
   ];
@@ -458,6 +469,9 @@ async function buildEstado(historico = false) {
     const review = readArtifactReview(raw);
     const { done, total, block } = planSummary(plan);
     const lane = laneFor(change, branches);
+    const next = plan.siguientes[0];
+    const blockLane = next ? laneForBlock(change, next.bloque, branches) : null;
+    const needsLane = Boolean(next) && !blockLane;
     const pr = pullRequestFor(lane, prs);
     const ci = pr ? ciState(pr.number) : lane && prs === null ? "?" : "—";
     const dirty = laneDirty(lane, worktrees);
@@ -488,6 +502,8 @@ async function buildEstado(historico = false) {
       motivo,
       review,
       reviewed: Boolean(lane) || done > 0 || review.status === "approved",
+      blockLane,
+      needsLane,
     };
     row.command = rowCommand(row, plan);
     row.reason = commandReason(row, plan);
@@ -907,6 +923,7 @@ const COMMAND_CLOSINGS = [
   "curar.md",
   "implementar.md",
   "openspec-review.md",
+  "preparar-carril.md",
   "revisar.md",
 ];
 

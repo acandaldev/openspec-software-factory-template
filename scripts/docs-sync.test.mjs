@@ -364,6 +364,13 @@ async function makeEstadoProjectNuevo() {
     "utf8",
   );
   spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
+  await writeFile(path.join(root, "README.md"), "# Prueba\n", "utf8");
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "init"],
+    { cwd: root, encoding: "utf8" },
+  );
   return root;
 }
 
@@ -404,7 +411,7 @@ async function makeEstadoProjectRevisado(verdict) {
   return root;
 }
 
-test("--estado avanza a coordinar cuando la revisión de artefactos está aprobada", async () => {
+test("--estado pide preparar el carril cuando la revisión está aprobada y falta el worktree", async () => {
   const root = await makeEstadoProjectRevisado("APROBADO · 3 warnings");
   const result = spawnSync(
     process.execPath,
@@ -414,10 +421,27 @@ test("--estado avanza a coordinar cuando la revisión de artefactos está aproba
   assert.equal(result.status, 0, result.stderr);
   const out = result.stdout;
 
-  assert.match(out, /^COMANDO: \/coordinar nuevo 1$/m);
+  assert.match(out, /^COMANDO: \/preparar-carril nuevo 1$/m);
   assert.match(out, /^\[hecho\] \/openspec-review nuevo$/m);
-  assert.match(out, /^\[siguiente\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] \/preparar-carril nuevo 1$/m);
+  assert.match(out, /^\[pendiente\] \/coordinar nuevo 1$/m);
   assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+});
+
+test("--estado avanza a coordinar cuando el carril del bloque ya existe", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  spawnSync("git", ["branch", "feat/nuevo-1"], { cwd: root, encoding: "utf8" });
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[hecho\] \/preparar-carril nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] \/coordinar nuevo 1$/m);
 });
 
 test("--estado mantiene la revisión cuando el veredicto es CAMBIOS NECESARIOS", async () => {
@@ -436,6 +460,21 @@ test("--estado mantiene la revisión cuando el veredicto es CAMBIOS NECESARIOS",
 
 test("--siguiente imprime el comando y el motivo sin la tabla", async () => {
   const root = await makeEstadoProjectRevisado("APROBADO");
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    result.stdout,
+    "SIGUIENTE: /preparar-carril nuevo 1\nMOTIVO: falta el carril del bloque 1\n",
+  );
+});
+
+test("--siguiente recomienda coordinar cuando el carril ya existe", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  spawnSync("git", ["branch", "feat/nuevo-1"], { cwd: root, encoding: "utf8" });
   const result = spawnSync(
     process.execPath,
     [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
@@ -491,6 +530,7 @@ test("los comandos del harness declaran el cierre con --siguiente", async () => 
     "curar.md",
     "implementar.md",
     "openspec-review.md",
+    "preparar-carril.md",
     "revisar.md",
   ]) {
     const text = await readFile(path.join(root, ".opencode", "commands", name), "utf8");
