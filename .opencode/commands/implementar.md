@@ -30,7 +30,7 @@ Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer
      - `Brief-Tareas`: `<id>` o la lista del lote · `Brief-Nivel`: `[FAST]` | `NORMAL` | `[HARD]` (si es `[HARD]`, exige verificar atomicidad transaccional, concurrencia, idempotencia y casos borde).
      - `Brief-Modelo`: el modelo explícito de la tabla de `AGENTS.md` · **Entorno y Modelo (traza)**: `<Entorno> / <Modelo (variante)>`, con la variante obligatoria.
      - `Brief-Aceptacion`: el criterio de aceptación en una línea, observable y verificable.
-     - `Brief-Ficheros`: las rutas que el alcance debe tocar, y solo esas.
+     - `Brief-Ficheros`: las rutas que el alcance debe tocar, y solo esas. Si el cambio toca un contrato, incluye también los test y fixtures que construyen el tipo afectado.
      - `Brief-Ronda`: solo en un delta de revisión.
      - **El brief no endurece el protocolo**: las mutaciones y pasadas verdes las fija `implementer.md` según el nivel. No pidas más en el brief: si hace falta más evidencia, sube el nivel de la tarea. El filtro de test son las clases tocadas; el filtro ancho solo si el cambio toca un contrato compartido. Y si la tarea cumple dos o más de los criterios de `AGENTS.md` § Tamaño de una tarea, se parte antes de empezar; no se lanza entera.
 4. **Control de parada y verificación de coste**:
