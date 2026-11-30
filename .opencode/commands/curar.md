@@ -76,6 +76,9 @@ Un párrafo con: señales leídas, filas propuestas por tanda, filas rechazadas 
 
 ## Cierre
 
-Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+1. Registra el cierre en `openspec/changes/<cambio>/comandos.md` (si la tanda tiene cambio):
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> [--nota "<filas aprobadas>"]`
+   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin aplicar la tanda.
+2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->

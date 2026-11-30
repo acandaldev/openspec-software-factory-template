@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +72,11 @@ async function makeProject(history) {
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   await writeFile(path.join(changeDir, "tasks.md"), TASKS_MD, "utf8");
   await writeFile(path.join(changeDir, "tasks-history.md"), history, "utf8");
+  await writeFile(
+    path.join(changeDir, "comandos.md"),
+    "# Comandos\n\n| ID | Fecha y hora | Comando | Estado | Origen | Nota |\n|---|---|---|---|---|---|\n| C1 | 2026-01-01 00:00 | /opsx-propose | ejecutado | usuario | — |\n",
+    "utf8",
+  );
   return {
     root,
     tasks: path.join(changeDir, "tasks.md"),
@@ -603,4 +608,118 @@ test("--estado avanza al bloque siguiente cuando el carril anterior está mergea
 
   assert.match(out, /^COMANDO: \/preparar-carril nuevo 2$/m);
   assert.match(out, /^\[siguiente\] \/preparar-carril nuevo 2$/m);
+});
+
+// ------------------------------------------------------------------- comandos.md
+
+async function makeCommandLogProject() {
+  const root = await makeEstadoProjectNuevo();
+  return { root, file: path.join(root, "openspec", "changes", "nuevo", "comandos.md") };
+}
+
+function runRegistra(root, args) {
+  return spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--registra", "nuevo", ...args],
+    { cwd: root, encoding: "utf8" },
+  );
+}
+
+test("--registra crea comandos.md y actualiza la fila pendiente al ejecutarse", async () => {
+  const { root, file } = await makeCommandLogProject();
+
+  const pending = runRegistra(root, [
+    "--comando", "preparar-carril nuevo 1",
+    "--estado-registro", "pendiente",
+    "--origen", "propuesto",
+    "--nota", "falta el carril",
+  ]);
+  assert.equal(pending.status, 0, pending.stderr);
+  let log = await readFile(file, "utf8");
+  assert.match(log, /^\| ID \| Fecha y hora \| Comando \| Estado \| Origen \| Nota \|$/m);
+  assert.match(log, /^\| C1 \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \| \/preparar-carril nuevo 1 \| pendiente \| propuesto \| falta el carril \|$/m);
+
+  const done = runRegistra(root, ["--comando", "/preparar-carril nuevo 1", "--estado-registro", "ejecutado"]);
+  assert.equal(done.status, 0, done.stderr);
+  log = await readFile(file, "utf8");
+  assert.match(log, /^\| C1 \| .* \| \/preparar-carril nuevo 1 \| ejecutado \| propuesto \| falta el carril \|$/m);
+  assert.equal((log.match(/\| C\d+ \|/g) ?? []).length, 1, "la pendiente se actualiza, no se duplica");
+});
+
+test("--registra sustituye la pendiente anterior por una propuesta nueva", async () => {
+  const { root, file } = await makeCommandLogProject();
+  assert.equal(runRegistra(root, ["--comando", "/openspec-review nuevo", "--estado-registro", "pendiente", "--origen", "propuesto"]).status, 0);
+  assert.equal(runRegistra(root, ["--comando", "/coordinar nuevo 1", "--estado-registro", "pendiente", "--origen", "propuesto"]).status, 0);
+
+  const log = await readFile(file, "utf8");
+  assert.match(log, /^\| C1 \| .* \| \/openspec-review nuevo \| omitido \| propuesto \| — \|$/m);
+  assert.match(log, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| — \|$/m);
+});
+
+test("--registra rechaza un comando convertido en ruta por Git Bash", async () => {
+  const { root, file } = await makeCommandLogProject();
+  const result = runRegistra(root, [
+    "--comando", "C:/Program Files/Git/coordinar nuevo 1",
+    "--estado-registro", "ejecutado",
+  ]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /sin la barra inicial/);
+  await assert.rejects(readFile(file, "utf8"));
+});
+
+test("--registra falla con estado inválido y no toca el fichero", async () => {
+  const { root, file } = await makeCommandLogProject();
+  assert.equal(runRegistra(root, ["--comando", "/x", "--estado-registro", "ejecutado"]).status, 0);
+  const before = await readFile(file, "utf8");
+
+  const bad = runRegistra(root, ["--comando", "/y", "--estado-registro", "hecho"]);
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /estado inválido/);
+  assert.equal(await readFile(file, "utf8"), before);
+});
+
+test("--registra resuelve un cambio ya archivado", async () => {
+  const { root, file } = await makeCommandLogProject();
+  assert.equal(runRegistra(root, ["--comando", "/opsx-archive nuevo", "--estado-registro", "ejecutado"]).status, 0);
+  const archiveRoot = path.join(root, "openspec", "changes", "archive");
+  const archived = path.join(archiveRoot, "2026-11-30-nuevo");
+  await mkdir(archiveRoot, { recursive: true });
+  await cp(path.join(root, "openspec", "changes", "nuevo"), archived, { recursive: true });
+  await rm(path.join(root, "openspec", "changes", "nuevo"), { recursive: true, force: true });
+
+  const result = runRegistra(root, ["--comando", "/opsx-archive nuevo", "--estado-registro", "ejecutado", "--nota", "archivado"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(await readFile(path.join(archived, "comandos.md"), "utf8"), /\| archivado \|$/m);
+});
+
+test("--check exige comandos.md en los cambios activos", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  assert.equal(runSync(project.root).status, 0);
+  await rm(path.join(project.root, "openspec", "changes", CHANGE, "comandos.md"));
+  const runCheck = () =>
+    spawnSync(process.execPath, [path.join(project.root, "scripts", "docs-sync.mjs"), "--check"], {
+      cwd: project.root,
+      encoding: "utf8",
+    });
+
+  const missing = runCheck();
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /comandos\.md no existe: todo cambio activo registra sus comandos/);
+
+  const registra = spawnSync(
+    process.execPath,
+    [
+      path.join(project.root, "scripts", "docs-sync.mjs"),
+      "--registra", CHANGE,
+      "--comando", "/opsx-propose",
+      "--estado-registro", "ejecutado",
+      "--origen", "usuario",
+    ],
+    { cwd: project.root, encoding: "utf8" },
+  );
+  assert.equal(registra.status, 0, registra.stderr);
+
+  const present = runCheck();
+  assert.doesNotMatch(present.stderr, /comandos\.md no existe/);
+  assert.doesNotMatch(present.stderr, /no tiene la tabla de comandos/);
 });

@@ -27,6 +27,9 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
 ## Cierre
 
-Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+1. Registra el cierre en `openspec/changes/<cambio>/comandos.md` (si el comando tiene cambio):
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> [--nota "<resultado en una línea>"]`
+   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin completar. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques.
+2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->

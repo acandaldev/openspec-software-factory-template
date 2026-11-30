@@ -9,6 +9,11 @@
 //   node scripts/docs-sync.mjs --estado  tabla determinista de estado, secuencia de
 //                                        comandos del usuario y siguiente comando;
 //                                        `--estado --historial` añade los archivados
+//   node scripts/docs-sync.mjs --registra <cambio> --comando "<texto>"
+//                            --estado-registro <pendiente|ejecutado|bloqueado|omitido>
+//                            [--origen <usuario|propuesto>] [--nota "<texto>"] [--id <C1>]
+//                                        traza de comandos en
+//                                        openspec/changes/<cambio>/comandos.md
 //
 // Reglas:
 // - Todo .md bajo docs/ lleva frontmatter con `type` (excepto index.md y los
@@ -540,6 +545,184 @@ async function buildEstado(historico = false) {
   return { rows, command, reason, hint, curation };
 }
 
+// ---------------------------------------------------------------- comandos.md (traza por cambio)
+//   node scripts/docs-sync.mjs --registra <cambio> --comando "<texto>" \
+//        --estado-registro <pendiente|ejecutado|bloqueado|omitido> \
+//        [--origen <usuario|propuesto>] [--nota "<texto>"] [--id <C1>]
+// Traza de auditoría de los comandos del harness de un cambio. No es la fuente
+// de `--estado`: si el registro falta, la secuencia no se rompe.
+
+const COMMAND_LOG_FILE = "comandos.md";
+const COMMAND_LOG_PREAMBLE =
+  "# Comandos\n\nTraza de los comandos del harness de este cambio: lo propuesto, lo ejecutado, lo bloqueado y lo omitido. Es auditoría, no la fuente de `--estado`.";
+const COMMAND_LOG_TABLE = "| ID | Fecha y hora | Comando | Estado | Origen | Nota |\n|---|---|---|---|---|---|";
+const COMMAND_LOG_STATES = new Set(["pendiente", "ejecutado", "bloqueado", "omitido"]);
+const COMMAND_LOG_ORIGINS = new Set(["usuario", "propuesto"]);
+
+function nowStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// Divide una fila por `|` no escapados y descarta los bordes vacíos.
+function splitCommandRow(line) {
+  const cells = [];
+  let current = "";
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] === "\\" && line[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (line[i] === "|") {
+      cells.push(current);
+      current = "";
+      continue;
+    }
+    current += line[i];
+  }
+  cells.push(current);
+  return cells.slice(1, -1).map((cell) => cell.trim());
+}
+
+function parseCommandLog(text) {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const headerIndex = lines.findIndex((line) => /^\|\s*ID\s*\|/.test(line));
+  if (headerIndex === -1) return { hasHeader: false, preamble: text.trimEnd(), rows: [] };
+  const rows = [];
+  for (let i = headerIndex + 2; i < lines.length; i += 1) {
+    if (!lines[i].startsWith("|")) break;
+    const [id, when, command, estado, origen, nota] = splitCommandRow(lines[i]);
+    if (!id) continue;
+    rows.push({ id, when, command, estado, origen, nota });
+  }
+  return { hasHeader: true, preamble: lines.slice(0, headerIndex).join("\n").trimEnd(), rows };
+}
+
+function renderCommandLog({ preamble, rows }) {
+  const head = `${preamble || COMMAND_LOG_PREAMBLE}\n\n${COMMAND_LOG_TABLE}`;
+  const body = rows.map(
+    (row) =>
+      `| ${[row.id, row.when, row.command, row.estado, row.origen, row.nota || "—"]
+        .map((cell) => String(cell).replace(/\|/g, "\\|"))
+        .join(" | ")} |`,
+  );
+  return body.length > 0 ? `${head}\n${body.join("\n")}\n` : `${head}\n`;
+}
+
+function nextCommandId(rows) {
+  const used = rows
+    .map((row) => /^C(\d+)$/i.exec(row.id)?.[1])
+    .filter(Boolean)
+    .map(Number);
+  return `C${used.length > 0 ? Math.max(...used) + 1 : 1}`;
+}
+
+// Acepta el nombre del cambio en `openspec/changes/` o, ya archivado, en
+// `openspec/changes/archive/<fecha>-<cambio>` para poder registrar el cierre de
+// `/opsx-archive` después de moverlo.
+async function resolveChangeDir(change) {
+  const direct = path.join(CHANGES, change);
+  if ((await readFile(path.join(direct, "tasks.md"), "utf8").catch(() => null)) !== null) return direct;
+  for (const name of await readdir(path.join(CHANGES, "archive")).catch(() => [])) {
+    if (name === change || name.endsWith(`-${change}`)) return path.join(CHANGES, "archive", name);
+  }
+  return null;
+}
+
+async function registerCommand({ change, id, command, estado, origin, note }) {
+  // Git Bash (MSYS) convierte un argumento que empieza por `/` en una ruta de
+  // Windows; se pasa sin la barra inicial y aquí se restaura.
+  const normalized = command.replace(/\s+/g, " ").trim();
+  if (/^[A-Za-z]:[\\/]/.test(normalized)) {
+    console.error(
+      'el comando llegó como ruta de Windows (Git Bash convierte los argumentos que empiezan por "/"): pásalo sin la barra inicial, por ejemplo "coordinar <cambio> <bloque>"',
+    );
+    process.exit(2);
+  }
+  command = normalized.startsWith("/") ? normalized : `/${normalized}`;
+  if (!COMMAND_LOG_STATES.has(estado)) {
+    console.error(`estado inválido: ${estado} (usa ${[...COMMAND_LOG_STATES].join(", ")})`);
+    process.exit(2);
+  }
+  if (origin !== undefined && !COMMAND_LOG_ORIGINS.has(origin)) {
+    console.error(`origen inválido: ${origin} (usa ${[...COMMAND_LOG_ORIGINS].join(", ")})`);
+    process.exit(2);
+  }
+  const dir = await resolveChangeDir(change);
+  if (dir === null) {
+    console.error(`no existe el cambio ${change}`);
+    process.exit(2);
+  }
+  const file = path.join(dir, COMMAND_LOG_FILE);
+  const raw = await readFile(file, "utf8").catch(() => null);
+  const log = raw === null ? parseCommandLog("") : parseCommandLog(raw);
+  const stamp = nowStamp();
+  const key = (text) => text.replace(/\s+/g, " ").trim();
+  let row;
+
+  if (id) {
+    row = log.rows.find((candidate) => candidate.id.toLowerCase() === id.toLowerCase());
+    if (!row) {
+      console.error(`${COMMAND_LOG_FILE} no tiene la fila ${id}`);
+      process.exit(2);
+    }
+    row.estado = estado;
+    row.when = stamp;
+    if (origin) row.origen = origin;
+    if (note !== undefined) row.nota = note;
+  } else if (estado === "pendiente") {
+    // Una propuesta nueva sustituye a la pendiente anterior.
+    for (const pending of log.rows) {
+      if (pending.estado === "pendiente") pending.estado = "omitido";
+    }
+    row = { id: nextCommandId(log.rows), when: stamp, command, estado, origen: origin ?? "propuesto", nota: note ?? "" };
+    log.rows.push(row);
+  } else {
+    row = [...log.rows]
+      .reverse()
+      .find((candidate) => candidate.estado === "pendiente" && key(candidate.command) === key(command));
+    if (row) {
+      row.estado = estado;
+      row.when = stamp;
+      if (origin) row.origen = origin;
+      if (note !== undefined) row.nota = note;
+    } else {
+      row = { id: nextCommandId(log.rows), when: stamp, command, estado, origen: origin ?? "usuario", nota: note ?? "" };
+      log.rows.push(row);
+    }
+  }
+
+  await writeFile(file, renderCommandLog(log), "utf8");
+  console.log(`${path.relative(ROOT, file).split(path.sep).join("/")}: ${row.id} ${estado}`);
+}
+
+const registraFlag = process.argv.indexOf("--registra");
+if (registraFlag !== -1) {
+  const change = process.argv[registraFlag + 1];
+  const valueOf = (flag) => {
+    const index = process.argv.indexOf(flag);
+    return index === -1 ? undefined : process.argv[index + 1];
+  };
+  const command = valueOf("--comando");
+  const estado = valueOf("--estado-registro");
+  if (!change || !command || !estado) {
+    console.error(
+      "uso: node scripts/docs-sync.mjs --registra <cambio> --comando \"<texto>\" --estado-registro <pendiente|ejecutado|bloqueado|omitido> [--origen <usuario|propuesto>] [--nota \"<texto>\"] [--id <C1>]",
+    );
+    process.exit(2);
+  }
+  await registerCommand({
+    change,
+    id: valueOf("--id"),
+    command,
+    estado,
+    origin: valueOf("--origen"),
+    note: valueOf("--nota"),
+  });
+  process.exit(0);
+}
+
 const estadoFlag = process.argv.indexOf("--estado");
 const historicoFlag = process.argv.includes("--historial");
 if (estadoFlag !== -1) {
@@ -962,6 +1145,40 @@ async function checkCommandClosings() {
 }
 
 if (checkOnly) await checkCommandClosings();
+
+// `comandos.md` es la traza de auditoría del cambio: todo cambio activo debe
+// tenerla, con cabecera, filas válidas y como mucho una pendiente.
+async function checkCommandLogs() {
+  const entries = await readdir(CHANGES, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === "archive") continue;
+    const rel = `openspec/changes/${entry.name}/${COMMAND_LOG_FILE}`;
+    const raw = await readFile(path.join(CHANGES, entry.name, COMMAND_LOG_FILE), "utf8").catch(() => null);
+    if (raw === null) {
+      errors.push(`${rel} no existe: todo cambio activo registra sus comandos (--registra)`);
+      continue;
+    }
+    const { hasHeader, rows: logRows } = parseCommandLog(raw);
+    if (!hasHeader) {
+      errors.push(`${rel} no tiene la tabla de comandos`);
+      continue;
+    }
+    if (logRows.length === 0) errors.push(`${rel} no tiene ninguna fila`);
+    const ids = new Set();
+    let pending = 0;
+    for (const row of logRows) {
+      if (!COMMAND_LOG_STATES.has(row.estado)) errors.push(`${rel}: fila ${row.id} con estado "${row.estado}"`);
+      if (!COMMAND_LOG_ORIGINS.has(row.origen)) errors.push(`${rel}: fila ${row.id} con origen "${row.origen}"`);
+      if (!/^C\d+$/.test(row.id)) errors.push(`${rel}: fila con ID "${row.id}" (formato C1, C2…)`);
+      else if (ids.has(row.id)) errors.push(`${rel}: ID duplicado ${row.id}`);
+      ids.add(row.id);
+      if (row.estado === "pendiente") pending += 1;
+    }
+    if (pending > 1) errors.push(`${rel}: ${pending} filas pendientes (solo puede haber una)`);
+  }
+}
+
+if (checkOnly) await checkCommandLogs();
 
 await syncAndValidateTasks();
 

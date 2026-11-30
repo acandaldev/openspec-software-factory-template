@@ -21,6 +21,9 @@ El subagente no edita artefactos ni código. Como coordinador, solo escribes la 
 1. Escribe el veredicto en `openspec/changes/<cambio>/tasks.md`, en la sección `## Revisiones` (créala al final si no existe):
    `| artefactos | <APROBADO o CAMBIOS NECESARIOS · causa: ...> | <Agente> | <Coste> | <Fecha> |`
    Copia la línea `Agente: ...` del informe. Usa `APROBADO` si no hay hallazgos `CRITICAL`; si hay alguno, `CAMBIOS NECESARIOS · causa: <brief|regla|test|alcance>`. No edites nada más.
-2. Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+2. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "openspec-review <cambio>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "<veredicto>"`
+   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin veredicto.
+3. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->

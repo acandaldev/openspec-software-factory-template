@@ -50,6 +50,9 @@ Sigue la política de `AGENTS.md` (§ Ramas y PR). El commit de la revisión va 
 
 ## Cierre
 
-Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+1. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "<veredicto y ronda>"`
+   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin veredicto. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques.
+2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->

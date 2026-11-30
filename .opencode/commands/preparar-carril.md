@@ -30,6 +30,9 @@ Mueve la sesión al worktree (`session_move` a `paralelo/<cambio>-<bloque>`). El
 
 ## Cierre
 
-Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. Debe recomendar `/coordinar <cambio> <bloque>`. No ejecutes el comando recomendado.
+1. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "preparar-carril <cambio> <bloque>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "carril <bloque>"`
+   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin crear el carril.
+2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. Debe recomendar `/coordinar <cambio> <bloque>`. No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->
