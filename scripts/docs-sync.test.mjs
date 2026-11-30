@@ -382,3 +382,118 @@ test("--estado propone revisar los artefactos antes de coordinar un cambio sin e
   assert.match(out, /^\[siguiente\] \/openspec-review nuevo$/m);
   assert.match(out, /^\[pendiente\] \/coordinar nuevo 1$/m);
 });
+
+async function makeEstadoProjectRevisado(verdict) {
+  const root = await makeEstadoProjectNuevo();
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [ ] 1.1 Pendiente",
+    "- [ ] 1.2 Pendiente",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    `| artefactos | ${verdict} | Test/Modelo | ~1k tok | 2026-11-30 12:00 |`,
+    "",
+  ].join("\n");
+  await writeFile(path.join(root, "openspec", "changes", "nuevo", "tasks.md"), tasks, "utf8");
+  return root;
+}
+
+test("--estado avanza a coordinar cuando la revisión de artefactos está aprobada", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO · 3 warnings");
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[hecho\] \/openspec-review nuevo$/m);
+  assert.match(out, /^\[siguiente\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+});
+
+test("--estado mantiene la revisión cuando el veredicto es CAMBIOS NECESARIOS", async () => {
+  const root = await makeEstadoProjectRevisado("CAMBIOS NECESARIOS · causa: cobertura");
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+
+  assert.match(out, /^COMANDO: \/openspec-review nuevo$/m);
+  assert.match(out, /^\[siguiente\] \/openspec-review nuevo$/m);
+});
+
+test("--siguiente imprime el comando y el motivo sin la tabla", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    result.stdout,
+    "SIGUIENTE: /coordinar nuevo 1\nMOTIVO: siguiente tarea lista del bloque 1\n",
+  );
+});
+
+async function makeEstadoProjectVacio() {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-estado-vacio-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "openspec", "changes"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await writeFile(path.join(root, "MEMORY.md"), "# Memoria\n", "utf8");
+  spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
+  return root;
+}
+
+test("--siguiente recomienda /curar con una tanda pendiente y /opsx-propose sin cambios", async () => {
+  const cura = await makeEstadoProjectSoloCura();
+  const conCura = spawnSync(
+    process.execPath,
+    [path.join(cura, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: cura, encoding: "utf8" },
+  );
+  assert.equal(conCura.status, 0, conCura.stderr);
+  assert.equal(
+    conCura.stdout,
+    "SIGUIENTE: /curar\nMOTIVO: hay una tanda de curación pendiente en MEMORY.md\n",
+  );
+
+  const vacio = await makeEstadoProjectVacio();
+  const sinCambios = spawnSync(
+    process.execPath,
+    [path.join(vacio, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: vacio, encoding: "utf8" },
+  );
+  assert.equal(sinCambios.status, 0, sinCambios.stderr);
+  assert.equal(
+    sinCambios.stdout,
+    'SIGUIENTE: /opsx-propose "<descripción>"\nMOTIVO: no hay ningún cambio activo\n',
+  );
+});
+
+test("los comandos del harness declaran el cierre con --siguiente", async () => {
+  const root = path.resolve(HERE, "..");
+  for (const name of [
+    "coordinar.md",
+    "curar.md",
+    "implementar.md",
+    "openspec-review.md",
+    "revisar.md",
+  ]) {
+    const text = await readFile(path.join(root, ".opencode", "commands", name), "utf8");
+    assert.match(text, /<!-- cierre:siguiente -->/, `${name} no declara el cierre`);
+  }
+});

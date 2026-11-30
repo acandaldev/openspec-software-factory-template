@@ -45,3 +45,9 @@ Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer
    - Si el usuario pide commit o push, espera el run correspondiente y corrige el rojo antes de dar la tarea por cerrada.
    - Muestra por cada tarea completada el resumen de `implementer`, incluyendo `[Agente: ... | Coste: ...]`, y cuál es la siguiente tarea pendiente del bloque (indicando su etiqueta y el modelo que requiere).
    - No edites `MEMORY.md` a mano: las cifras de avance las ajusta `docs-sync.mjs`. No toques `main`: el trabajo vive en la rama del bloque hasta la PR.
+
+## Cierre
+
+Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+
+<!-- cierre:siguiente -->

@@ -294,14 +294,30 @@ function planSummary(plan) {
   return { done, total, block: Number.isFinite(block) ? String(block) : "—" };
 }
 
+function nextTaskCommand(row, plan) {
+  const next = plan.siguientes[0];
+  if (!next) return null;
+  if (next.nivel === "HARD") return `/implementar ${row.change} ${next.id}`;
+  return `/coordinar ${row.change} ${next.bloque}`;
+}
+
 function rowCommand(row, plan) {
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
   if (row.estado !== "listo") return "—";
-  if (!row.lane && row.done === 0) return `/openspec-review ${row.change}`;
+  if (!row.reviewed) return `/openspec-review ${row.change}`;
+  return nextTaskCommand(row, plan) ?? "—";
+}
+
+function commandReason(row, plan) {
+  if (row.estado === "bloqueado" || row.estado === "esperando") return row.motivo;
+  if (row.estado === "completo") return "todas las tareas están hechas";
+  if (row.estado === "aparcado") return "sin tarea lista: revisa dependencias o divide la tarea";
+  if (row.review.status === "changes") {
+    return "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review";
+  }
+  if (!row.reviewed) return "artefactos sin revisar";
   const next = plan.siguientes[0];
-  if (!next) return "—";
-  if (next.nivel === "HARD") return `/implementar ${row.change} ${next.id}`;
-  return `/coordinar ${row.change} ${next.bloque}`;
+  return next ? `siguiente tarea lista del bloque ${next.bloque}` : "—";
 }
 
 // Secuencia de comandos que teclea el usuario, con su estado. Solo lista pasos
@@ -311,7 +327,7 @@ function rowCommand(row, plan) {
 // (fila de harness.md o «no hay nada que curar»). Los comandos de git, gates y
 // PR los ejecuta el coordinador y no aparecen aquí.
 function userSequence(row, plan) {
-  const reviewed = Boolean(row.lane) || row.done > 0;
+  const reviewed = row.reviewed;
   const implemented = row.total > 0 && row.done === row.total;
   const next = plan.siguientes[0];
   const implementation = next?.nivel === "HARD"
@@ -371,6 +387,28 @@ function curationPending(memory) {
   return match ? match[1].trim() : null;
 }
 
+// `/openspec-review` deja su veredicto en la tabla `## Revisiones` de tasks.md
+// como una fila con alcance `artefactos`. El estado usa la última fila: solo
+// `APROBADO` deja avanzar; `CAMBIOS NECESARIOS` mantiene la revisión como
+// siguiente paso. Sin fila, la revisión sigue pendiente.
+function readArtifactReview(tasksText) {
+  const lines = tasksText.replace(/\r\n/g, "\n").split("\n");
+  let inRevisiones = false;
+  let verdict = null;
+  for (const line of lines) {
+    if (/^##\s+Revisiones\b/.test(line)) {
+      inRevisiones = true;
+      continue;
+    }
+    if (inRevisiones && /^##\s+/.test(line)) break;
+    if (!inRevisiones) continue;
+    const match = /^\|\s*artefactos\s*\|\s*([^|]+?)\s*\|/.exec(line);
+    if (match) verdict = match[1].trim();
+  }
+  if (verdict === null) return { status: "missing", verdict: null };
+  return { status: /^aprobado\b/i.test(verdict) ? "approved" : "changes", verdict };
+}
+
 function archivedHint(names) {
   if (names.length === 0) return null;
   return `ARCHIVADOS: ${names.length} (último: ${names[names.length - 1]}) — usa --historial para verlos`;
@@ -417,6 +455,7 @@ async function buildEstado(historico = false) {
     const raw = await readFile(path.join(CHANGES, change, "tasks.md"), "utf8").catch(() => null);
     if (raw === null) continue;
     const plan = parseTaskPlan(raw, change);
+    const review = readArtifactReview(raw);
     const { done, total, block } = planSummary(plan);
     const lane = laneFor(change, branches);
     const pr = pullRequestFor(lane, prs);
@@ -447,20 +486,24 @@ async function buildEstado(historico = false) {
       ci,
       estado,
       motivo,
+      review,
+      reviewed: Boolean(lane) || done > 0 || review.status === "approved",
     };
     row.command = rowCommand(row, plan);
+    row.reason = commandReason(row, plan);
     row.sequence = userSequence(row, plan);
     rows.push(row);
   }
   const curation = curationPending(memory);
-  const command = rows.find((row) => row.command !== "—")?.command ??
-    (rows.length === 0
-      ? curation ? "/curar" : '/opsx-propose "<descripción>"'
-      : "—");
+  const chosen = rows.find((row) => row.command !== "—") ?? rows[0] ?? null;
+  const command = chosen?.command ??
+    (curation ? "/curar" : '/opsx-propose "<descripción>"');
+  const reason = chosen?.reason ??
+    (curation ? "hay una tanda de curación pendiente en MEMORY.md" : "no hay ningún cambio activo");
   const archivedNames = await archivedChangeNames();
   const hint = historico ? null : archivedHint(archivedNames);
   if (historico) rows.push(...await archivedRows());
-  return { rows, command, hint, curation };
+  return { rows, command, reason, hint, curation };
 }
 
 const estadoFlag = process.argv.indexOf("--estado");
@@ -468,6 +511,14 @@ const historicoFlag = process.argv.includes("--historial");
 if (estadoFlag !== -1) {
   const { rows, command, hint, curation } = await buildEstado(historicoFlag);
   process.stdout.write(formatEstado(rows, command, hint, curation), () => process.exit(0));
+}
+
+const siguienteFlag = process.argv.indexOf("--siguiente");
+if (siguienteFlag !== -1) {
+  const { command, reason } = await buildEstado(false);
+  process.stdout.write(`SIGUIENTE: ${command}
+MOTIVO: ${reason}
+`, () => process.exit(0));
 }
 
 const planFlag = process.argv.indexOf("--plan");
@@ -850,6 +901,32 @@ async function syncAndValidateTasks() {
     }
   }
 }
+
+const COMMAND_CLOSINGS = [
+  "coordinar.md",
+  "curar.md",
+  "implementar.md",
+  "openspec-review.md",
+  "revisar.md",
+];
+
+async function checkCommandClosings() {
+  const dir = path.join(ROOT, ".opencode", "commands");
+  if ((await readdir(dir).catch(() => null)) === null) return;
+  for (const name of COMMAND_CLOSINGS) {
+    const rel = `.opencode/commands/${name}`;
+    const text = await readFile(path.join(dir, name), "utf8").catch(() => null);
+    if (text === null) {
+      errors.push(`${rel} no existe: todo comando del harness debe cerrar con --siguiente`);
+      continue;
+    }
+    if (!text.includes("<!-- cierre:siguiente -->")) {
+      errors.push(`${rel} no declara el cierre con --siguiente (<!-- cierre:siguiente -->)`);
+    }
+  }
+}
+
+if (checkOnly) await checkCommandClosings();
 
 await syncAndValidateTasks();
 

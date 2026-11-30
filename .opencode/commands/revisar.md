@@ -47,3 +47,9 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
 ## Rama y PR
 
 Sigue la política de `AGENTS.md` (§ Ramas y PR). El commit de la revisión va a la rama actual; nunca a `main` si el alcance contiene código.
+
+## Cierre
+
+Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+
+<!-- cierre:siguiente -->

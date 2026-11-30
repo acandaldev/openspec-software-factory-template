@@ -73,3 +73,9 @@ Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda ev
 ## Salida
 
 Un párrafo con: señales leídas, filas propuestas por tanda, filas rechazadas y por qué, filas pendientes si el usuario paró, y el fichero tocado. Sin rellenar con cambios que no tengan evidencia.
+
+## Cierre
+
+Ejecuta `node scripts/docs-sync.mjs --siguiente` y muestra su salida tal cual. No ejecutes el comando recomendado.
+
+<!-- cierre:siguiente -->

@@ -69,3 +69,4 @@ Las métricas se leen de la traza, no de un panel:
 ## 5. Cómo se mantiene
 
 La cadencia y el alcance de `/curar` viven en `AGENTS.md` § Comandos. No hay un cron que cure: la comprobación periódica solo valida la documentación.
+| 30-nov | Propio | Cada comando terminaba sin decir el siguiente paso; `/openspec-review` no dejaba traza y `--estado` volvía a recomendar la revisión | Todo comando del harness cierra ejecutando `--siguiente` (sin ejecutar la recomendación); la revisión de artefactos deja una fila `artefactos` en `## Revisiones` y `--estado` solo avanza con `APROBADO`; `--check` exige el marcador de cierre | `scripts/docs-sync.mjs`, `scripts/docs-sync.test.mjs`, `.opencode/commands/coordinar.md`, `.opencode/commands/curar.md`, `.opencode/commands/implementar.md`, `.opencode/commands/openspec-review.md`, `.opencode/commands/revisar.md`, `AGENTS.md` | este commit |
