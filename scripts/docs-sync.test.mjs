@@ -300,6 +300,18 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
   assert.ok(!out.includes("/curar"), "curar se registra en el commit de archivo y no debe aparecer");
 });
 
+test("--estado cierra la tabla Markdown con línea en blanco y envuelve el pie en bloque text", async () => {
+  const root = await makeEstadoProject();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes("|\n\n```text\nCOMANDO: "), result.stdout);
+  assert.ok(result.stdout.endsWith("\n```\n"), result.stdout);
+});
+
 test("--estado no archiva un cambio completo sin la revisión de artefactos aprobada", async () => {
   const root = await makeEstadoProject();
   const tasks = "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n";

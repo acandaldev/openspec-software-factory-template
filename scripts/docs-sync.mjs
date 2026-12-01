@@ -476,10 +476,18 @@ function formatEstado(rows, command, reason = "—", hint = null, curation = nul
         ...row.sequence.map((step) => `[${step.status}]`.padEnd(statusWidth + 1) + step.command),
       ].join("\n");
     });
-  const hintLine = hint ? `\n${hint}` : "";
-  const curationLine = curation ? `\nCURACIÓN: ${curation}` : "";
-  const sequenceBlock = sequences.length > 0 ? `\n\n${sequences.join("\n\n")}\n` : "\n";
-  return `${table.join("\n")}\nCOMANDO: ${command}\nMOTIVO: ${reason}${curationLine}${hintLine}${sequenceBlock}`;
+  const summaryLines = [
+    `COMANDO: ${command}`,
+    `MOTIVO: ${reason}`,
+    ...(curation ? [`CURACIÓN: ${curation}`] : []),
+    ...(hint ? [hint] : []),
+  ];
+  // Línea en blanco para cerrar la tabla GFM y bloque monoespaciado para que
+  // Markdown conserve los saltos de línea y la alineación de `[hecho]`/`[pendiente]`.
+  const footer = sequences.length > 0
+    ? `${summaryLines.join("\n")}\n\n${sequences.join("\n\n")}`
+    : summaryLines.join("\n");
+  return `${table.join("\n")}\n\n\`\`\`text\n${footer}\n\`\`\`\n`;
 }
 
 async function buildEstado(historico = false) {
