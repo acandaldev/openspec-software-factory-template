@@ -4,7 +4,7 @@ description: "Prepara el worktree del bloque: rama, dependencias e índice, y mu
 
 Prepara el carril del bloque indicado. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
 
-Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `orden-listado-reservas 1`).
+Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
 ## 1. Comprobaciones (para si algo falla)
 
@@ -19,10 +19,14 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `orden-listado-reservas 
 ```bash
 git worktree add "paralelo/<cambio>-<bloque>" -b "feat/<cambio>-<bloque>" main
 node scripts/worktree-deps.mjs link "paralelo/<cambio>-<bloque>"
-(cd "paralelo/<cambio>-<bloque>" && codegraph init . --yes)
+if command -v codegraph >/dev/null 2>&1; then
+  (cd "paralelo/<cambio>-<bloque>" && codegraph init . --yes)
+else
+  echo "codegraph no instalado: se omite el índice"
+fi
 ```
 
-Comprueba que `front/node_modules` existe en el worktree y que `git -C "paralelo/<cambio>-<bloque>" status --short` está limpio.
+Comprueba que `git -C "paralelo/<cambio>-<bloque>" status --short` está limpio. Si `worktree-deps.mjs link` avisó de un lockfile distinto o de un directorio sin enlazar, para: el worktree no está listo.
 
 ## 3. Mover la sesión
 

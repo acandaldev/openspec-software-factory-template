@@ -41,6 +41,15 @@ test("template.json lista todos los comandos y agentes del adaptador", async () 
   assert.deepEqual([...manifest.agents].sort(), await files(".opencode/agents"));
 });
 
+test("los comandos de carril no asumen rutas del proyecto de origen", async () => {
+  const preparar = await readFile(path.join(ROOT, ".opencode/commands/preparar-carril.md"), "utf8");
+  const revisar = await readFile(path.join(ROOT, ".opencode/commands/revisar.md"), "utf8");
+
+  assert.doesNotMatch(preparar, /front\/node_modules/);
+  assert.doesNotMatch(revisar, /front\/node_modules/);
+  assert.match(preparar, /command -v codegraph/);
+});
+
 test("la tabla de comandos vive en README.md", async () => {
   const readme = await readFile(path.join(ROOT, "README.md"), "utf8");
 

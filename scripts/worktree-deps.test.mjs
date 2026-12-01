@@ -25,9 +25,9 @@ async function setupFixture(t, { rootLock = '{\n  "lock": 1\n}\n', wtLock = '{\r
   const root = path.join(base, "root");
   const wt = path.join(base, "wt");
 
-  await mkdir(path.join(root, "front", "node_modules", "pkg"), { recursive: true });
+  await mkdir(path.join(root, "app", "node_modules", "pkg"), { recursive: true });
   await writeFile(
-    path.join(root, "front", "node_modules", "pkg", "index.js"),
+    path.join(root, "app", "node_modules", "pkg", "index.js"),
     "export default 42;\n",
   );
   await writeFile(
@@ -36,20 +36,20 @@ async function setupFixture(t, { rootLock = '{\n  "lock": 1\n}\n', wtLock = '{\r
       worktree: {
         sharedDirs: [
           {
-            dir: "front/node_modules",
-            lockfile: "front/package-lock.json",
+            dir: "app/node_modules",
+            lockfile: "app/package-lock.json",
           },
         ],
       },
     }),
   );
   if (rootLock !== null) {
-    await writeFile(path.join(root, "front", "package-lock.json"), rootLock);
+    await writeFile(path.join(root, "app", "package-lock.json"), rootLock);
   }
 
-  await mkdir(path.join(wt, "front"), { recursive: true });
+  await mkdir(path.join(wt, "app"), { recursive: true });
   if (wtLock !== null) {
-    await writeFile(path.join(wt, "front", "package-lock.json"), wtLock);
+    await writeFile(path.join(wt, "app", "package-lock.json"), wtLock);
   }
 
   return { root, wt };
@@ -57,12 +57,12 @@ async function setupFixture(t, { rootLock = '{\n  "lock": 1\n}\n', wtLock = '{\r
 
 test("link enlaza con lockfile equivalente (CRLF vs LF), es idempotente y unlink preserva el origen", async (t) => {
   const { root, wt } = await setupFixture(t);
-  const wtNodeModules = path.join(wt, "front", "node_modules");
-  const rootMarker = path.join(root, "front", "node_modules", "pkg", "index.js");
+  const wtNodeModules = path.join(wt, "app", "node_modules");
+  const rootMarker = path.join(root, "app", "node_modules", "pkg", "index.js");
 
   const first = runScript(["link", wt, "--root", root]);
   assert.equal(first.status, 0, first.stderr);
-  assert.match(first.stdout, /LINK front\/node_modules/);
+  assert.match(first.stdout, /LINK app\/node_modules/);
   assert.equal(fs.lstatSync(wtNodeModules).isSymbolicLink(), true);
   assert.equal(
     fs.existsSync(path.join(wtNodeModules, "pkg", "index.js")),
@@ -71,11 +71,11 @@ test("link enlaza con lockfile equivalente (CRLF vs LF), es idempotente y unlink
 
   const second = runScript(["link", wt, "--root", root]);
   assert.equal(second.status, 0, second.stderr);
-  assert.match(second.stdout, /OK front\/node_modules \(ya enlazado\)/);
+  assert.match(second.stdout, /OK app\/node_modules \(ya enlazado\)/);
 
   const unlinked = runScript(["unlink", wt, "--root", root]);
   assert.equal(unlinked.status, 0, unlinked.stderr);
-  assert.match(unlinked.stdout, /UNLINK front\/node_modules/);
+  assert.match(unlinked.stdout, /UNLINK app\/node_modules/);
   assert.equal(fs.existsSync(wtNodeModules), false);
   assert.equal(fs.existsSync(rootMarker), true);
 });
@@ -88,24 +88,24 @@ test("link omite el enlace cuando el lockfile del worktree difiere del árbol pr
 
   const res = runScript(["link", wt, "--root", root]);
   assert.equal(res.status, 0, res.stderr);
-  assert.match(res.stdout, /SKIP front\/node_modules .*difiere/);
-  assert.equal(fs.existsSync(path.join(wt, "front", "node_modules")), false);
+  assert.match(res.stdout, /SKIP app\/node_modules .*difiere/);
+  assert.equal(fs.existsSync(path.join(wt, "app", "node_modules")), false);
 });
 
 test("link y unlink respetan un directorio real preexistente en el worktree", async (t) => {
   const { root, wt } = await setupFixture(t);
-  const localPkg = path.join(wt, "front", "node_modules", "local-only", "a.js");
+  const localPkg = path.join(wt, "app", "node_modules", "local-only", "a.js");
   await mkdir(path.dirname(localPkg), { recursive: true });
   await writeFile(localPkg, "1;\n");
 
   const linked = runScript(["link", wt, "--root", root]);
   assert.equal(linked.status, 0, linked.stderr);
-  assert.match(linked.stdout, /SKIP front\/node_modules \(ya existe directorio propio/);
+  assert.match(linked.stdout, /SKIP app\/node_modules \(ya existe directorio propio/);
   assert.equal(fs.existsSync(localPkg), true);
 
   const unlinked = runScript(["unlink", wt, "--root", root]);
   assert.equal(unlinked.status, 0, unlinked.stderr);
-  assert.match(unlinked.stdout, /KEEP front\/node_modules/);
+  assert.match(unlinked.stdout, /KEEP app\/node_modules/);
   assert.equal(fs.existsSync(localPkg), true);
 });
 

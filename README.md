@@ -76,7 +76,7 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | `/implementar` | Una tarea | Brief + `implementer`; gates y commit en el worktree del bloque. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
 | `/coordinar` | Bloque | Encadena las tareas listas y para en las paradas. |
-| `/preparar-carril` | Antes de coordinar un bloque | Crea el worktree del bloque, enlaza dependencias, indexa y mueve la sesión. |
+| `/preparar-carril` | Antes de coordinar un bloque | Crea el worktree del bloque, enlaza dependencias, indexa si CodeGraph está activo y mueve la sesión. |
 | `/curar` | Cierre de bloque o cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
 | `/openspec-review` | Antes de codificar o al cerrar un cambio | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
 | `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | Verifica, sincroniza y archiva. |
