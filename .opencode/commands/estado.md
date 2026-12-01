@@ -1,5 +1,5 @@
 ---
-description: "Muestra la tabla determinista de estado, la secuencia de comandos del usuario y el siguiente. Solo lectura."
+description: "Muestra la tabla determinista de estado, la secuencia de comandos del usuario y el siguiente. Solo lectura; NO ejecuta la recomendación."
 ---
 
 Ejecuta `node scripts/docs-sync.mjs --estado` y devuelve su salida **tal cual**. No añadas, quites ni reformatees nada. No ejecutes el `COMANDO` recomendado ni la `SECUENCIA`: solo los muestras.

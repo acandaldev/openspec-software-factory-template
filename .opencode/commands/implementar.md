@@ -1,5 +1,5 @@
 ---
-description: "Implementa una o varias tareas de un cambio OpenSpec delegando en implementer según el nivel ([FAST], NORMAL, [HARD]) y registrando agente y coste"
+description: "Implementa una o varias tareas de un cambio OpenSpec delegando en implementer según el nivel ([FAST], NORMAL, [HARD]) y registrando agente y coste. NO revisa (eso es /revisar) ni coordina el bloque (eso es /coordinar)."
 ---
 
 Coordina la implementación de la(s) tarea(s) indicada(s) delegando el trabajo en el subagente `implementer`.

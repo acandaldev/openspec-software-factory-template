@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,17 @@ test("template.json solo referencia comandos y agentes que existen", async () =>
   for (const agent of manifest.agents) {
     await stat(path.join(ROOT, ".opencode", "agents", `${agent}.md`));
   }
+});
+
+test("template.json lista todos los comandos y agentes del adaptador", async () => {
+  const files = async (dir) =>
+    (await readdir(path.join(ROOT, dir)))
+      .filter((file) => file.endsWith(".md"))
+      .map((file) => file.slice(0, -3))
+      .sort();
+
+  assert.deepEqual([...manifest.commands].sort(), await files(".opencode/commands"));
+  assert.deepEqual([...manifest.agents].sort(), await files(".opencode/agents"));
 });
 
 test("la tabla de comandos vive en README.md", async () => {

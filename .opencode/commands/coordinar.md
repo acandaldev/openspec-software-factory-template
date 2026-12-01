@@ -1,5 +1,5 @@
 ---
-description: "Encadena las tareas listas de un bloque de un cambio OpenSpec delegando en implementer y reviewer, con paradas tasadas"
+description: "Encadena las tareas listas de un bloque de un cambio OpenSpec delegando en implementer y reviewer, con paradas tasadas. NO crea el carril (eso es /preparar-carril) ni revisa artefactos."
 ---
 
 Coordina el bloque indicado de un cambio OpenSpec de principio a fin, sin pedir confirmación entre tareas.

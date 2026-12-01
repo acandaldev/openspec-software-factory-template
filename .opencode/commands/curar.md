@@ -1,5 +1,5 @@
 ---
-description: "Convierte la traza de un bloque o cambio (o de los últimos 7 días con `--semana`) en propuestas de refinamiento para docs/harness.md, con aprobación humana"
+description: "Convierte la traza de un bloque o cambio (o de los últimos 7 días con --semana) en propuestas de refinamiento para docs/harness.md, con aprobación humana. NO revisa código ni cambia reglas por su cuenta."
 ---
 
 Convierte la traza de un bloque o cambio, o de los últimos 7 días con `--semana`, en **propuestas** de refinamiento. No implementa, no revisa código y no cambia reglas sin aprobación.

@@ -1,5 +1,5 @@
 ---
-description: "Revisa la coherencia de un cambio OpenSpec con el subagente openspec-reviewer"
+description: "Revisa la coherencia de un cambio OpenSpec con el subagente openspec-reviewer. NO revisa código (eso es /revisar)."
 ---
 
 Usa el subagente `openspec-reviewer` para revisar el cambio OpenSpec indicado.

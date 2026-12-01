@@ -1,5 +1,5 @@
 ---
-description: "Revisa el código y tests de una tarea o bloque con el subagente reviewer según la matriz de AGENTS.md"
+description: "Revisa el código y tests de una tarea o bloque con el subagente reviewer según la matriz de AGENTS.md. NO revisa artefactos (eso es /openspec-review)."
 ---
 
 Usa el subagente `reviewer` para auditar la implementación contra el cambio OpenSpec indicado.

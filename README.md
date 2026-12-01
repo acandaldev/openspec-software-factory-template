@@ -115,6 +115,14 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 - Panel de métricas: la traza vive en git y en `tasks.md`.
 - Código, datos o infraestructura de ningún proyecto.
 
+## Límites conocidos
+
+- **OpenCode-only en la v0.1.** Cambiar de harness exige traducir `.opencode/`, `opencode.jsonc`, modelos y permisos.
+- **Sin hooks deterministas.** El template no instala guards que se ejecuten solos; las reglas viven en `AGENTS.md`, agentes y comandos, y en los gates de los scripts.
+- **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista.
+- **Bash, no PowerShell.** Los gates se encadenan en Git Bash o WSL.
+- **Sin auto-update.** Cada release se porta a mano; el template no cambia bajo los pies.
+
 ## Módulos opcionales
 
 - `codegraph`: índice local de código por MCP, **desactivado por defecto**. No es una dependencia del template ni de CI. Guía: `docs/codegraph.md`.

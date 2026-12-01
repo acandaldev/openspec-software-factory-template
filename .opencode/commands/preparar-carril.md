@@ -1,5 +1,5 @@
 ---
-description: "Prepara el worktree del bloque: rama, dependencias e índice, y mueve la sesión"
+description: "Prepara el worktree del bloque: rama, dependencias e índice, y mueve la sesión. NO implementa ni revisa."
 ---
 
 Prepara el carril del bloque indicado. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.

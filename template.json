@@ -1,6 +1,6 @@
 {
   "name": "openspec-software-factory-template",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "label": "v0.1",
   "harness": "opencode",
   "repository": "https://github.com/acandaldev/openspec-software-factory-template",
@@ -9,6 +9,7 @@
     "implementar",
     "revisar",
     "coordinar",
+    "preparar-carril",
     "curar",
     "openspec-review",
     "estado"
