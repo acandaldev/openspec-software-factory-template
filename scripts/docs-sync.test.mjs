@@ -253,7 +253,7 @@ async function makeEstadoProject() {
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   await writeFile(
     path.join(root, "openspec", "changes", "completo", "tasks.md"),
-    "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n",
+    "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n\n## Revisiones\n\n| Alcance | Veredicto | Agente | Coste | Fecha y hora |\n|---|---|---|---|---|\n| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |\n",
     "utf8",
   );
   await writeFile(
@@ -286,10 +286,65 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
   assert.match(out, /\| `completo` \| 2\/2 \| 1 \| — \| — \| — \| completo \| — \|/);
   assert.match(out, /\| `pendiente` \| 1\/3 \| 2 \| — \| — \| — \| listo \| — \|/);
   assert.match(out, /^COMANDO: \/opsx-archive completo$/m);
-  assert.match(out, /^SECUENCIA completo$/m);
+  assert.match(out, /^MOTIVO: todas las tareas están hechas$/m);
+  assert.match(out, /^SECUENCIA completo · 2\/2$/m);
+  assert.match(out, /^\[hecho\] \/openspec-review completo$/m);
+  assert.match(out, /^\[hecho\] \/preparar-carril completo 1$/m);
+  assert.match(out, /^\[hecho\] \/coordinar completo 1$/m);
   assert.match(out, /^\[siguiente\] \/opsx-archive completo$/m);
   assert.ok(!out.includes("/opsx-verify"), "verify no deja traza y no debe aparecer");
   assert.ok(!out.includes("/curar"), "curar se registra en el commit de archivo y no debe aparecer");
+});
+
+test("--estado no archiva un cambio completo sin la revisión de artefactos aprobada", async () => {
+  const root = await makeEstadoProject();
+  const tasks = "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n";
+  await writeFile(path.join(root, "openspec", "changes", "completo", "tasks.md"), tasks, "utf8");
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^COMANDO: \/openspec-review completo$/m);
+  assert.match(result.stdout, /^MOTIVO: artefactos sin revisar$/m);
+  assert.match(result.stdout, /^\[siguiente\] \/openspec-review completo$/m);
+  assert.match(result.stdout, /^\[pendiente\] \/opsx-archive completo$/m);
+});
+
+test("--estado conserva los bloques cerrados y marca el siguiente del bloque en curso", async () => {
+  const root = await makeEstadoProject();
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [x] 1.1 Hecha",
+    "",
+    "## 2. B",
+    "",
+    "- [ ] 2.1 Pendiente",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |",
+    "",
+  ].join("\n");
+  await writeFile(path.join(root, "openspec", "changes", "pendiente", "tasks.md"), tasks, "utf8");
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout;
+  assert.match(out, /^SECUENCIA pendiente · 1\/2$/m);
+  assert.match(out, /^\[hecho\] \/preparar-carril pendiente 1$/m);
+  assert.match(out, /^\[hecho\] \/coordinar pendiente 1$/m);
+  assert.match(out, /^\[siguiente\] \/preparar-carril pendiente 2$/m);
+  assert.match(out, /^\[pendiente\] \/coordinar pendiente 2$/m);
 });
 
 test("--estado resume los archivados y --historial los pinta", async () => {
@@ -390,7 +445,7 @@ test("--estado propone revisar los artefactos antes de coordinar un cambio sin e
   const out = result.stdout;
 
   assert.match(out, /^COMANDO: \/openspec-review nuevo$/m);
-  assert.match(out, /^SECUENCIA nuevo$/m);
+  assert.match(out, /^SECUENCIA nuevo · 0\/2$/m);
   assert.match(out, /^\[siguiente\] \/openspec-review nuevo$/m);
   assert.match(out, /^\[pendiente\] \/coordinar nuevo 1$/m);
 });

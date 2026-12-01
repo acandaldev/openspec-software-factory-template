@@ -313,55 +313,67 @@ function nextTaskCommand(row, plan) {
 }
 
 function rowCommand(row, plan) {
+  // El archivo exige la revisión de artefactos aprobada: un cambio completo sin
+  // `APROBADO` vuelve a revisión en vez de saltar al archivo.
+  if (row.review.status !== "approved") return `/openspec-review ${row.change}`;
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
   if (row.estado !== "listo") return "—";
-  if (!row.reviewed) return `/openspec-review ${row.change}`;
   if (row.needsLane) return `/preparar-carril ${row.change} ${plan.siguientes[0].bloque}`;
   return nextTaskCommand(row, plan) ?? "—";
 }
 
 function commandReason(row, plan) {
   if (row.estado === "bloqueado" || row.estado === "esperando") return row.motivo;
-  if (row.estado === "completo") return "todas las tareas están hechas";
   if (row.estado === "aparcado") return "sin tarea lista: revisa dependencias o divide la tarea";
-  if (row.review.status === "changes") {
-    return "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review";
+  if (row.review.status !== "approved") {
+    return row.review.status === "changes"
+      ? "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review"
+      : "artefactos sin revisar";
   }
-  if (!row.reviewed) return "artefactos sin revisar";
+  if (row.estado === "completo") return "todas las tareas están hechas";
   if (row.needsLane) return `falta el carril del bloque ${plan.siguientes[0].bloque}`;
   const next = plan.siguientes[0];
   return next ? `siguiente tarea lista del bloque ${next.bloque}` : "—";
 }
 
-// Secuencia de comandos que teclea el usuario, con su estado. Solo lista pasos
-// con traza legible: revisión, implementación y archivo. La verificación
-// (`/opsx-verify`) es advisory y la cubren la revisión y los gates del cierre
-// de bloque más el CI de la PR; la curación se registra en el commit de archivo
-// (fila de harness.md o «no hay nada que curar»). Los comandos de git, gates y
-// PR los ejecuta el coordinador y no aparecen aquí.
+// Secuencia de comandos que teclea el usuario, con su estado. Se dibuja un
+// tramo por bloque del plan: revisión de artefactos, carril e implementación de
+// cada bloque, y el archivo. Un bloque está hecho cuando lo están todas sus
+// tareas, así que los bloques ya cerrados siguen visibles (`[hecho]`) en vez de
+// desaparecer al avanzar. `[siguiente]` es el `COMANDO` recomendado del estado,
+// no una heurística: si no coincide con ningún tramo (estado bloqueado o
+// aparcado), no se marca ninguno. La verificación (`/opsx-verify`) es advisory y
+// la cubren la revisión y los gates del cierre de bloque más el CI de la PR; la
+// curación se registra en el commit de archivo. Los comandos de git, gates y PR
+// los ejecuta el coordinador y no aparecen aquí. `comandos.md` es auditoría y no
+// se lee: el plan de tareas es la fuente de verdad.
 function userSequence(row, plan) {
-  const reviewed = row.reviewed;
-  const implemented = row.total > 0 && row.done === row.total;
+  const blocks = [...new Set(plan.tareas.map((task) => task.bloque))]
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
   const next = plan.siguientes[0];
-  const laneBlock = next?.bloque ?? row.block;
-  const laneReady =
-    row.estado === "completo" ||
-    Boolean(row.blockLane) ||
-    (implemented && row.lane !== null);
-  const implementation = next?.nivel === "HARD"
-    ? `/implementar ${row.change} ${next.id}`
-    : `/coordinar ${row.change} ${row.block}`;
+  const nextBlock = next?.bloque;
   const steps = [
-    { command: `/openspec-review ${row.change}`, done: reviewed },
-    { command: `/preparar-carril ${row.change} ${laneBlock}`, done: laneReady },
-    { command: implementation, done: implemented },
-    { command: `/opsx-archive ${row.change}`, done: false },
+    { command: `/openspec-review ${row.change}`, done: row.review.status === "approved" },
   ];
-  const nextIndex = row.estado === "completo"
-    ? steps.length - 1
-    : row.estado === "listo"
-      ? steps.findIndex((step) => !step.done)
-      : -1;
+  for (const block of blocks) {
+    const tasks = plan.tareas.filter((task) => task.bloque === block);
+    const done = tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
+    const laneReady = done || (block === nextBlock && Boolean(row.blockLane));
+    // El tramo del bloque en curso usa el comando real (`/implementar` por
+    // tarea o `/coordinar` por bloque); los bloques cerrados se resumen como
+    // `/coordinar`, que es la unidad de bloque.
+    const implementation =
+      block === nextBlock && /^\/(?:implementar|coordinar)\b/.test(row.command)
+        ? row.command
+        : `/coordinar ${row.change} ${block}`;
+    steps.push({ command: `/preparar-carril ${row.change} ${block}`, done: laneReady });
+    steps.push({ command: implementation, done });
+  }
+  steps.push({ command: `/opsx-archive ${row.change}`, done: false });
+
+  // Solo se marca `[siguiente]` el tramo que coincide con la recomendación.
+  const nextIndex = steps.findIndex((step) => !step.done && step.command === row.command);
   return steps.map((step, index) => ({
     ...step,
     status: step.done ? "hecho" : index === nextIndex ? "siguiente" : "pendiente",
@@ -433,7 +445,7 @@ function archivedHint(names) {
   return `ARCHIVADOS: ${names.length} (último: ${names[names.length - 1]}) — usa --historial para verlos`;
 }
 
-function formatEstado(rows, command, hint = null, curation = null) {
+function formatEstado(rows, command, reason = "—", hint = null, curation = null) {
   const header = "| CAMBIO | TAREAS | BLOQUE | CARRIL | PR | CI | ESTADO | MOTIVO |";
   const separator = "|---|---|---|---|---|---|---|---|";
   const body = rows.length > 0
@@ -446,13 +458,18 @@ function formatEstado(rows, command, hint = null, curation = null) {
     : ["| — | — | — | — | — | — | — | — |"];
   const sequences = rows
     .filter((row) => Array.isArray(row.sequence) && row.sequence.length > 0)
-    .map((row) =>
-      [`SECUENCIA ${row.change}`, ...row.sequence.map((step) => `[${step.status}] ${step.command}`)].join("\n"),
-    );
+    .map((row) => {
+      const progress = row.total > 0 ? ` · ${row.done}/${row.total}` : "";
+      return [
+        `SECUENCIA ${row.change}${progress}`,
+        ...row.sequence.map((step) => `[${step.status}] ${step.command}`),
+      ].join("\n");
+    });
   const hintLine = hint ? `\n${hint}` : "";
   const curationLine = curation ? `\nCURACIÓN: ${curation}` : "";
   const sequenceBlock = sequences.length > 0 ? `\n\n${sequences.join("\n\n")}\n` : "\n";
-  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}${curationLine}${hintLine}${sequenceBlock}`;
+  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}
+MOTIVO: ${reason}${curationLine}${hintLine}${sequenceBlock}`;
 }
 
 async function buildEstado(historico = false) {
@@ -539,7 +556,6 @@ async function buildEstado(historico = false) {
       estado,
       motivo,
       review,
-      reviewed: Boolean(lane) || done > 0 || review.status === "approved",
       blockLane,
       needsLane,
       previousBlock,
@@ -743,8 +759,8 @@ if (registraFlag !== -1) {
 const estadoFlag = process.argv.indexOf("--estado");
 const historicoFlag = process.argv.includes("--historial");
 if (estadoFlag !== -1) {
-  const { rows, command, hint, curation } = await buildEstado(historicoFlag);
-  process.stdout.write(formatEstado(rows, command, hint, curation), () => process.exit(0));
+  const { rows, command, reason, hint, curation } = await buildEstado(historicoFlag);
+  process.stdout.write(formatEstado(rows, command, reason, hint, curation), () => process.exit(0));
 }
 
 const siguienteFlag = process.argv.indexOf("--siguiente");
