@@ -446,30 +446,40 @@ function archivedHint(names) {
 }
 
 function formatEstado(rows, command, reason = "—", hint = null, curation = null) {
-  const header = "| CAMBIO | TAREAS | BLOQUE | CARRIL | PR | CI | ESTADO | MOTIVO |";
-  const separator = "|---|---|---|---|---|---|---|---|";
+  // Tabla con anchos fijos: en Markdown vale igual, pero en la terminal
+  // monospaciada deja las columnas alineadas.
+  const header = ["CAMBIO", "TAREAS", "BLOQUE", "CARRIL", "PR", "CI", "ESTADO", "MOTIVO"];
   const body = rows.length > 0
     ? rows.map((row) => {
         const tasks = row.total === 0 ? "—" : `${row.done}/${row.total}`;
         const lane = row.lane ? `\`${row.lane}\`` : "—";
         const pr = row.pr ? `#${row.pr}` : row.prUnknown ? "?" : "—";
-        return `| \`${row.change}\` | ${tasks} | ${row.block} | ${lane} | ${pr} | ${row.ci} | ${row.estado} | ${row.motivo} |`;
+        return [`\`${row.change}\``, tasks, row.block, lane, pr, row.ci, row.estado, row.motivo];
       })
-    : ["| — | — | — | — | — | — | — | — |"];
+    : [header.map(() => "—")];
+  const widths = header.map((title, index) =>
+    Math.max(title.length, ...body.map((cells) => cells[index].length)),
+  );
+  const renderRow = (cells) => `| ${cells.map((cell, i) => cell.padEnd(widths[i])).join(" | ")} |`;
+  const table = [renderRow(header), `|${widths.map((w) => "-".repeat(w + 2)).join("|")}|`, ...body.map(renderRow)];
+  // Las etiquetas de estado se alinean a la más larga (`[pendiente]`).
+  const statusWidth = Math.max(
+    ...rows.flatMap((row) => (row.sequence ?? []).map((step) => step.status.length + 2)),
+    8,
+  );
   const sequences = rows
     .filter((row) => Array.isArray(row.sequence) && row.sequence.length > 0)
     .map((row) => {
       const progress = row.total > 0 ? ` · ${row.done}/${row.total}` : "";
       return [
         `SECUENCIA ${row.change}${progress}`,
-        ...row.sequence.map((step) => `[${step.status}] ${step.command}`),
+        ...row.sequence.map((step) => `[${step.status}]`.padEnd(statusWidth + 1) + step.command),
       ].join("\n");
     });
   const hintLine = hint ? `\n${hint}` : "";
   const curationLine = curation ? `\nCURACIÓN: ${curation}` : "";
   const sequenceBlock = sequences.length > 0 ? `\n\n${sequences.join("\n\n")}\n` : "\n";
-  return `${header}\n${separator}\n${body.join("\n")}\nCOMANDO: ${command}
-MOTIVO: ${reason}${curationLine}${hintLine}${sequenceBlock}`;
+  return `${table.join("\n")}\nCOMANDO: ${command}\nMOTIVO: ${reason}${curationLine}${hintLine}${sequenceBlock}`;
 }
 
 async function buildEstado(historico = false) {

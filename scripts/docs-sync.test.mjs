@@ -232,6 +232,10 @@ test("--plan falla con un ciclo o con una dependencia inexistente", async () => 
 });
 
 // ------------------------------------------------------------------ --estado
+// `--estado` alinea la tabla y la secuencia con espacios; las aserciones
+// comparan con un solo espacio para no depender del ancho de las columnas.
+const normalizeEstado = (stdout) => stdout.replace(/ {2,}/g, " ");
+
 
 const ESTADO_MEMORY = `# Memoria
 
@@ -279,10 +283,10 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^\| CAMBIO \| TAREAS \| BLOQUE \| CARRIL \| PR \| CI \| ESTADO \| MOTIVO \|$/m);
-  assert.ok(out.includes("|---|---|---|---|---|---|---|---|"));
+  assert.match(out, /^\|(?:-+\|){8}$/m);
   assert.match(out, /\| `completo` \| 2\/2 \| 1 \| — \| — \| — \| completo \| — \|/);
   assert.match(out, /\| `pendiente` \| 1\/3 \| 2 \| — \| — \| — \| listo \| — \|/);
   assert.match(out, /^COMANDO: \/opsx-archive completo$/m);
@@ -306,10 +310,10 @@ test("--estado no archiva un cambio completo sin la revisión de artefactos apro
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^COMANDO: \/openspec-review completo$/m);
-  assert.match(result.stdout, /^MOTIVO: artefactos sin revisar$/m);
-  assert.match(result.stdout, /^\[siguiente\] \/openspec-review completo$/m);
-  assert.match(result.stdout, /^\[pendiente\] \/opsx-archive completo$/m);
+  assert.match(normalizeEstado(result.stdout), /^COMANDO: \/openspec-review completo$/m);
+  assert.match(normalizeEstado(result.stdout), /^MOTIVO: artefactos sin revisar$/m);
+  assert.match(normalizeEstado(result.stdout), /^\[siguiente\] \/openspec-review completo$/m);
+  assert.match(normalizeEstado(result.stdout), /^\[pendiente\] \/opsx-archive completo$/m);
 });
 
 test("--estado conserva los bloques cerrados y marca el siguiente del bloque en curso", async () => {
@@ -339,7 +343,7 @@ test("--estado conserva los bloques cerrados y marca el siguiente del bloque en 
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
   assert.match(out, /^SECUENCIA pendiente · 1\/2$/m);
   assert.match(out, /^\[hecho\] \/preparar-carril pendiente 1$/m);
   assert.match(out, /^\[hecho\] \/coordinar pendiente 1$/m);
@@ -356,7 +360,7 @@ test("--estado resume los archivados y --historial los pinta", async () => {
   );
   assert.equal(estado.status, 0, estado.stderr);
   assert.match(
-    estado.stdout,
+    normalizeEstado(estado.stdout),
     /^ARCHIVADOS: 1 \(último: 2026-11-01-viejo\) — usa --historial para verlos$/m,
   );
 
@@ -367,7 +371,7 @@ test("--estado resume los archivados y --historial los pinta", async () => {
   );
   assert.equal(historial.status, 0, historial.stderr);
   assert.match(
-    historial.stdout,
+    normalizeEstado(historial.stdout),
     /\| `2026-11-01-viejo` \| 2\/2 \| 1 \| — \| — \| — \| archivado \| — \|/,
   );
   assert.ok(!historial.stdout.includes("ARCHIVADOS:"));
@@ -398,7 +402,7 @@ test("--estado recomienda /curar cuando solo hay curación pendiente", async () 
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^COMANDO: \/curar$/m);
+  assert.match(normalizeEstado(result.stdout), /^COMANDO: \/curar$/m);
   assert.match(
     result.stdout,
     /^CURACIÓN: 2 filas pendientes \(guard, fixtures\); ejecuta `\/curar`\.$/m,
@@ -442,7 +446,7 @@ test("--estado propone revisar los artefactos antes de coordinar un cambio sin e
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/openspec-review nuevo$/m);
   assert.match(out, /^SECUENCIA nuevo · 0\/2$/m);
@@ -479,7 +483,7 @@ test("--estado pide preparar el carril cuando la revisión está aprobada y falt
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/preparar-carril nuevo 1$/m);
   assert.match(out, /^\[hecho\] \/openspec-review nuevo$/m);
@@ -497,7 +501,7 @@ test("--estado avanza a coordinar cuando el carril del bloque ya existe", async 
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/coordinar nuevo 1$/m);
   assert.match(out, /^\[hecho\] \/preparar-carril nuevo 1$/m);
@@ -512,7 +516,7 @@ test("--estado mantiene la revisión cuando el veredicto es CAMBIOS NECESARIOS",
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/openspec-review nuevo$/m);
   assert.match(out, /^\[siguiente\] \/openspec-review nuevo$/m);
@@ -639,7 +643,7 @@ test("--estado bloquea el bloque siguiente si el carril anterior no está mergea
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: —$/m);
   assert.match(out, /\| `nuevo` \| 1\/2 \| 2 \| .* \| bloqueado \| mergea el bloque 1 \|/);
@@ -659,7 +663,7 @@ test("--estado avanza al bloque siguiente cuando el carril anterior está mergea
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/preparar-carril nuevo 2$/m);
   assert.match(out, /^\[siguiente\] \/preparar-carril nuevo 2$/m);
@@ -817,7 +821,7 @@ test("--estado no propone archivar con el carril del cambio sin mergear", async 
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: —$/m);
   assert.match(out, /\| bloqueado \| mergea el bloque 1 \|/);
@@ -839,7 +843,7 @@ test("--estado propone archivar con el carril del cambio mergeado", async () => 
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const out = result.stdout;
+  const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/opsx-archive nuevo$/m);
   assert.match(out, /\| completo \| — \|/);
