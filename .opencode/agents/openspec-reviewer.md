@@ -53,8 +53,8 @@ Devuelve un informe breve con:
 - Línea de trazabilidad: `Agente: <Entorno>/<Modelo> | Coste: <$X.XXX o ~Nk tok> | Fecha: <YYYY-MM-DD HH:mm>`.
 - Veredicto (coherente / incoherente) y el motivo en una frase. Si hay algún `CRITICAL` de cobertura, el veredicto es incoherente.
 - Matriz **escenario → tarea** con todos los escenarios del cambio; `sin tarea ni cobertura delegada citada` es `CRITICAL`, una cobertura delegada citada es `CUBIERTO (delegado)`, una tarea que solo cubre una parte es `WARNING` y un `SHALL`/`MUST` de entrega sin escenario que lo refleje es `CRITICAL`.
-- Hallazgos ordenados por severidad (CRITICAL, WARNING, SUGGESTION), cada uno con fichero y línea. Un mismo defecto que afecta a varios escenarios o tareas se reporta **una sola vez**, con la lista de afectados y la severidad máxima; no lo repitas por escenario.
-- Recomendación concreta por hallazgo.
+- Tabla de hallazgos con estas columnas exactas: `| ID | Severidad | Dónde | Qué | Recomendación |`. Los IDs son estables por ronda y por severidad (`C1`, `W1`, `S1`…). `Dónde` es `fichero:línea` (o `tasks.md:18` si el defecto es de una tarea). Un mismo defecto que afecta a varios escenarios o tareas se reporta **una sola vez**, con la lista de afectados y la severidad máxima; no lo repitas por escenario. No propongas disposición ni dueño: eso lo decide el coordinador con § Triaje.
+- Línea `Contadores: <n> C · <n> W · <n> S` con el recuento de la tabla, para la celda del veredicto.
 - Qué has comprobado y qué no has podido comprobar.
 
 No edites ficheros, no ejecutes comandos de escritura y no implementes nada.

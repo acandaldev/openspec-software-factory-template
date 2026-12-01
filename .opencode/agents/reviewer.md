@@ -277,7 +277,7 @@ Después:
 - Línea de trazabilidad: `Agente: <Entorno>/<Modelo (variante)> | Coste: <$X.XXX o ~Nk tok> | Fecha: <YYYY-MM-DD HH:mm>`. Incluye siempre la variante.
 - Resumen de 3 líneas como máximo.
 - Tabla **escenario → evidencia → estado** con todos los escenarios del alcance.
-- Hallazgos numerados por severidad: `CRITICAL`, `WARNING`, `SUGGESTION`. Cada uno con `archivo:línea`, qué incumple y qué se espera. Agrupa por causa raíz: un mismo defecto en varios escenarios se reporta una vez con la lista de afectados y la severidad máxima.
+- Hallazgos numerados con ID estable por ronda y severidad (`C1`, `W1`, `S1`…): `CRITICAL`, `WARNING`, `SUGGESTION`. Cada uno con `archivo:línea`, qué incumple y qué se espera. Agrupa por causa raíz: un mismo defecto en varios escenarios se reporta una vez con la lista de afectados y la severidad máxima. Devuélvelos también como tabla `| ID | Severidad | Dónde | Qué | Recomendación |` y añade la línea `Contadores: <n> C · <n> W · <n> S`. No propongas disposición ni dueño: eso lo decide el coordinador con § Triaje.
 - `No verificado` con el motivo.
 - `Opcional` para sugerencias que no bloquean.
 

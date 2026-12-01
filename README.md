@@ -78,7 +78,7 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | `/coordinar` | Bloque | Encadena las tareas listas y para en las paradas. |
 | `/preparar-carril` | Antes de coordinar un bloque | Crea el worktree del bloque, enlaza dependencias, indexa y mueve la sesión. |
 | `/curar` | Cierre de bloque o cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
-| `/openspec-review` | Antes de codificar o al cerrar un cambio | Revisa coherencia entre artefactos. |
+| `/openspec-review` | Antes de codificar o al cerrar un cambio | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
 | `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | Verifica, sincroniza y archiva. |
 
 `/opsx-*` vienen de OpenSpec; el resto los aporta el template.
