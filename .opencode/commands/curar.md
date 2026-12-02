@@ -15,7 +15,7 @@ Argumentos: `$ARGUMENTS`
 - La cadencia la fija `AGENTS.md` § Comandos; este comando no la redefine.
 - Si es `--semana`, usa `git log --since="7 days ago"` y revisa `MEMORY.md` § Pendiente; si no hay traza, para.
 - Sin argumentos, lee la línea `**Curación**` de `MEMORY.md` § Pendiente y trabaja con la evidencia de la tanda anterior; no rebarre la semana.
-- Si es `<cambio> [bloque]`, lee solo `openspec/changes/<cambio>/tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero. Usa el rango de commits del bloque o del cambio; si está en un worktree, usa su ruta.
+- Si es `<cambio> [bloque]`, lee solo `openspec/changes/<cambio>/tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero. Usa el rango de commits del bloque o del cambio; si está en un worktree, usa su ruta. Si el cambio ya tiene todas las tareas hechas y sus bloques están mergeados, antes de dejarlo listo para archivar retira cualquier carril mergeado abierto ejecutando desde la raíz `node scripts/worktree-deps.mjs close "<cambio>"` (idempotente; no toca ramas sin mergear).
 - No leas código de producción salvo que la traza lo exija. El curador trabaja con evidencia, no con el diff completo.
 
 ## 2. Evidencia

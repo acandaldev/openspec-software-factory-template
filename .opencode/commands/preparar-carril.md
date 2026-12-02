@@ -1,8 +1,8 @@
 ---
-description: "Prepara el worktree del bloque de forma determinista y transaccional: rama, dependencias e índice, y mueve la sesión. NO implementa ni revisa."
+description: "Opcional (mantenimiento): prepara el worktree de un bloque por separado con validación determinista y rollback. En el flujo habitual /coordinar e /implementar ya abren el carril automáticamente."
 ---
 
-Prepara el carril del bloque indicado desde el árbol principal del repositorio. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
+Prepara el carril del bloque indicado desde el árbol principal del repositorio. Es un comando **opcional de mantenimiento** para preparar un worktree sin arrancar tareas; en el flujo habitual, `/coordinar` e `/implementar` ya ejecutan `worktree-deps.mjs open` automáticamente. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
 
 Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
@@ -18,7 +18,7 @@ Ejecuta desde la raíz del repositorio:
 node scripts/worktree-deps.mjs open "<cambio>" "<bloque>"
 ```
 
-El script comprueba en código que el árbol principal es la raíz real y está limpio, que `docs.mainBranch` coincide `0 0` con `origin`, que la revisión `artefactos` está en `APROBADO`, que `docs-sync --plan` tiene tareas listas en el bloque, que los bloques anteriores están hechos, mergeados y con su worktree cerrado, y que el carril aún no existe. Después crea `paralelo/<cambio>-<bloque>` (`feat/<cambio>-<bloque>`), enlaza `worktree.sharedDirs` en modo `--strict` e indexa con CodeGraph solo si está instalado (`command -v codegraph`); si cualquier paso posterior a `git worktree add` falla, deshace enlaces, worktree y rama automáticamente.
+El script comprueba en código que el árbol principal es la raíz real y está limpio, sincroniza `docs.mainBranch` con `--ff-only` si está detrás de `origin` (y rechaza si está delante), verifica que la revisión `artefactos` está en `APROBADO`, que `docs-sync --plan` tiene tareas listas en el bloque, que los bloques anteriores están hechos y mergeados (retirando automáticamente sus carriles mergeados y limpios si aún seguían abiertos), y que el carril aún no existe. Después crea `paralelo/<cambio>-<bloque>` (`feat/<cambio>-<bloque>`), enlaza `worktree.sharedDirs` en modo `--strict` e indexa con CodeGraph solo si está instalado (`command -v codegraph`); si cualquier paso posterior a `git worktree add` falla, deshace enlaces, worktree y rama automáticamente.
 
 Si el script devuelve error, **para y muéstralo**: no crees la rama ni el worktree a mano.
 

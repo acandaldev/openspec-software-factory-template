@@ -224,11 +224,13 @@ function laneFor(change, branches, mergedBranches = [], worktrees = new Map()) {
       branch === `paralelo/${change}` ||
       branch.startsWith(`paralelo/${change}-`))
     .sort((a, b) => {
-      // Prioriza carriles activos (sin mergear o con worktree aún abierto) frente
-      // a ramas antiguas ya mergeadas sin worktree, para que no contaminen PR/CI/sucio.
-      const activeA = !mergedBranches.includes(a) || worktrees.has(a) ? 0 : 1;
-      const activeB = !mergedBranches.includes(b) || worktrees.has(b) ? 0 : 1;
-      if (activeA !== activeB) return activeA - activeB;
+      // Prioriza carriles sin mergear (0), luego mergeados con worktree abierto (1)
+      // y por último ramas mergeadas sin worktree (2), para que un bloque viejo no
+      // contamine PR/CI/sucio de un bloque nuevo.
+      const priority = (name) => (!mergedBranches.includes(name) ? 0 : worktrees.has(name) ? 1 : 2);
+      const pa = priority(a);
+      const pb = priority(b);
+      if (pa !== pb) return pa - pb;
       const na = Number(a.match(/-(\d+)$/)?.[1] ?? 0);
       const nb = Number(b.match(/-(\d+)$/)?.[1] ?? 0);
       return na - nb || a.localeCompare(b);
@@ -322,14 +324,10 @@ function rowCommand(row, plan) {
   // El archivo exige la revisión de artefactos aprobada: un cambio completo sin
   // `APROBADO` vuelve a revisión en vez de saltar al archivo.
   if (row.review.status !== "approved") return `/openspec-review ${row.change}`;
-  if (row.pendingCloseBlock !== null) {
-    return `/cerrar-carril ${row.change} ${row.pendingCloseBlock}`;
-  }
   if (row.estado === "bloqueado" || row.estado === "esperando" || row.estado === "aparcado") {
     return "—";
   }
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
-  if (row.needsLane) return `/preparar-carril ${row.change} ${plan.siguientes[0].bloque}`;
   return nextTaskCommand(row, plan) ?? "—";
 }
 
@@ -341,43 +339,47 @@ function commandReason(row, plan) {
       ? "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review"
       : "artefactos sin revisar";
   }
-  if (row.pendingCloseBlock !== null) {
-    return `el carril del bloque ${row.pendingCloseBlock} está mergeado y su worktree sigue abierto`;
+  if (row.estado === "completo") {
+    return row.pendingCloseBlock !== null
+      ? `todas las tareas están hechas (al archivar se retira el carril mergeado del bloque ${row.pendingCloseBlock})`
+      : "todas las tareas están hechas";
   }
-  if (row.estado === "completo") return "todas las tareas están hechas";
-  if (row.needsLane) return `falta el carril del bloque ${plan.siguientes[0].bloque}`;
   const next = plan.siguientes[0];
-  return next ? `siguiente tarea lista del bloque ${next.bloque}` : "—";
+  if (!next) return "—";
+  if (row.pendingCloseBlock !== null && row.needsLane) {
+    return `siguiente tarea lista del bloque ${next.bloque} (cerrará el carril ${row.pendingCloseBlock} y abrirá el ${next.bloque})`;
+  }
+  if (row.needsLane) {
+    return `siguiente tarea lista del bloque ${next.bloque} (abrirá el carril)`;
+  }
+  return `siguiente tarea lista del bloque ${next.bloque}`;
 }
 
 // Secuencia de comandos que teclea el usuario, con su estado. Se dibuja un
-// tramo por bloque del plan: revisión de artefactos, apertura, implementación y
-// cierre de cada bloque, y el archivo. Un bloque está hecho cuando lo están todas sus
-// tareas, así que los bloques ya cerrados siguen visibles (`[hecho]`) en vez de
-// desaparecer al avanzar. `[siguiente]` es el `COMANDO` recomendado del estado,
-// no una heurística: si no coincide con ningún tramo (estado bloqueado o
-// aparcado), no se marca ninguno. La verificación (`/opsx-verify`) es advisory y
-// la cubren la revisión y los gates del cierre de bloque más el CI de la PR; la
-// curación se registra en el commit de archivo. Los comandos de git, gates y PR
-// los ejecuta el coordinador y no aparecen aquí. `comandos.md` es auditoría y no
-// se lee: el plan de tareas es la fuente de verdad.
+// tramo por bloque del plan: revisión de artefactos, implementación de cada
+// bloque (que abre el carril y retira el anterior mergeado automáticamente) y
+// el archivo (que retira cualquier carril mergeado pendiente). Un bloque está
+// hecho cuando lo están todas sus tareas, así que los bloques ya cerrados
+// siguen visibles (`[hecho]`) en vez de desaparecer al avanzar. `[siguiente]`
+// es el `COMANDO` recomendado del estado, no una heurística: si no coincide con
+// ningún tramo (estado bloqueado o aparcado), no se marca ninguno. La
+// verificación (`/opsx-verify`) es advisory y la cubren la revisión y los gates
+// del cierre de bloque más el CI de la PR; la curación se registra en el commit
+// de archivo. Los comandos de git, carril, gates y PR los ejecuta el
+// coordinador y no aparecen aquí. `comandos.md` es auditoría y no se lee: el
+// plan de tareas es la fuente de verdad.
 function userSequence(row, plan) {
   const blocks = [...new Set(plan.tareas.map((task) => task.bloque))]
     .filter(Number.isFinite)
     .sort((a, b) => a - b);
   const next = plan.siguientes[0];
   const nextBlock = next?.bloque;
-  const openMergedBlocks = row.openMergedBlocks ?? [];
-  const unmergedBlocks = row.unmergedBlocks ?? [];
   const steps = [
     { command: `/openspec-review ${row.change}`, done: row.review.status === "approved" },
   ];
   for (const block of blocks) {
     const tasks = plan.tareas.filter((task) => task.bloque === block);
     const done = tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
-    const laneReady = done || (block === nextBlock && Boolean(row.blockLane));
-    const laneClosed =
-      done && !unmergedBlocks.includes(block) && !openMergedBlocks.includes(block);
     // El tramo del bloque en curso usa el comando real (`/implementar` por
     // tarea o `/coordinar` por bloque); los bloques cerrados se resumen como
     // `/coordinar`, que es la unidad de bloque.
@@ -385,9 +387,7 @@ function userSequence(row, plan) {
       block === nextBlock && /^\/(?:implementar|coordinar)\b/.test(row.command)
         ? row.command
         : `/coordinar ${row.change} ${block}`;
-    steps.push({ command: `/preparar-carril ${row.change} ${block}`, done: laneReady });
     steps.push({ command: implementation, done });
-    steps.push({ command: `/cerrar-carril ${row.change} ${block}`, done: laneClosed });
   }
   steps.push({ command: `/opsx-archive ${row.change}`, done: false });
 

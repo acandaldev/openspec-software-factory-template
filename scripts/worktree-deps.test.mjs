@@ -282,7 +282,7 @@ test("open rechaza una rama que ya existe en origin", async (t) => {
   assert.match(opened.stderr, /ya existe en origin/);
 });
 
-test("open rechaza el bloque siguiente si el worktree anterior sigue abierto", async (t) => {
+test("open cierra automáticamente el carril anterior mergeado y limpio al abrir el siguiente bloque", async (t) => {
   const tasks = [
     "# Tareas",
     "",
@@ -303,12 +303,97 @@ test("open rechaza el bloque siguiente si el worktree anterior sigue abierto", a
   ].join("\n");
   const { root } = await setupLaneFixture(t, { tasks });
   const previousLane = path.join(root, "paralelo", "demo-1");
+  const nextLane = path.join(root, "paralelo", "demo-2");
   assert.equal(git(root, ["branch", "feat/demo-1"]).status, 0);
   assert.equal(git(root, ["worktree", "add", previousLane, "feat/demo-1"]).status, 0);
 
   const opened = runScript(["open", "demo", "2", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.equal(opened.status, 0, opened.stderr);
+  assert.match(opened.stdout, /CLOSE feat\/demo-1/);
+  assert.match(opened.stdout, /OPEN feat\/demo-2/);
+  assert.equal(fs.existsSync(previousLane), false);
+  assert.equal(git(root, ["branch", "--list", "feat/demo-1"]).stdout.trim(), "");
+  assert.equal(fs.existsSync(nextLane), true);
+});
+
+test("open rechaza abrir el bloque siguiente si el carril anterior mergeado está sucio", async (t) => {
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [x] 1.1 Hecha",
+    "",
+    "## 2. B",
+    "",
+    "- [ ] 2.1 Pendiente",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-12-02 12:00 |",
+    "",
+  ].join("\n");
+  const { root } = await setupLaneFixture(t, { tasks });
+  const previousLane = path.join(root, "paralelo", "demo-1");
+  const nextLane = path.join(root, "paralelo", "demo-2");
+  assert.equal(git(root, ["branch", "feat/demo-1"]).status, 0);
+  assert.equal(git(root, ["worktree", "add", previousLane, "feat/demo-1"]).status, 0);
+  await writeFile(path.join(previousLane, "sucio.txt"), "x\n", "utf8");
+
+  const opened = runScript(["open", "demo", "2", "--root", root, "--no-fetch", "--no-codegraph"]);
   assert.notEqual(opened.status, 0);
-  assert.match(opened.stderr, /worktree del bloque 1 sigue abierto/);
+  assert.match(opened.stderr, /cambios sin commitear/);
+  assert.equal(fs.existsSync(previousLane), true);
+  assert.equal(fs.existsSync(nextLane), false);
+});
+
+test("open sincroniza main con ff-only cuando está detrás de origin antes de abrir el bloque", async (t) => {
+  const { root, lane } = await setupLaneFixture(t);
+  const baseDir = path.dirname(root);
+  const bare = path.join(baseDir, "origin-ff.git");
+  const peer = path.join(baseDir, "peer");
+  assert.equal(git(baseDir, ["init", "--bare", "-b", "main", bare]).status, 0);
+  assert.equal(git(root, ["remote", "add", "origin", bare]).status, 0);
+  assert.equal(git(root, ["push", "-u", "origin", "main"]).status, 0);
+
+  assert.equal(git(baseDir, ["clone", bare, peer]).status, 0);
+  await writeFile(path.join(peer, "remoto.txt"), "ok\n", "utf8");
+  assert.equal(git(peer, ["add", "remoto.txt"]).status, 0);
+  assert.equal(commit(peer, "remoto").status, 0);
+  assert.equal(git(peer, ["push", "origin", "HEAD:main"]).status, 0);
+
+  const opened = runScript(["open", "demo", "1", "--root", root, "--no-codegraph"]);
+  assert.equal(opened.status, 0, opened.stderr);
+  assert.match(opened.stdout, /PULL main \(ff-only\)/);
+  assert.match(opened.stdout, /OPEN feat\/demo-1/);
+  assert.equal(fs.existsSync(path.join(lane, "remoto.txt")), true);
+});
+
+test("close sin bloque cierra todos los carriles mergeados y es idempotente si no hay ninguno", async (t) => {
+  const { root, lane } = await setupLaneFixture(t);
+  const noopBefore = runScript(["close", "demo", "--root", root, "--no-fetch"]);
+  assert.equal(noopBefore.status, 0, noopBefore.stderr);
+  assert.match(noopBefore.stdout, /NOOP sin carriles abiertos para demo/);
+
+  assert.equal(
+    runScript(["open", "demo", "1", "--root", root, "--no-fetch", "--no-codegraph"]).status,
+    0,
+  );
+  await writeFile(path.join(lane, "work.txt"), "x\n", "utf8");
+  assert.equal(git(lane, ["add", "work.txt"]).status, 0);
+  assert.equal(commit(lane, "work").status, 0);
+  assert.equal(git(root, ["merge", "--no-ff", "feat/demo-1", "-m", "merge"]).status, 0);
+
+  const closedAll = runScript(["close", "demo", "--root", root, "--no-fetch"]);
+  assert.equal(closedAll.status, 0, closedAll.stderr);
+  assert.match(closedAll.stdout, /CLOSE feat\/demo-1/);
+  assert.equal(fs.existsSync(lane), false);
+
+  const noopAfter = runScript(["close", "demo", "--root", root, "--no-fetch"]);
+  assert.equal(noopAfter.status, 0, noopAfter.stderr);
+  assert.match(noopAfter.stdout, /NOOP sin carriles abiertos para demo/);
 });
 
 test("unlink limpia .codegraph del worktree antes de retirarlo", async (t) => {

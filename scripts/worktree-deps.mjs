@@ -3,7 +3,7 @@
 //   node scripts/worktree-deps.mjs link <ruta-worktree> [--root <raiz>] [--strict]
 //   node scripts/worktree-deps.mjs unlink <ruta-worktree> [--root <raiz>]
 //   node scripts/worktree-deps.mjs open <cambio> <bloque> [--root <raiz>] [--dry-run] [--no-fetch] [--no-codegraph]
-//   node scripts/worktree-deps.mjs close <cambio> <bloque> [--root <raiz>] [--dry-run] [--no-fetch]
+//   node scripts/worktree-deps.mjs close <cambio> [bloque] [--root <raiz>] [--dry-run] [--no-fetch]
 //
 // Lee `worktree.sharedDirs` y `docs.mainBranch` de `harness.config.json`.
 
@@ -17,7 +17,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const USAGE =
   "Uso:\n" +
   "  node scripts/worktree-deps.mjs <link|unlink> <ruta-worktree> [--root <ruta-raiz>] [--strict]\n" +
-  "  node scripts/worktree-deps.mjs <open|close> <cambio> <bloque> [--root <ruta-raiz>] [--dry-run] [--no-fetch] [--no-codegraph]";
+  "  node scripts/worktree-deps.mjs open <cambio> <bloque> [--root <ruta-raiz>] [--dry-run] [--no-fetch] [--no-codegraph]\n" +
+  "  node scripts/worktree-deps.mjs close <cambio> [bloque] [--root <ruta-raiz>] [--dry-run] [--no-fetch]";
 
 function parseArgs(argv) {
   let root = path.resolve(HERE, "..");
@@ -52,9 +53,13 @@ function parseArgs(argv) {
     if (!arg1 || positional.length > 2) throw new Error(USAGE);
     return { action, worktree: path.resolve(arg1), root, strict };
   }
-  if (action === "open" || action === "close") {
+  if (action === "open") {
     if (!arg1 || !arg2 || positional.length > 3) throw new Error(USAGE);
     return { action, change: arg1, block: arg2, root, dryRun, noFetch, noCodegraph };
+  }
+  if (action === "close") {
+    if (!arg1 || positional.length > 3) throw new Error(USAGE);
+    return { action, change: arg1, block: arg2 ?? null, root, dryRun, noFetch, noCodegraph };
   }
   throw new Error(USAGE);
 }
@@ -309,10 +314,14 @@ function assertMainRepositoryRoot(root) {
   }
 }
 
-function validateLaneArgs(change, block) {
+function validateChangeArg(change) {
   if (!/^[a-z0-9][a-z0-9-]*$/i.test(change)) {
     throw new Error(`Nombre de cambio inválido: "${change}".`);
   }
+}
+
+function validateLaneArgs(change, block) {
+  validateChangeArg(change);
   if (!/^\d+$/.test(String(block)) || Number(block) < 1) {
     throw new Error(`Número de bloque inválido: "${block}".`);
   }
@@ -402,10 +411,28 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
       "comparar con origin",
     );
     const [behind, ahead] = counts.split(/\s+/).map(Number);
-    if (behind !== 0 || ahead !== 0) {
+    if (ahead !== 0) {
       throw new Error(
         `${mainBranch} no está en 0 0 respecto a origin/${mainBranch} (${behind} detrás, ${ahead} delante).`,
       );
+    }
+    if (behind !== 0) {
+      const currentBranch = git(root, ["symbolic-ref", "--short", "HEAD"]);
+      if (currentBranch.status !== 0 || currentBranch.stdout.trim() !== mainBranch) {
+        throw new Error(
+          `${mainBranch} está ${behind} commits detrás de origin/${mainBranch}; cambia a ${mainBranch} o sincronízala.`,
+        );
+      }
+      if (dryRun) {
+        console.log(`DRY-RUN pull ${mainBranch} (ff-only)`);
+      } else {
+        gitMust(
+          root,
+          ["pull", "--ff-only", "origin", mainBranch],
+          `git pull --ff-only origin ${mainBranch}`,
+        );
+        console.log(`PULL ${mainBranch} (ff-only)`);
+      }
     }
   }
 
@@ -439,9 +466,13 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
     throw new Error(`El bloque ${blockNum} no tiene tareas listas (revisa sus dependencias).`);
   }
 
-  const branches = listBranches(root);
-  const mergedBranches = listMergedBranches(root, mainBranch);
-  const { byBranch, paths: wtPaths } = listWorktrees(root);
+  let branches = listBranches(root);
+  const targetBase =
+    hasOrigin && refExists(root, `refs/remotes/origin/${mainBranch}`)
+      ? `origin/${mainBranch}`
+      : mainBranch;
+  const mergedBranches = listMergedBranches(root, targetBase);
+  let { byBranch, paths: wtPaths } = listWorktrees(root);
 
   const prevBlocks = [
     ...new Set(plan.tareas.map((t) => t.bloque).filter((b) => Number.isFinite(b) && b < blockNum)),
@@ -456,11 +487,18 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
       if (branches.includes(prevBranch) && !mergedBranches.includes(prevBranch)) {
         throw new Error(`El bloque ${prev} (${prevBranch}) aún no está mergeado en ${mainBranch}.`);
       }
-      if (byBranch.has(prevBranch)) {
-        throw new Error(
-          `El worktree del bloque ${prev} sigue abierto; ejecuta /cerrar-carril ${change} ${prev} antes de abrir el bloque ${blockNum}.`,
-        );
-      }
+    }
+    const prevWtPath = path.resolve(root, "paralelo", `${change}-${prev}`);
+    const hasPrevLane =
+      prevCandidates.some((b) => branches.includes(b) || byBranch.has(b)) ||
+      wtPaths.some((p) => samePath(p, prevWtPath)) ||
+      fs.existsSync(prevWtPath);
+    if (hasPrevLane) {
+      // Cierra automáticamente el carril anterior ya mergeado (con todas las
+      // comprobaciones de limpieza, PR cerrada y cero junctions vivos).
+      closeLane({ root, change, block: prev, dryRun, noFetch, skipFetch: true });
+      branches = listBranches(root);
+      ({ byBranch, paths: wtPaths } = listWorktrees(root));
     }
   }
 
@@ -556,7 +594,7 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
   console.log(`OPEN ${branchName} -> ${wtPath}`);
 }
 
-function closeLane({ root, change, block, dryRun, noFetch }) {
+function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) {
   const blockNum = validateLaneArgs(change, block);
   assertMainRepositoryRoot(root);
   const { sharedDirs, mainBranch } = loadHarnessConfig(root);
@@ -588,7 +626,7 @@ function closeLane({ root, change, block, dryRun, noFetch }) {
   }
 
   const hasOrigin = hasOriginRemote(root);
-  if (hasOrigin && !noFetch) {
+  if (hasOrigin && !noFetch && !skipFetch) {
     gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
   }
   const targetBase =
@@ -683,6 +721,50 @@ function closeLane({ root, change, block, dryRun, noFetch }) {
   console.log(`CLOSE ${branchName}`);
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function closeAllChangeLanes({ root, change, dryRun, noFetch }) {
+  validateChangeArg(change);
+  assertMainRepositoryRoot(root);
+  const { mainBranch } = loadHarnessConfig(root);
+
+  if (!refExists(root, `refs/heads/${mainBranch}`)) {
+    throw new Error(`La rama principal configurada ("${mainBranch}") no existe en el repositorio.`);
+  }
+
+  const blocks = new Set();
+  const branchRe = new RegExp(`^(?:feat|paralelo)/${escapeRegExp(change)}-(\\d+)$`);
+  for (const branch of listBranches(root)) {
+    const m = branchRe.exec(branch);
+    if (m) blocks.add(Number(m[1]));
+  }
+  const dirRe = new RegExp(`^${escapeRegExp(change)}-(\\d+)$`);
+  const paraleloRoot = path.join(root, "paralelo");
+  if (fs.existsSync(paraleloRoot)) {
+    for (const entry of fs.readdirSync(paraleloRoot, { withFileTypes: true })) {
+      const m = dirRe.exec(entry.name);
+      if (m) blocks.add(Number(m[1]));
+    }
+  }
+
+  const ordered = [...blocks].sort((a, b) => a - b);
+  if (ordered.length === 0) {
+    console.log(`NOOP sin carriles abiertos para ${change}`);
+    return;
+  }
+
+  const hasOrigin = hasOriginRemote(root);
+  if (hasOrigin && !noFetch) {
+    gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
+  }
+
+  for (const blockNum of ordered) {
+    closeLane({ root, change, block: blockNum, dryRun, noFetch, skipFetch: true });
+  }
+}
+
 try {
   const parsed = parseArgs(process.argv.slice(2));
   if (parsed.action === "link") {
@@ -693,6 +775,8 @@ try {
     unlinkSharedDirs(parsed.root, parsed.worktree, sharedDirs);
   } else if (parsed.action === "open") {
     openLane(parsed);
+  } else if (parsed.block === null) {
+    closeAllChangeLanes(parsed);
   } else {
     closeLane(parsed);
   }

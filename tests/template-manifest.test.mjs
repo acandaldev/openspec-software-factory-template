@@ -51,10 +51,14 @@ test("los comandos de carril no asumen rutas del proyecto de origen", async () =
   assert.match(worktreeDeps, /hasCommand\("codegraph"\)/);
 });
 
-test("los comandos de carril delegan en el script determinista", async () => {
+test("los comandos de carril y coordinación delegan en el script determinista", async () => {
+  const coordinar = await readFile(path.join(ROOT, ".opencode/commands/coordinar.md"), "utf8");
+  const curar = await readFile(path.join(ROOT, ".opencode/commands/curar.md"), "utf8");
   const preparar = await readFile(path.join(ROOT, ".opencode/commands/preparar-carril.md"), "utf8");
   const cerrar = await readFile(path.join(ROOT, ".opencode/commands/cerrar-carril.md"), "utf8");
 
+  assert.match(coordinar, /worktree-deps\.mjs open/);
+  assert.match(curar, /worktree-deps\.mjs close/);
   assert.match(preparar, /worktree-deps\.mjs open/);
   assert.match(cerrar, /worktree-deps\.mjs close/);
 });

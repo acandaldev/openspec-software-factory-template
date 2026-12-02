@@ -12,7 +12,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). Aplica la fila del
 
 ## Rama y PR
 
-Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer`, si la tarea cambia código y el carril no existe, ejecuta desde la raíz `node scripts/worktree-deps.mjs open <cambio> <bloque>` (misma validación y rollback que `/preparar-carril`); si ya existe, reutilízalo. No crees ramas ni worktrees a mano. Comprueba que está limpio (`git status`) antes de cada invocación.
+Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer`, si la tarea cambia código y el carril `paralelo/<cambio>-<bloque>` no existe, mueve la sesión a la raíz (si estaba en otro worktree), ejecuta `node scripts/worktree-deps.mjs open "<cambio>" "<bloque>"` (sincroniza `docs.mainBranch` con `--ff-only`, cierra automáticamente cualquier carril anterior ya mergeado, valida `APROBADO` y `--plan`, enlaza con `--strict` y hace rollback si falla) y mueve la sesión al worktree; si ya existe, reutilízalo. No crees ramas ni worktrees a mano. Comprueba que está limpio (`git status`) antes de cada invocación.
 
 ## Reglas para esta sesión principal (coordinador)
 

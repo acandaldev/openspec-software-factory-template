@@ -1,5 +1,5 @@
 ---
-description: "Encadena las tareas listas de un bloque de un cambio OpenSpec delegando en implementer y reviewer, con paradas tasadas. NO crea el carril (eso es /preparar-carril) ni revisa artefactos."
+description: "Encadena las tareas listas de un bloque de un cambio OpenSpec delegando en implementer y reviewer, abriendo el carril automáticamente (y cerrando el anterior si ya está mergeado). NO revisa artefactos."
 ---
 
 Coordina el bloque indicado de un cambio OpenSpec de principio a fin, sin pedir confirmación entre tareas.
@@ -10,7 +10,9 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
 1. **No implementes ni revises aquí.** Delega siempre en `implementer` y `reviewer` con el mismo brief y los mismos gates que `/implementar` y `/revisar`; esta sesión escribe el brief, verifica y encadena. No uses `/opsx-apply` para implementar tareas: el cauce es este comando.
 2. **El orden lo da el plan, no la memoria**: `node scripts/docs-sync.mjs --plan <cambio>` y toma, en orden, las tareas con `bloque == <bloque>`, `estado: pendiente` y todas sus `deps` en `hecha`. Si el plan falla (ciclo, dependencia rota), PARA y muestra el error.
-3. **Antes de empezar**: worktree del bloque limpio y al día con la rama principal; si no lo está, PARA y dilo. No abras un carril nuevo.
+3. **Carril del bloque (automático y determinista)**:
+   - Si el carril `paralelo/<cambio>-<bloque>` **no existe todavía**: mueve la sesión a la raíz del repositorio (si estaba en otro worktree), ejecuta `node scripts/worktree-deps.mjs open "<cambio>" "<bloque>"` (sincroniza `docs.mainBranch` con `--ff-only`, cierra automáticamente cualquier carril anterior ya mergeado, valida `APROBADO` y `--plan`, crea worktree/rama, enlaza `worktree.sharedDirs` con `--strict`, indexa con CodeGraph si está instalado y hace rollback si falla) y mueve la sesión al worktree (`session_move` a `paralelo/<cambio>-<bloque>`). Si el script falla, **PARA y muestra el error**; no crees ramas ni worktrees a mano.
+   - Si el carril **ya existe**: comprueba que el worktree está limpio y al día con la rama principal (si no lo está, PARA y dilo) y trabaja ahí.
 4. **Nivel de cada tarea**: aplica la columna «Ejecución» de `AGENTS.md` § Comandos («Modelo por nivel»). No mezcles niveles en un lote: el modelo lo fija el nivel más alto.
 5. **Bucle por lote de nivel**: agrupa las tareas listas del mismo nivel hasta el tope de la columna «Ejecución» de `AGENTS.md`, pasa el rango en un solo brief con las claves `Brief-*` a `implementer` y deja que commitee una tarea = un commit. **No empujes por tarea ni por lote**: el push es del bloque y el CI de código se espera al abrir la PR (paso 7). Revisión: `[HARD]` tras cada tarea; NORMAL y `[FAST]` al cerrar el bloque, antes de la PR (excepción: el primer lote del carril se revisa antes de seguir); si el veredicto es `CAMBIOS NECESARIOS`, delta al implementer vivo (máx. 3 rondas, tope obligatorio). El brief no endurece el protocolo: las mutaciones y pasadas verdes las fija `implementer.md` según el nivel; si hace falta más evidencia, sube el nivel de la tarea, no la cifra.
 6. **Paradas**: informa con una línea de motivo y termina el bucle.

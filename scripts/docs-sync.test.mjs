@@ -293,9 +293,10 @@ test("--estado emite la tabla fija y manda archivar el cambio completo", async (
   assert.match(out, /^MOTIVO: todas las tareas están hechas$/m);
   assert.match(out, /^SECUENCIA completo · 2\/2$/m);
   assert.match(out, /^\[hecho\] \/openspec-review completo$/m);
-  assert.match(out, /^\[hecho\] \/preparar-carril completo 1$/m);
   assert.match(out, /^\[hecho\] \/coordinar completo 1$/m);
   assert.match(out, /^\[siguiente\] \/opsx-archive completo$/m);
+  assert.ok(!out.includes("/preparar-carril"), "preparar-carril no aparece en el camino feliz");
+  assert.ok(!out.includes("/cerrar-carril"), "cerrar-carril no aparece en el camino feliz");
   assert.ok(!out.includes("/opsx-verify"), "verify no deja traza y no debe aparecer");
   assert.ok(!out.includes("/curar"), "curar se registra en el commit de archivo y no debe aparecer");
 });
@@ -357,10 +358,9 @@ test("--estado conserva los bloques cerrados y marca el siguiente del bloque en 
   assert.equal(result.status, 0, result.stderr);
   const out = normalizeEstado(result.stdout);
   assert.match(out, /^SECUENCIA pendiente · 1\/2$/m);
-  assert.match(out, /^\[hecho\] \/preparar-carril pendiente 1$/m);
   assert.match(out, /^\[hecho\] \/coordinar pendiente 1$/m);
-  assert.match(out, /^\[siguiente\] \/preparar-carril pendiente 2$/m);
-  assert.match(out, /^\[pendiente\] \/coordinar pendiente 2$/m);
+  assert.match(out, /^\[siguiente\] \/coordinar pendiente 2$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive pendiente$/m);
 });
 
 test("--estado resume los archivados y --historial los pinta", async () => {
@@ -487,7 +487,7 @@ async function makeEstadoProjectRevisado(verdict) {
   return root;
 }
 
-test("--estado pide preparar el carril cuando la revisión está aprobada y falta el worktree", async () => {
+test("--estado avanza directamente a coordinar cuando la revisión está aprobada aunque falte el worktree", async () => {
   const root = await makeEstadoProjectRevisado("APROBADO · 3 warnings");
   const result = spawnSync(
     process.execPath,
@@ -497,14 +497,16 @@ test("--estado pide preparar el carril cuando la revisión está aprobada y falt
   assert.equal(result.status, 0, result.stderr);
   const out = normalizeEstado(result.stdout);
 
-  assert.match(out, /^COMANDO: \/preparar-carril nuevo 1$/m);
+  assert.match(out, /^COMANDO: \/coordinar nuevo 1$/m);
+  assert.match(out, /^MOTIVO: siguiente tarea lista del bloque 1 \(abrirá el carril\)$/m);
   assert.match(out, /^\[hecho\] \/openspec-review nuevo$/m);
-  assert.match(out, /^\[siguiente\] \/preparar-carril nuevo 1$/m);
-  assert.match(out, /^\[pendiente\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] \/coordinar nuevo 1$/m);
   assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+  assert.doesNotMatch(out, /\/preparar-carril/);
+  assert.doesNotMatch(out, /\/cerrar-carril/);
 });
 
-test("--estado avanza a coordinar cuando el carril del bloque ya existe", async () => {
+test("--estado mantiene coordinar sin aviso de apertura cuando el carril del bloque ya existe", async () => {
   const root = await makeEstadoProjectRevisado("APROBADO");
   spawnSync("git", ["branch", "feat/nuevo-1"], { cwd: root, encoding: "utf8" });
   const result = spawnSync(
@@ -516,7 +518,7 @@ test("--estado avanza a coordinar cuando el carril del bloque ya existe", async 
   const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: \/coordinar nuevo 1$/m);
-  assert.match(out, /^\[hecho\] \/preparar-carril nuevo 1$/m);
+  assert.match(out, /^MOTIVO: siguiente tarea lista del bloque 1$/m);
   assert.match(out, /^\[siguiente\] \/coordinar nuevo 1$/m);
 });
 
@@ -544,7 +546,7 @@ test("--siguiente imprime el comando y el motivo sin la tabla", async () => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "SIGUIENTE: /preparar-carril nuevo 1\nMOTIVO: falta el carril del bloque 1\n",
+    "SIGUIENTE: /coordinar nuevo 1\nMOTIVO: siguiente tarea lista del bloque 1 (abrirá el carril)\n",
   );
 });
 
@@ -663,8 +665,13 @@ test("--estado bloquea el bloque siguiente si el carril anterior no está mergea
   assert.ok(!out.includes("[siguiente]"), "sin bloque anterior mergeado no hay siguiente paso");
 });
 
-test("--estado avanza al bloque siguiente cuando el carril anterior está mergeado", async () => {
+test("--estado avanza directamente a coordinar el bloque siguiente cuando el carril anterior está mergeado", async () => {
   const root = await makeEstadoProjectBloque2();
+  const lane1 = path.join(root, "paralelo", "nuevo-1");
+  assert.equal(
+    spawnSync("git", ["worktree", "add", lane1, "feat/nuevo-1"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
   spawnSync(
     "git",
     ["-c", "user.email=test@example.test", "-c", "user.name=Test", "merge", "--no-ff", "feat/nuevo-1", "-m", "merge"],
@@ -678,8 +685,12 @@ test("--estado avanza al bloque siguiente cuando el carril anterior está mergea
   assert.equal(result.status, 0, result.stderr);
   const out = normalizeEstado(result.stdout);
 
-  assert.match(out, /^COMANDO: \/preparar-carril nuevo 2$/m);
-  assert.match(out, /^\[siguiente\] \/preparar-carril nuevo 2$/m);
+  assert.match(out, /^COMANDO: \/coordinar nuevo 2$/m);
+  assert.match(out, /^MOTIVO: siguiente tarea lista del bloque 2 \(cerrará el carril 1 y abrirá el 2\)$/m);
+  assert.match(out, /^\[hecho\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] \/coordinar nuevo 2$/m);
+  assert.doesNotMatch(out, /\/preparar-carril/);
+  assert.doesNotMatch(out, /\/cerrar-carril/);
 });
 
 // ------------------------------------------------------------------- comandos.md
@@ -838,7 +849,7 @@ test("--estado no propone archivar con el carril del cambio sin mergear", async 
 
   assert.match(out, /^COMANDO: —$/m);
   assert.match(out, /\| bloqueado \| mergea el bloque 1 \|/);
-  assert.match(out, /^\[hecho\] \/preparar-carril nuevo 1$/m);
+  assert.match(out, /^\[hecho\] \/coordinar nuevo 1$/m);
   assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
   assert.ok(!out.includes("[siguiente]"), "con el carril sin mergear no hay siguiente paso");
 });
@@ -863,7 +874,7 @@ test("--estado propone archivar con el carril del cambio mergeado", async () => 
   assert.match(out, /^\[siguiente\] \/opsx-archive nuevo$/m);
 });
 
-test("--estado recomienda cerrar el carril mergeado antes de archivar", async () => {
+test("--estado propone archivar directamente cuando el último carril está mergeado y su worktree sigue abierto", async () => {
   const root = await makeEstadoProjectCompleto();
   const lane = path.join(root, "paralelo", "nuevo-1");
   assert.equal(
@@ -899,23 +910,11 @@ test("--estado recomienda cerrar el carril mergeado antes de archivar", async ()
   );
   assert.equal(result.status, 0, result.stderr);
   const out = normalizeEstado(result.stdout);
-  assert.match(out, /^COMANDO: \/cerrar-carril nuevo 1$/m);
+  assert.match(out, /^COMANDO: \/opsx-archive nuevo$/m);
   assert.match(
     out,
-    /^MOTIVO: el carril del bloque 1 está mergeado y su worktree sigue abierto$/m,
+    /^MOTIVO: todas las tareas están hechas \(al archivar se retira el carril mergeado del bloque 1\)$/m,
   );
-  assert.match(out, /^\[siguiente\] \/cerrar-carril nuevo 1$/m);
-  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
-
-  assert.equal(
-    spawnSync("git", ["worktree", "remove", lane], { cwd: root, encoding: "utf8" }).status,
-    0,
-  );
-  const after = spawnSync(
-    process.execPath,
-    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
-    { cwd: root, encoding: "utf8" },
-  );
-  assert.equal(after.status, 0, after.stderr);
-  assert.match(normalizeEstado(after.stdout), /^COMANDO: \/opsx-archive nuevo$/m);
+  assert.match(out, /^\[siguiente\] \/opsx-archive nuevo$/m);
+  assert.doesNotMatch(out, /\/cerrar-carril/);
 });

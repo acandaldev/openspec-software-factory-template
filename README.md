@@ -75,9 +75,9 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija por cambio, secuencia de comandos del usuario y siguiente comando. Solo lectura. |
 | `/implementar` | Una tarea | Brief + `implementer`; gates y commit en el worktree del bloque. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
-| `/coordinar` | Bloque | Encadena las tareas listas y para en las paradas. |
-| `/preparar-carril` | Antes de coordinar un bloque | Abre el worktree con validación determinista, enlaza dependencias, indexa si CodeGraph está activo y mueve la sesión. |
-| `/cerrar-carril` | Tras mergear el bloque | Retira el worktree y la rama local con verificación previa; no mergea ni despliega. |
+| `/coordinar` | Bloque | Abre el carril (retirando el anterior si ya está mergeado), encadena las tareas listas y para en las paradas. |
+| `/preparar-carril` | Opcional (mantenimiento) | Abre el worktree por separado con validación determinista y rollback (en el flujo normal lo hace `/coordinar`). |
+| `/cerrar-carril` | Opcional (mantenimiento) | Retira un carril mergeado por separado (en el flujo normal lo hace `/coordinar` al abrir el siguiente o `/curar`/archivo al final). |
 | `/curar` | Cierre de bloque o cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
 | `/openspec-review` | Antes de codificar o al cerrar un cambio | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
 | `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | Verifica, sincroniza y archiva. |
