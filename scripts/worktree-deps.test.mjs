@@ -17,8 +17,12 @@ function runScript(args) {
   });
 }
 
+// Identidad fija: los runners de CI no tienen user.name/user.email y \git merge
+// --no-ff\ (que crea un commit) fallaría con código 128.
+const GIT_IDENTITY = ["-c", "user.email=test@example.test", "-c", "user.name=Test"];
+
 function git(cwd, args) {
-  return spawnSync("git", args, { cwd, encoding: "utf8" });
+  return spawnSync("git", [...GIT_IDENTITY, ...args], { cwd, encoding: "utf8" });
 }
 
 function commit(cwd, message) {
