@@ -602,6 +602,7 @@ test("--siguiente recomienda /curar con una tanda pendiente y /opsx-propose sin 
 test("los comandos del harness declaran el cierre con --siguiente", async () => {
   const root = path.resolve(HERE, "..");
   for (const name of [
+    "cerrar-carril.md",
     "coordinar.md",
     "curar.md",
     "implementar.md",
@@ -860,4 +861,61 @@ test("--estado propone archivar con el carril del cambio mergeado", async () => 
   assert.match(out, /^COMANDO: \/opsx-archive nuevo$/m);
   assert.match(out, /\| completo \| — \|/);
   assert.match(out, /^\[siguiente\] \/opsx-archive nuevo$/m);
+});
+
+test("--estado recomienda cerrar el carril mergeado antes de archivar", async () => {
+  const root = await makeEstadoProjectCompleto();
+  const lane = path.join(root, "paralelo", "nuevo-1");
+  assert.equal(
+    spawnSync("git", ["worktree", "add", lane, "feat/nuevo-1"], {
+      cwd: root,
+      encoding: "utf8",
+    }).status,
+    0,
+  );
+  assert.equal(
+    spawnSync(
+      "git",
+      [
+        "-c",
+        "user.email=test@example.test",
+        "-c",
+        "user.name=Test",
+        "merge",
+        "--no-ff",
+        "feat/nuevo-1",
+        "-m",
+        "merge",
+      ],
+      { cwd: root, encoding: "utf8" },
+    ).status,
+    0,
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+  assert.match(out, /^COMANDO: \/cerrar-carril nuevo 1$/m);
+  assert.match(
+    out,
+    /^MOTIVO: el carril del bloque 1 está mergeado y su worktree sigue abierto$/m,
+  );
+  assert.match(out, /^\[siguiente\] \/cerrar-carril nuevo 1$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+
+  assert.equal(
+    spawnSync("git", ["worktree", "remove", lane], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+  const after = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(normalizeEstado(after.stdout), /^COMANDO: \/opsx-archive nuevo$/m);
 });

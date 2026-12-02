@@ -76,7 +76,8 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | `/implementar` | Una tarea | Brief + `implementer`; gates y commit en el worktree del bloque. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
 | `/coordinar` | Bloque | Encadena las tareas listas y para en las paradas. |
-| `/preparar-carril` | Antes de coordinar un bloque | Crea el worktree del bloque, enlaza dependencias, indexa si CodeGraph está activo y mueve la sesión. |
+| `/preparar-carril` | Antes de coordinar un bloque | Abre el worktree con validación determinista, enlaza dependencias, indexa si CodeGraph está activo y mueve la sesión. |
+| `/cerrar-carril` | Tras mergear el bloque | Retira el worktree y la rama local con verificación previa; no mergea ni despliega. |
 | `/curar` | Cierre de bloque o cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
 | `/openspec-review` | Antes de codificar o al cerrar un cambio | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
 | `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | Verifica, sincroniza y archiva. |
@@ -98,9 +99,9 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 
 - `AGENTS.md` con placeholders: contrato de proyecto, comandos, ramas, triaje y memoria.
 - Tres subagentes de OpenCode: `implementer`, `reviewer` y `openspec-reviewer`.
-- Comandos del adaptador OpenCode: `/implementar`, `/revisar`, `/coordinar`, `/preparar-carril`, `/curar`, `/openspec-review` y `/estado`.
-- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza.
-- `scripts/worktree-deps.mjs`: enlaza `worktree.sharedDirs` cuando el lockfile coincide por SHA-256 y limpia enlaces y `.codegraph/` al cerrar el worktree.
+- Comandos del adaptador OpenCode: `/implementar`, `/revisar`, `/coordinar`, `/preparar-carril`, `/cerrar-carril`, `/curar`, `/openspec-review` y `/estado`.
+- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`).
+- `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque, y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
 - `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.
 - `template.json`: manifiesto legible por máquina (versión, harness, repositorio, sitio, comandos y agentes). El sitio lo copia y comprueba que no diverge.

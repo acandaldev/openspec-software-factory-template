@@ -1,8 +1,11 @@
 #!/usr/bin/env node
-// Enlaza o desenlaza directorios pesados compartidos (p. ej. node_modules) entre el
-// árbol principal y un worktree o copia de revisión, leyendo `worktree.sharedDirs` de
-// `harness.config.json`. Solo enlaza cuando el lockfile asociado coincide en hash
-// (normalizando CRLF/LF) y al desenlazar solo elimina enlaces simbólicos/junctions.
+// Gestiona el ciclo de vida físico de carriles (worktrees) y copias de revisión:
+//   node scripts/worktree-deps.mjs link <ruta-worktree> [--root <raiz>] [--strict]
+//   node scripts/worktree-deps.mjs unlink <ruta-worktree> [--root <raiz>]
+//   node scripts/worktree-deps.mjs open <cambio> <bloque> [--root <raiz>] [--dry-run] [--no-fetch] [--no-codegraph]
+//   node scripts/worktree-deps.mjs close <cambio> <bloque> [--root <raiz>] [--dry-run] [--no-fetch]
+//
+// Lee `worktree.sharedDirs` y `docs.mainBranch` de `harness.config.json`.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,48 +14,68 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const USAGE =
+  "Uso:\n" +
+  "  node scripts/worktree-deps.mjs <link|unlink> <ruta-worktree> [--root <ruta-raiz>] [--strict]\n" +
+  "  node scripts/worktree-deps.mjs <open|close> <cambio> <bloque> [--root <ruta-raiz>] [--dry-run] [--no-fetch] [--no-codegraph]";
 
 function parseArgs(argv) {
   let root = path.resolve(HERE, "..");
+  let strict = false;
+  let dryRun = false;
+  let noFetch = false;
+  let noCodegraph = false;
   const positional = [];
+
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--root") {
-      if (i + 1 >= argv.length) {
-        throw new Error("Falta el valor de --root.");
-      }
+    const arg = argv[i];
+    if (arg === "--root") {
+      if (i + 1 >= argv.length) throw new Error("Falta el valor de --root.");
       root = path.resolve(argv[++i]);
+    } else if (arg === "--strict") {
+      strict = true;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--no-fetch") {
+      noFetch = true;
+    } else if (arg === "--no-codegraph") {
+      noCodegraph = true;
+    } else if (arg.startsWith("--")) {
+      throw new Error(`Opción no reconocida: ${arg}\n${USAGE}`);
     } else {
-      positional.push(argv[i]);
+      positional.push(arg);
     }
   }
-  const [action, worktreeArg] = positional;
-  if (!["link", "unlink"].includes(action) || !worktreeArg) {
-    throw new Error(
-      "Uso: node scripts/worktree-deps.mjs <link|unlink> <ruta-worktree> [--root <ruta-raiz>]",
-    );
+
+  const [action, arg1, arg2] = positional;
+  if (action === "link" || action === "unlink") {
+    if (!arg1 || positional.length > 2) throw new Error(USAGE);
+    return { action, worktree: path.resolve(arg1), root, strict };
   }
-  return { action, worktree: path.resolve(worktreeArg), root };
+  if (action === "open" || action === "close") {
+    if (!arg1 || !arg2 || positional.length > 3) throw new Error(USAGE);
+    return { action, change: arg1, block: arg2, root, dryRun, noFetch, noCodegraph };
+  }
+  throw new Error(USAGE);
 }
 
-function loadSharedDirs(root) {
+function loadHarnessConfig(root) {
   const configPath = path.join(root, "harness.config.json");
   if (!fs.existsSync(configPath)) {
-    return [];
+    return { sharedDirs: [], mainBranch: "main", changesDir: "openspec/changes" };
   }
   const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  const entries = parsed?.worktree?.sharedDirs;
-  if (!Array.isArray(entries)) {
-    return [];
-  }
-  return entries.map((entry) =>
+  const entries = Array.isArray(parsed?.worktree?.sharedDirs) ? parsed.worktree.sharedDirs : [];
+  const sharedDirs = entries.map((entry) =>
     typeof entry === "string" ? { dir: entry, lockfile: null } : entry,
   );
+  const mainBranch = parsed?.docs?.mainBranch || "main";
+  const changesDir = parsed?.docs?.changesDir || "openspec/changes";
+  return { sharedDirs, mainBranch, changesDir };
 }
 
 function normalizedFileHash(filePath) {
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
+  if (!fs.existsSync(filePath)) return null;
   const normalized = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
   return createHash("sha256").update(normalized).digest("hex");
 }
@@ -66,25 +89,47 @@ function lstatOrNull(targetPath) {
   }
 }
 
+function safeRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function samePath(a, b) {
+  const ra = safeRealpath(a);
+  const rb = safeRealpath(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function isInsidePath(childPath, parentPath) {
+  const rc = safeRealpath(childPath);
+  const rp = safeRealpath(parentPath);
+  const normChild = process.platform === "win32" ? rc.toLowerCase() : rc;
+  const normParent = process.platform === "win32" ? rp.toLowerCase() : rp;
+  const prefix = normParent.endsWith(path.sep) ? normParent : normParent + path.sep;
+  return normChild === normParent || normChild.startsWith(prefix);
+}
+
 function ensureDistinctWorktree(root, worktree, requireExists) {
-  const rootReal = fs.existsSync(root) ? fs.realpathSync(root) : root;
+  const rootReal = safeRealpath(root);
   if (!fs.existsSync(worktree)) {
     if (requireExists) {
       throw new Error(`No existe el directorio de worktree: ${worktree}`);
     }
-    if (worktree === root || worktree === rootReal) {
+    if (samePath(worktree, root) || samePath(worktree, rootReal)) {
       throw new Error("La ruta del worktree no puede ser el árbol principal.");
     }
     return false;
   }
-  const worktreeReal = fs.realpathSync(worktree);
-  if (worktreeReal === rootReal) {
+  if (samePath(worktree, rootReal)) {
     throw new Error("La ruta del worktree no puede ser el árbol principal.");
   }
   return true;
 }
 
-function linkSharedDirs(root, worktree, sharedDirs) {
+function linkSharedDirs(root, worktree, sharedDirs, { strict = false } = {}) {
   ensureDistinctWorktree(root, worktree, true);
   if (sharedDirs.length === 0) {
     console.log("SKIP (sin worktree.sharedDirs en harness.config.json)");
@@ -96,9 +141,9 @@ function linkSharedDirs(root, worktree, sharedDirs) {
     const dstDir = path.resolve(worktree, dir);
 
     if (!fs.existsSync(srcDir)) {
-      console.log(
-        `SKIP ${dir} (no existe en el árbol principal: instala dependencias en la raíz primero)`,
-      );
+      const msg = `${dir} (no existe en el árbol principal: instala dependencias en la raíz primero)`;
+      if (strict) throw new Error(`No se pudo enlazar ${msg}`);
+      console.log(`SKIP ${msg}`);
       continue;
     }
 
@@ -106,9 +151,9 @@ function linkSharedDirs(root, worktree, sharedDirs) {
       const rootHash = normalizedFileHash(path.resolve(root, lockfile));
       const wtHash = normalizedFileHash(path.resolve(worktree, lockfile));
       if (!rootHash || !wtHash || rootHash !== wtHash) {
-        console.log(
-          `SKIP ${dir} (${lockfile} difiere o falta respecto al árbol principal)`,
-        );
+        const msg = `${dir} (${lockfile} difiere o falta respecto al árbol principal)`;
+        if (strict) throw new Error(`No se pudo enlazar ${msg}`);
+        console.log(`SKIP ${msg}`);
         continue;
       }
     }
@@ -117,7 +162,7 @@ function linkSharedDirs(root, worktree, sharedDirs) {
     if (existing) {
       if (existing.isSymbolicLink()) {
         try {
-          if (fs.realpathSync(dstDir) === fs.realpathSync(srcDir)) {
+          if (samePath(dstDir, srcDir)) {
             console.log(`OK ${dir} (ya enlazado)`);
             continue;
           }
@@ -126,7 +171,9 @@ function linkSharedDirs(root, worktree, sharedDirs) {
         }
         fs.unlinkSync(dstDir);
       } else {
-        console.log(`SKIP ${dir} (ya existe directorio propio en el worktree)`);
+        const msg = `${dir} (ya existe directorio propio en el worktree)`;
+        if (strict) throw new Error(`No se pudo enlazar ${msg}`);
+        console.log(`SKIP ${msg}`);
         continue;
       }
     }
@@ -139,9 +186,7 @@ function linkSharedDirs(root, worktree, sharedDirs) {
 
 function uninitCodeGraphIfPresent(worktree) {
   const cgDir = path.join(worktree, ".codegraph");
-  if (!fs.existsSync(cgDir)) {
-    return;
-  }
+  if (!fs.existsSync(cgDir)) return;
   const res = spawnSync("codegraph", ["uninit", "--force", "."], {
     cwd: worktree,
     encoding: "utf8",
@@ -184,13 +229,472 @@ function unlinkSharedDirs(root, worktree, sharedDirs) {
   }
 }
 
+// Comprueba recursivamente que no quede ningún enlace simbólico/junction dentro del
+// worktree antes de borrarlo (ni declarados en sharedDirs ni creados a mano).
+function findRemainingSymlinks(dir, relBase = "") {
+  const found = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === ".git") continue;
+    const full = path.join(dir, entry.name);
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    const st = lstatOrNull(full);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      found.push(rel);
+    } else if (st.isDirectory()) {
+      found.push(...findRemainingSymlinks(full, rel));
+    }
+  }
+  return found;
+}
+
+function findRemainingFiles(dir, relBase = "") {
+  const files = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    const st = lstatOrNull(full);
+    if (!st) continue;
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      files.push(...findRemainingFiles(full, rel));
+    } else {
+      files.push(rel);
+    }
+  }
+  return files;
+}
+
+function git(cwd, args) {
+  return spawnSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function gitMust(cwd, args, contextMsg) {
+  const res = git(cwd, args);
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || "").trim();
+    throw new Error(`${contextMsg}${detail ? `: ${detail}` : ""}`);
+  }
+  return (res.stdout ?? "").trim();
+}
+
+function hasCommand(cmd) {
+  const probe = process.platform === "win32" ? "where" : "which";
+  const res = spawnSync(probe, [cmd], { encoding: "utf8", stdio: "ignore" });
+  return res.status === 0;
+}
+
+function assertMainRepositoryRoot(root) {
+  if (!fs.existsSync(root)) {
+    throw new Error(`No existe la raíz indicada: ${root}`);
+  }
+  const top = git(root, ["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0) {
+    throw new Error(`No es un repositorio git válido: ${root}`);
+  }
+  const topPath = top.stdout.trim();
+  if (!samePath(topPath, root)) {
+    throw new Error(`La ruta ${root} no es la raíz del repositorio (${topPath}).`);
+  }
+  const gitDir = path.resolve(root, gitMust(root, ["rev-parse", "--git-dir"], "git-dir"));
+  const commonDir = path.resolve(
+    root,
+    gitMust(root, ["rev-parse", "--git-common-dir"], "git-common-dir"),
+  );
+  if (!samePath(gitDir, commonDir)) {
+    throw new Error(
+      `La ruta ${root} es un worktree secundario, no el árbol principal (${path.dirname(commonDir)}).`,
+    );
+  }
+}
+
+function validateLaneArgs(change, block) {
+  if (!/^[a-z0-9][a-z0-9-]*$/i.test(change)) {
+    throw new Error(`Nombre de cambio inválido: "${change}".`);
+  }
+  if (!/^\d+$/.test(String(block)) || Number(block) < 1) {
+    throw new Error(`Número de bloque inválido: "${block}".`);
+  }
+  return Number(block);
+}
+
+function hasOriginRemote(root) {
+  const res = git(root, ["remote", "get-url", "origin"]);
+  return res.status === 0 && Boolean(res.stdout.trim());
+}
+
+function refExists(root, ref) {
+  return git(root, ["show-ref", "--verify", "--quiet", ref]).status === 0;
+}
+
+function listBranches(root) {
+  const out = gitMust(root, ["branch", "--format=%(refname:short)"], "listar ramas");
+  return out.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+
+function listMergedBranches(root, baseRef) {
+  const out = gitMust(
+    root,
+    ["branch", "--merged", baseRef, "--format=%(refname:short)"],
+    `listar ramas mergeadas en ${baseRef}`,
+  );
+  return out.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+
+function listWorktrees(root) {
+  const out = gitMust(root, ["worktree", "list", "--porcelain"], "listar worktrees");
+  const byBranch = new Map();
+  const paths = [];
+  let current = null;
+  for (const line of out.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      current = line.slice("worktree ".length).trim();
+      paths.push(current);
+    } else if (line.startsWith("branch ") && current) {
+      const branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+      byBranch.set(branch, current);
+    }
+  }
+  return { byBranch, paths };
+}
+
+function readArtifactReviewApproved(tasksPath) {
+  if (!fs.existsSync(tasksPath)) return false;
+  const lines = fs.readFileSync(tasksPath, "utf8").replace(/\r\n/g, "\n").split("\n");
+  let inRev = false;
+  let verdict = null;
+  for (const line of lines) {
+    if (/^##\s+Revisiones\b/.test(line)) {
+      inRev = true;
+      continue;
+    }
+    if (inRev && /^##\s+/.test(line)) break;
+    if (!inRev) continue;
+    const m = /^\|\s*artefactos\s*\|\s*([^|]+?)\s*\|/.exec(line);
+    if (m) verdict = m[1].trim();
+  }
+  return verdict !== null && /^aprobado\b/i.test(verdict);
+}
+
+function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
+  const blockNum = validateLaneArgs(change, block);
+  assertMainRepositoryRoot(root);
+  const { sharedDirs, mainBranch, changesDir } = loadHarnessConfig(root);
+
+  if (!refExists(root, `refs/heads/${mainBranch}`)) {
+    throw new Error(`La rama principal configurada ("${mainBranch}") no existe en el repositorio.`);
+  }
+
+  const rootStatus = gitMust(root, ["status", "--porcelain"], "estado de la raíz");
+  if (rootStatus.length > 0) {
+    throw new Error("El árbol principal tiene cambios sin commitear.");
+  }
+
+  const hasOrigin = hasOriginRemote(root);
+  if (hasOrigin && !noFetch) {
+    gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
+  }
+  if (hasOrigin && refExists(root, `refs/remotes/origin/${mainBranch}`)) {
+    const counts = gitMust(
+      root,
+      ["rev-list", "--left-right", "--count", `origin/${mainBranch}...${mainBranch}`],
+      "comparar con origin",
+    );
+    const [behind, ahead] = counts.split(/\s+/).map(Number);
+    if (behind !== 0 || ahead !== 0) {
+      throw new Error(
+        `${mainBranch} no está en 0 0 respecto a origin/${mainBranch} (${behind} detrás, ${ahead} delante).`,
+      );
+    }
+  }
+
+  const tasksPath = path.join(root, changesDir, change, "tasks.md");
+  if (!fs.existsSync(tasksPath)) {
+    throw new Error(`No existe ${path.relative(root, tasksPath)}.`);
+  }
+  if (!readArtifactReviewApproved(tasksPath)) {
+    throw new Error(
+      `La revisión de artefactos de "${change}" no está en APROBADO; ejecuta /openspec-review ${change}.`,
+    );
+  }
+
+  const docsSync = path.join(root, "scripts", "docs-sync.mjs");
+  const planRes = spawnSync(process.execPath, [docsSync, "--plan", change], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (planRes.status !== 0) {
+    throw new Error((planRes.stderr || planRes.stdout || "Fallo en docs-sync --plan").trim());
+  }
+  const plan = JSON.parse(planRes.stdout);
+  const blockTasks = plan.tareas.filter((t) => t.bloque === blockNum);
+  if (blockTasks.length === 0) {
+    throw new Error(`El cambio "${change}" no tiene tareas en el bloque ${blockNum}.`);
+  }
+  if (!blockTasks.some((t) => t.estado === "pendiente")) {
+    throw new Error(`Todas las tareas del bloque ${blockNum} ya están hechas.`);
+  }
+  if (!plan.siguientes.some((t) => t.bloque === blockNum)) {
+    throw new Error(`El bloque ${blockNum} no tiene tareas listas (revisa sus dependencias).`);
+  }
+
+  const branches = listBranches(root);
+  const mergedBranches = listMergedBranches(root, mainBranch);
+  const { byBranch, paths: wtPaths } = listWorktrees(root);
+
+  const prevBlocks = [
+    ...new Set(plan.tareas.map((t) => t.bloque).filter((b) => Number.isFinite(b) && b < blockNum)),
+  ].sort((a, b) => a - b);
+  for (const prev of prevBlocks) {
+    const prevTasks = plan.tareas.filter((t) => t.bloque === prev);
+    if (prevTasks.some((t) => t.estado !== "hecha")) {
+      throw new Error(`El bloque anterior (${prev}) aún tiene tareas pendientes.`);
+    }
+    const prevCandidates = [`feat/${change}-${prev}`, `paralelo/${change}-${prev}`];
+    for (const prevBranch of prevCandidates) {
+      if (branches.includes(prevBranch) && !mergedBranches.includes(prevBranch)) {
+        throw new Error(`El bloque ${prev} (${prevBranch}) aún no está mergeado en ${mainBranch}.`);
+      }
+      if (byBranch.has(prevBranch)) {
+        throw new Error(
+          `El worktree del bloque ${prev} sigue abierto; ejecuta /cerrar-carril ${change} ${prev} antes de abrir el bloque ${blockNum}.`,
+        );
+      }
+    }
+  }
+
+  const branchName = `feat/${change}-${blockNum}`;
+  const altBranch = `paralelo/${change}-${blockNum}`;
+  const wtPath = path.resolve(root, "paralelo", `${change}-${blockNum}`);
+  if (
+    branches.includes(branchName) ||
+    branches.includes(altBranch) ||
+    wtPaths.some((p) => samePath(p, wtPath)) ||
+    fs.existsSync(wtPath)
+  ) {
+    throw new Error(
+      `El carril ${branchName} o ${wtPath} ya existe; usa /coordinar ${change} ${blockNum}.`,
+    );
+  }
+
+  // Un carril abierto en otro clon deja la rama en origin. No la pises: el push
+  // fallaría después de implementar y el coste sería mayor que comprobarlo ahora.
+  if (hasOrigin) {
+    const remoteHead = git(root, ["ls-remote", "--heads", "origin", branchName]);
+    if (remoteHead.status === 0 && remoteHead.stdout.trim()) {
+      throw new Error(
+        `La rama ${branchName} ya existe en origin; puede ser de otro usuario. Revisa su PR o bórrala antes de abrir el carril.`,
+      );
+    }
+    if (hasCommand("gh")) {
+      const prRes = spawnSync(
+        "gh",
+        ["pr", "list", "--head", branchName, "--state", "open", "--json", "number"],
+        { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
+      if (prRes.status === 0) {
+        try {
+          const prs = JSON.parse(prRes.stdout);
+          if (Array.isArray(prs) && prs.length > 0) {
+            throw new Error(`Ya hay una PR abierta (#${prs[0].number}) para ${branchName}.`);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("Ya hay una PR")) throw err;
+        }
+      }
+    }
+  }
+
+  if (dryRun) {
+    console.log(`DRY-RUN open ${branchName} -> ${wtPath} (base ${mainBranch})`);
+    return;
+  }
+
+  gitMust(root, ["worktree", "add", wtPath, "-b", branchName, mainBranch], "git worktree add");
+
+  try {
+    linkSharedDirs(root, wtPath, sharedDirs, { strict: true });
+
+    if (!noCodegraph && hasCommand("codegraph")) {
+      const cg = spawnSync("codegraph", ["init", ".", "--yes"], {
+        cwd: wtPath,
+        encoding: "utf8",
+        shell: process.platform === "win32",
+      });
+      if (cg.status !== 0) {
+        throw new Error(`codegraph init falló: ${(cg.stderr || cg.stdout || "").trim()}`);
+      }
+      console.log("INDEX .codegraph");
+    }
+
+    const wtDirty = gitMust(wtPath, ["status", "--porcelain"], "estado del worktree");
+    if (wtDirty.length > 0) {
+      throw new Error(`El worktree recién creado no está limpio:\n${wtDirty}`);
+    }
+  } catch (err) {
+    try {
+      unlinkSharedDirs(root, wtPath, sharedDirs);
+    } catch {
+      // Continúa el rollback aunque falle unlink parcial.
+    }
+    git(root, ["worktree", "remove", "--force", wtPath]);
+    git(root, ["worktree", "prune"]);
+    git(root, ["branch", "-D", branchName]);
+    try {
+      if (fs.existsSync(wtPath) && findRemainingSymlinks(wtPath).length === 0) {
+        fs.rmSync(wtPath, { recursive: true, force: true });
+      }
+    } catch {
+      // Si el SO retiene el directorio, la rama y el registro ya se revirtieron.
+    }
+    throw new Error(
+      `Apertura abortada (rollback completado): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  console.log(`OPEN ${branchName} -> ${wtPath}`);
+}
+
+function closeLane({ root, change, block, dryRun, noFetch }) {
+  const blockNum = validateLaneArgs(change, block);
+  assertMainRepositoryRoot(root);
+  const { sharedDirs, mainBranch } = loadHarnessConfig(root);
+
+  if (!refExists(root, `refs/heads/${mainBranch}`)) {
+    throw new Error(`La rama principal configurada ("${mainBranch}") no existe en el repositorio.`);
+  }
+
+  const branches = listBranches(root);
+  const { byBranch, paths: wtPaths } = listWorktrees(root);
+  const candidates = [`feat/${change}-${blockNum}`, `paralelo/${change}-${blockNum}`];
+  const branchName = candidates.find((b) => branches.includes(b)) ?? candidates[0];
+  const branchExists = branches.includes(branchName);
+
+  const expectedWtPath = path.resolve(root, "paralelo", `${change}-${blockNum}`);
+  const registeredWtPath =
+    byBranch.get(branchName) ?? wtPaths.find((p) => samePath(p, expectedWtPath)) ?? null;
+  const wtPath = registeredWtPath ?? expectedWtPath;
+  const wtExistsOnDisk = fs.existsSync(wtPath);
+
+  if (!branchExists && !registeredWtPath && !wtExistsOnDisk) {
+    throw new Error(`No existe carril ni worktree abierto para ${change} bloque ${blockNum}.`);
+  }
+
+  if (wtExistsOnDisk && isInsidePath(process.cwd(), wtPath)) {
+    throw new Error(
+      `La sesión está dentro del worktree (${wtPath}); mueve la sesión a la raíz (${root}) antes de cerrarlo.`,
+    );
+  }
+
+  const hasOrigin = hasOriginRemote(root);
+  if (hasOrigin && !noFetch) {
+    gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
+  }
+  const targetBase =
+    hasOrigin && refExists(root, `refs/remotes/origin/${mainBranch}`)
+      ? `origin/${mainBranch}`
+      : mainBranch;
+
+  if (branchExists) {
+    const anc = git(root, ["merge-base", "--is-ancestor", branchName, targetBase]);
+    if (anc.status !== 0) {
+      throw new Error(
+        `La rama ${branchName} no es ancestro de ${targetBase} (está sin mergear o se usó squash, prohibido por el contrato).`,
+      );
+    }
+  }
+
+  if (registeredWtPath && fs.existsSync(registeredWtPath)) {
+    const wtDirty = gitMust(registeredWtPath, ["status", "--porcelain"], "estado del worktree");
+    if (wtDirty.length > 0) {
+      throw new Error(`El worktree ${registeredWtPath} tiene cambios sin commitear.`);
+    }
+    const wtAnc = git(registeredWtPath, ["merge-base", "--is-ancestor", "HEAD", targetBase]);
+    if (wtAnc.status !== 0) {
+      throw new Error(`El worktree ${registeredWtPath} contiene commits que no están en ${targetBase}.`);
+    }
+  }
+
+  if (hasOrigin && !noFetch && hasCommand("gh")) {
+    const prRes = spawnSync(
+      "gh",
+      ["pr", "list", "--head", branchName, "--state", "open", "--json", "number"],
+      { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (prRes.status === 0) {
+      try {
+        const prs = JSON.parse(prRes.stdout);
+        if (Array.isArray(prs) && prs.length > 0) {
+          throw new Error(`Queda la PR #${prs[0].number} abierta para ${branchName}.`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Queda la PR")) throw err;
+      }
+    }
+  }
+
+  if (dryRun) {
+    console.log(`DRY-RUN close ${branchName} (${wtPath})`);
+    return;
+  }
+
+  if (wtExistsOnDisk) {
+    unlinkSharedDirs(root, wtPath, sharedDirs);
+    const remainingLinks = findRemainingSymlinks(wtPath);
+    if (remainingLinks.length > 0) {
+      throw new Error(
+        `ABORT: quedan enlaces simbólicos/junctions activos en el worktree (${remainingLinks.join(", ")}); se cancela el borrado para proteger el árbol principal.`,
+      );
+    }
+
+    if (registeredWtPath) {
+      gitMust(root, ["worktree", "remove", registeredWtPath], "git worktree remove");
+    } else {
+      const remainingFiles = findRemainingFiles(wtPath);
+      if (remainingFiles.length > 0) {
+        throw new Error(
+          `El directorio huérfano ${wtPath} contiene ficheros sin registrar (${remainingFiles.slice(0, 5).join(", ")}); revísalo manualmente.`,
+        );
+      }
+      fs.rmSync(wtPath, { recursive: true, force: true });
+    }
+  }
+
+  git(root, ["worktree", "prune"]);
+
+  // Actualiza la rama principal local si la sesión está en ella y el árbol está
+  // limpio. El borrado de la rama no depende de esto: el ancestro ya se comprobó
+  // contra origin/<mainBranch> (o contra la rama local si no hay remoto).
+  if (hasOrigin && !noFetch && refExists(root, `refs/remotes/origin/${mainBranch}`)) {
+    const currentBranch = git(root, ["symbolic-ref", "--short", "HEAD"]);
+    const rootClean = gitMust(root, ["status", "--porcelain"], "estado raíz").length === 0;
+    if (currentBranch.status === 0 && currentBranch.stdout.trim() === mainBranch && rootClean) {
+      gitMust(root, ["pull", "--ff-only", "origin", mainBranch], `git pull --ff-only origin ${mainBranch}`);
+    }
+  }
+
+  if (branchExists) {
+    // `-d` depende de HEAD/upstream y puede negarse si la sesión está en otra
+    // rama; el ancestro ya se verificó arriba, así que `-D` es seguro.
+    gitMust(root, ["branch", "-D", branchName], `git branch -D ${branchName}`);
+  }
+
+  console.log(`CLOSE ${branchName}`);
+}
+
 try {
-  const { action, worktree, root } = parseArgs(process.argv.slice(2));
-  const sharedDirs = loadSharedDirs(root);
-  if (action === "link") {
-    linkSharedDirs(root, worktree, sharedDirs);
+  const parsed = parseArgs(process.argv.slice(2));
+  if (parsed.action === "link") {
+    const { sharedDirs } = loadHarnessConfig(parsed.root);
+    linkSharedDirs(parsed.root, parsed.worktree, sharedDirs, { strict: parsed.strict });
+  } else if (parsed.action === "unlink") {
+    const { sharedDirs } = loadHarnessConfig(parsed.root);
+    unlinkSharedDirs(parsed.root, parsed.worktree, sharedDirs);
+  } else if (parsed.action === "open") {
+    openLane(parsed);
   } else {
-    unlinkSharedDirs(root, worktree, sharedDirs);
+    closeLane(parsed);
   }
 } catch (err) {
   console.error(`error: ${err instanceof Error ? err.message : String(err)}`);

@@ -13,18 +13,18 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
 ## Reglas para esta sesión principal (coordinador)
 
 1. **Verifica el alcance y el modelo**:
-   - Necesitas el nombre del cambio, el alcance (IDs de tarea) y la **rama del bloque** (`feat/<cambio>-<bloque>`); la base es `main`. Si falta alguno en `$ARGUMENTS` y no es inequívoco por el último mensaje de la conversación, pregunta antes de lanzar el subagente.
+   - Necesitas el nombre del cambio, el alcance (IDs de tarea) y la **rama del bloque** (`feat/<cambio>-<bloque>`); la base es `{{mainBranch}}`. Si falta alguno en `$ARGUMENTS` y no es inequívoco por el último mensaje de la conversación, pregunta antes de lanzar el subagente.
    - Invoca `reviewer` según `AGENTS.md` § Comandos («Modelo por nivel») para el nivel del alcance, pasando el `model` explícito.
 2. **No revises ni cargues el diff en la sesión principal**:
    - No ejecutes `git diff`, tests ni leas las specs o archivos de código desde la sesión principal; todo ese trabajo debe ocurrir dentro de la sesión aislada de `reviewer`.
 3. **Crea la copia de revisión** (antes de invocar al subagente):
    - `git worktree add "{{reviewCopyDir}}/<cambio>-rev<bloque>" <commit revisado>` para congelar el estado y no leer un árbol que sigue avanzando, seguido de `node scripts/worktree-deps.mjs link "{{reviewCopyDir}}/<cambio>-rev<bloque>"` si el proyecto declara `worktree.sharedDirs`.
-   - Si usas una herramienta de indexado (`codegraph`), inicialízala en la copia solo cuando el alcance supere **8 ficheros** o requiera buscar llamadores fuera del diff; en alcances de **≤8 ficheros**, pasa `git diff --stat main..<rama>` en el brief y el reviewer usará `grep`/`read`.
+   - Si usas una herramienta de indexado (`codegraph`), inicialízala en la copia solo cuando el alcance supere **8 ficheros** o requiera buscar llamadores fuera del diff; en alcances de **≤8 ficheros**, pasa `git diff --stat {{mainBranch}}..<rama>` en el brief y el reviewer usará `grep`/`read`.
 4. **Invoca al subagente `reviewer`** pasándole en el brief:
    - **Cambio**: `<cambio>`
    - **Alcance**: IDs de tarea (indicando cuáles son `[HARD]` y si es revisión `delta`).
-   - **Rama y commits**: `feat/<cambio>-<bloque>`; el rango a revisar es `main..feat/<cambio>-<bloque>` (y el commit del delta si es `delta`), no el árbol.
-   - **Diff**: `git diff --stat main..feat/<cambio>-<bloque>` (solo el stat).
+   - **Rama y commits**: `feat/<cambio>-<bloque>`; el rango a revisar es `{{mainBranch}}..feat/<cambio>-<bloque>` (y el commit del delta si es `delta`), no el árbol.
+   - **Diff**: `git diff --stat {{mainBranch}}..feat/<cambio>-<bloque>` (solo el stat).
    - **Desviaciones**: las declaradas por `implementer`; si no hay, «ninguna».
    - **Entorno y Modelo**: el modelo explícito de la tabla, para que lo incluya junto con el coste/tokens en la cabecera del informe (`Agente: ... | Coste: ...`).
    - **No repitas en el brief** los criterios de la tarea ni el contenido de la spec: `reviewer` los lee de `tasks.md` y de `specs/` en la copia. El brief no se ablanda ni crece entre rondas: mismos criterios, más los hallazgos.
@@ -38,7 +38,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
    - En el flujo con cambio, añade **siempre** una fila a la sección `## Revisiones` de `openspec/changes/<cambio>/tasks.md` con el alcance, el veredicto, el agente/modelo, el coste y la fecha y hora (`YYYY-MM-DD HH:mm`). Si la sección no existe, créala al final con la cabecera `| Alcance | Veredicto | Agente | Coste | Fecha y hora |`. No modifiques ninguna otra parte del archivo y no preguntes si hay que añadirla. Si el veredicto es `CAMBIOS NECESARIOS`, añade la causa en esa celda con el formato `CAMBIOS NECESARIOS · causa: <brief|regla|test|alcance>`: `brief` = la tarea o el brief no estaban claros; `regla` = una regla del harness se contradice o falta; `test` = el test no cubre lo que dice; `alcance` = el cambio se salió de lo pedido.
    - Si el alcance tocó `docs/` o se está cerrando el bloque antes de la PR, ejecuta `node scripts/docs-sync.mjs`.
    - Copia la tabla de hallazgos del informe a `## Hallazgos` de `tasks.md` (créala antes de `## Revisiones` si no existe) con `| ID | Alcance | Severidad | Dónde | Disposición | Dueño | Ronda |`, una fila por hallazgo, con `Alcance` = el del brief y `Ronda` = 1 o `delta`. La `Disposición` la decides tú con § Triaje (`corregido`, `Ahora`, `Bloque N`, `Después` con destino o `Fuera` con motivo) y ninguna fila queda sin ella: un `WARNING` o `SUGGESTION` en el aire deja el veredicto en `CAMBIOS NECESARIOS`. Pregunta al usuario en bloque, una vez por ronda, solo por los cuatro disparadores de `AGENTS.md` § Hallazgos de revisión; el resto lo clasificas y firmas tú. La celda del veredicto lleva los contadores (`<n> C · <n> W · <n> S`).
-   - Si el veredicto es **APROBADO**, haz commit **solo de esa fila** con el mensaje `chore: registra revisión <alcance>` —tras una línea en blanco lleva `Review-Veredicto`, `Review-Modelo`, `Review-Ronda` y `Review-Hallazgos` (contadores `0 C · 2 W · 1 S`), copiados del informe—. No empujes: el push es del bloque o de la PR; si el usuario lo pide, va a la **rama del bloque** y nunca a `main` si el alcance contiene código. Los cambios del alcance ya vienen en los commits de `implementer`. Si el árbol contiene cambios fuera del alcance, no commitees y avísalo.
+   - Si el veredicto es **APROBADO**, haz commit **solo de esa fila** con el mensaje `chore: registra revisión <alcance>` —tras una línea en blanco lleva `Review-Veredicto`, `Review-Modelo`, `Review-Ronda` y `Review-Hallazgos` (contadores `0 C · 2 W · 1 S`), copiados del informe—. No empujes: el push es del bloque o de la PR; si el usuario lo pide, va a la **rama del bloque** y nunca a `{{mainBranch}}` si el alcance contiene código. Los cambios del alcance ya vienen en los commits de `implementer`. Si el árbol contiene cambios fuera del alcance, no commitees y avísalo.
    - Si el usuario pide empujar, espera el run de esa rama según `AGENTS.md`. Si falla por causas del cambio, pásale el log a `implementer` como brief, corrige y vuelve a empujar; no cierres la revisión con el run en rojo.
    - Si el veredicto es **CAMBIOS NECESARIOS**: añade y commitea la fila (`chore: registra revisión <alcance>` con los mismos trailers más `Review-Causa: <causa>`), no empujes por revisión y, **sin preguntar**, continúa en el `implementer` existente de la tarea con los hallazgos como brief, `CRITICAL` primero. Commitea; si el usuario pide push, empuja, espera el run y vuelve a invocar a `reviewer` sobre el rango nuevo.
    - **Tope de 3 rondas de corrección por alcance, obligatorio.** Si tras la tercera sigue en `CAMBIOS NECESARIOS`, para y muestra al usuario el veredicto, los hallazgos pendientes y qué se intentó en cada ronda; no lances una cuarta. El tope no es orientativo: no se salta sin autorización explícita del usuario en ese mismo turno, y se anota cualquier desviación en `## Revisiones`.
@@ -47,7 +47,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
 
 ## Rama y PR
 
-Sigue la política de `AGENTS.md` (§ Ramas y PR). El commit de la revisión va a la rama actual; nunca a `main` si el alcance contiene código.
+Sigue la política de `AGENTS.md` (§ Ramas y PR). El commit de la revisión va a la rama actual; nunca a `{{mainBranch}}` si el alcance contiene código.
 
 ## Cierre
 

@@ -1,42 +1,36 @@
 ---
-description: "Prepara el worktree del bloque: rama, dependencias e índice, y mueve la sesión. NO implementa ni revisa."
+description: "Prepara el worktree del bloque de forma determinista y transaccional: rama, dependencias e índice, y mueve la sesión. NO implementa ni revisa."
 ---
 
-Prepara el carril del bloque indicado. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
+Prepara el carril del bloque indicado desde el árbol principal del repositorio. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
 
 Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
-## 1. Comprobaciones (para si algo falla)
+## 1. Asegurar raíz del repositorio
 
-- `git status --porcelain` en la raíz debe estar vacío.
-- `git fetch origin` y `git rev-list --left-right --count origin/main...main` debe devolver `0 0`.
-- `node scripts/docs-sync.mjs --plan <cambio>` debe incluir el bloque con tareas pendientes y sus `deps` en `hecha`.
-- No deben existir `feat/<cambio>-<bloque>` ni `paralelo/<cambio>-<bloque>`; si existen, no crees nada y usa `/coordinar <cambio> <bloque>`.
-- No abras ningún otro carril.
+Si la sesión está dentro de otro worktree, muévela primero a la raíz del repositorio principal.
 
-## 2. Crear el carril
+## 2. Abrir el carril (script determinista con rollback)
+
+Ejecuta desde la raíz del repositorio:
 
 ```bash
-git worktree add "paralelo/<cambio>-<bloque>" -b "feat/<cambio>-<bloque>" main
-node scripts/worktree-deps.mjs link "paralelo/<cambio>-<bloque>"
-if command -v codegraph >/dev/null 2>&1; then
-  (cd "paralelo/<cambio>-<bloque>" && codegraph init . --yes)
-else
-  echo "codegraph no instalado: se omite el índice"
-fi
+node scripts/worktree-deps.mjs open "<cambio>" "<bloque>"
 ```
 
-Comprueba que `git -C "paralelo/<cambio>-<bloque>" status --short` está limpio. Si `worktree-deps.mjs link` avisó de un lockfile distinto o de un directorio sin enlazar, para: el worktree no está listo.
+El script comprueba en código que el árbol principal es la raíz real y está limpio, que `docs.mainBranch` coincide `0 0` con `origin`, que la revisión `artefactos` está en `APROBADO`, que `docs-sync --plan` tiene tareas listas en el bloque, que los bloques anteriores están hechos, mergeados y con su worktree cerrado, y que el carril aún no existe. Después crea `paralelo/<cambio>-<bloque>` (`feat/<cambio>-<bloque>`), enlaza `worktree.sharedDirs` en modo `--strict` e indexa con CodeGraph solo si está instalado (`command -v codegraph`); si cualquier paso posterior a `git worktree add` falla, deshace enlaces, worktree y rama automáticamente.
+
+Si el script devuelve error, **para y muéstralo**: no crees la rama ni el worktree a mano.
 
 ## 3. Mover la sesión
 
-Mueve la sesión al worktree (`session_move` a `paralelo/<cambio>-<bloque>`). El coordinador y los subagentes deben trabajar allí; no implementes nada en `main`.
+Mueve la sesión al worktree (`session_move` a `paralelo/<cambio>-<bloque>`). El coordinador y los subagentes deben trabajar allí; no implementes nada en la rama principal.
 
 ## Cierre
 
 1. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
    `node scripts/docs-sync.mjs --registra <cambio> --comando "preparar-carril <cambio> <bloque>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "carril <bloque>"`
-   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin crear el carril.
-2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. Debe recomendar `/coordinar <cambio> <bloque>`. No ejecutes el comando recomendado.
+   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin crear el carril. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques.
+2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. Debe recomendar `/coordinar <cambio> <bloque>` (o `/implementar` si empieza por `[HARD]`). No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->

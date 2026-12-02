@@ -44,10 +44,19 @@ test("template.json lista todos los comandos y agentes del adaptador", async () 
 test("los comandos de carril no asumen rutas del proyecto de origen", async () => {
   const preparar = await readFile(path.join(ROOT, ".opencode/commands/preparar-carril.md"), "utf8");
   const revisar = await readFile(path.join(ROOT, ".opencode/commands/revisar.md"), "utf8");
+  const worktreeDeps = await readFile(path.join(ROOT, "scripts/worktree-deps.mjs"), "utf8");
 
   assert.doesNotMatch(preparar, /front\/node_modules/);
   assert.doesNotMatch(revisar, /front\/node_modules/);
-  assert.match(preparar, /command -v codegraph/);
+  assert.match(worktreeDeps, /hasCommand\("codegraph"\)/);
+});
+
+test("los comandos de carril delegan en el script determinista", async () => {
+  const preparar = await readFile(path.join(ROOT, ".opencode/commands/preparar-carril.md"), "utf8");
+  const cerrar = await readFile(path.join(ROOT, ".opencode/commands/cerrar-carril.md"), "utf8");
+
+  assert.match(preparar, /worktree-deps\.mjs open/);
+  assert.match(cerrar, /worktree-deps\.mjs close/);
 });
 
 test("la tabla de comandos vive en README.md", async () => {

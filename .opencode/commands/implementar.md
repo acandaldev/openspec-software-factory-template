@@ -12,7 +12,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). Aplica la fila del
 
 ## Rama y PR
 
-Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer`, si la tarea cambia código, prepara el worktree del bloque desde `main` actualizado: `git worktree add paralelo/<cambio>-<bloque> -b feat/<cambio>-<bloque>` y `node scripts/worktree-deps.mjs link paralelo/<cambio>-<bloque>` la primera vez (desenlaza con `unlink` antes de `git worktree remove` al cerrar el bloque), y reutilízalo en las tareas siguientes. Comprueba que está limpio (`git status`) antes de cada invocación.
+Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer`, si la tarea cambia código y el carril no existe, ejecuta desde la raíz `node scripts/worktree-deps.mjs open <cambio> <bloque>` (misma validación y rollback que `/preparar-carril`); si ya existe, reutilízalo. No crees ramas ni worktrees a mano. Comprueba que está limpio (`git status`) antes de cada invocación.
 
 ## Reglas para esta sesión principal (coordinador)
 
@@ -44,7 +44,7 @@ Sigue la política de `AGENTS.md` (§ Ramas y PR). Antes de invocar `implementer
 6. **Salida**:
    - Si el usuario pide commit o push, espera el run correspondiente y corrige el rojo antes de dar la tarea por cerrada.
    - Muestra por cada tarea completada el resumen de `implementer`, incluyendo `[Agente: ... | Coste: ...]`, y cuál es la siguiente tarea pendiente del bloque (indicando su etiqueta y el modelo que requiere).
-   - No edites `MEMORY.md` a mano: las cifras de avance las ajusta `docs-sync.mjs`. No toques `main`: el trabajo vive en la rama del bloque hasta la PR.
+   - No edites `MEMORY.md` a mano: las cifras de avance las ajusta `docs-sync.mjs`. No toques la rama principal: el trabajo vive en la rama del bloque hasta la PR.
 
 ## Cierre
 

@@ -71,6 +71,7 @@ const INDEX = path.join(ROOT, DOCS_CONFIG.indexFile);
 const MEMORY = path.join(ROOT, DOCS_CONFIG.memoryFile);
 const AGENTS_FILE = path.join(ROOT, DOCS_CONFIG.agentsFile);
 const CHANGES = path.join(ROOT, DOCS_CONFIG.changesDir);
+const MAIN_BRANCH = DOCS_CONFIG.mainBranch || "main";
 const EXCLUDED_DIRS = DOCS_CONFIG.excludedDirs;
 
 // ---------------------------------------------------------------- plan (vista ejecutable)
@@ -215,7 +216,7 @@ function sortChanges(changes, order) {
   });
 }
 
-function laneFor(change, branches) {
+function laneFor(change, branches, mergedBranches = [], worktrees = new Map()) {
   const lanes = branches
     .filter((branch) =>
       branch === `feat/${change}` ||
@@ -223,6 +224,11 @@ function laneFor(change, branches) {
       branch === `paralelo/${change}` ||
       branch.startsWith(`paralelo/${change}-`))
     .sort((a, b) => {
+      // Prioriza carriles activos (sin mergear o con worktree aún abierto) frente
+      // a ramas antiguas ya mergeadas sin worktree, para que no contaminen PR/CI/sucio.
+      const activeA = !mergedBranches.includes(a) || worktrees.has(a) ? 0 : 1;
+      const activeB = !mergedBranches.includes(b) || worktrees.has(b) ? 0 : 1;
+      if (activeA !== activeB) return activeA - activeB;
       const na = Number(a.match(/-(\d+)$/)?.[1] ?? 0);
       const nb = Number(b.match(/-(\d+)$/)?.[1] ?? 0);
       return na - nb || a.localeCompare(b);
@@ -316,8 +322,13 @@ function rowCommand(row, plan) {
   // El archivo exige la revisión de artefactos aprobada: un cambio completo sin
   // `APROBADO` vuelve a revisión en vez de saltar al archivo.
   if (row.review.status !== "approved") return `/openspec-review ${row.change}`;
+  if (row.pendingCloseBlock !== null) {
+    return `/cerrar-carril ${row.change} ${row.pendingCloseBlock}`;
+  }
+  if (row.estado === "bloqueado" || row.estado === "esperando" || row.estado === "aparcado") {
+    return "—";
+  }
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
-  if (row.estado !== "listo") return "—";
   if (row.needsLane) return `/preparar-carril ${row.change} ${plan.siguientes[0].bloque}`;
   return nextTaskCommand(row, plan) ?? "—";
 }
@@ -330,6 +341,9 @@ function commandReason(row, plan) {
       ? "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review"
       : "artefactos sin revisar";
   }
+  if (row.pendingCloseBlock !== null) {
+    return `el carril del bloque ${row.pendingCloseBlock} está mergeado y su worktree sigue abierto`;
+  }
   if (row.estado === "completo") return "todas las tareas están hechas";
   if (row.needsLane) return `falta el carril del bloque ${plan.siguientes[0].bloque}`;
   const next = plan.siguientes[0];
@@ -337,8 +351,8 @@ function commandReason(row, plan) {
 }
 
 // Secuencia de comandos que teclea el usuario, con su estado. Se dibuja un
-// tramo por bloque del plan: revisión de artefactos, carril e implementación de
-// cada bloque, y el archivo. Un bloque está hecho cuando lo están todas sus
+// tramo por bloque del plan: revisión de artefactos, apertura, implementación y
+// cierre de cada bloque, y el archivo. Un bloque está hecho cuando lo están todas sus
 // tareas, así que los bloques ya cerrados siguen visibles (`[hecho]`) en vez de
 // desaparecer al avanzar. `[siguiente]` es el `COMANDO` recomendado del estado,
 // no una heurística: si no coincide con ningún tramo (estado bloqueado o
@@ -353,6 +367,8 @@ function userSequence(row, plan) {
     .sort((a, b) => a - b);
   const next = plan.siguientes[0];
   const nextBlock = next?.bloque;
+  const openMergedBlocks = row.openMergedBlocks ?? [];
+  const unmergedBlocks = row.unmergedBlocks ?? [];
   const steps = [
     { command: `/openspec-review ${row.change}`, done: row.review.status === "approved" },
   ];
@@ -360,6 +376,8 @@ function userSequence(row, plan) {
     const tasks = plan.tareas.filter((task) => task.bloque === block);
     const done = tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
     const laneReady = done || (block === nextBlock && Boolean(row.blockLane));
+    const laneClosed =
+      done && !unmergedBlocks.includes(block) && !openMergedBlocks.includes(block);
     // El tramo del bloque en curso usa el comando real (`/implementar` por
     // tarea o `/coordinar` por bloque); los bloques cerrados se resumen como
     // `/coordinar`, que es la unidad de bloque.
@@ -369,6 +387,7 @@ function userSequence(row, plan) {
         : `/coordinar ${row.change} ${block}`;
     steps.push({ command: `/preparar-carril ${row.change} ${block}`, done: laneReady });
     steps.push({ command: implementation, done });
+    steps.push({ command: `/cerrar-carril ${row.change} ${block}`, done: laneClosed });
   }
   steps.push({ command: `/opsx-archive ${row.change}`, done: false });
 
@@ -501,11 +520,13 @@ async function buildEstado(historico = false) {
   const branches = (gitOutput(["branch", "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
-  const mergedBranches = (gitOutput(["branch", "--merged", "main", "--format=%(refname:short)"]) ?? "")
+  const mergedBranches = (gitOutput(["branch", "--merged", MAIN_BRANCH, "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
   const worktrees = worktreePaths();
-  const lanes = changes.map((change) => laneFor(change, branches)).filter(Boolean);
+  const lanes = changes
+    .map((change) => laneFor(change, branches, mergedBranches, worktrees))
+    .filter(Boolean);
   const prs = lanes.length > 0 ? openPullRequests() : [];
   const rows = [];
   for (const change of changes) {
@@ -514,28 +535,39 @@ async function buildEstado(historico = false) {
     const plan = parseTaskPlan(raw, change);
     const review = readArtifactReview(raw);
     const { done, total, block } = planSummary(plan);
-    const lane = laneFor(change, branches);
+    const lane = laneFor(change, branches, mergedBranches, worktrees);
     const next = plan.siguientes[0];
     const blockLane = next ? laneForBlock(change, next.bloque, branches) : null;
     const needsLane = Boolean(next) && !blockLane;
+    const allBlocks = [...new Set(plan.tareas.map((task) => task.bloque))]
+      .filter(Number.isFinite)
+      .sort((a, b) => a - b);
+    const openMergedBlocks = [];
+    const unmergedBlocks = [];
+    for (const b of allBlocks) {
+      const bLane = laneForBlock(change, b, branches);
+      if (!bLane) continue;
+      if (mergedBranches.includes(bLane)) {
+        if (worktrees.has(bLane)) openMergedBlocks.push(b);
+      } else {
+        unmergedBlocks.push(b);
+      }
+    }
+    const pendingCloseBlock = openMergedBlocks[0] ?? null;
     let previousBlock = null;
     let previousBlockUnmerged = false;
     if (next && next.bloque > 1) {
       previousBlock = next.bloque - 1;
-      const previousBranch = [
-        `feat/${change}-${previousBlock}`,
-        `paralelo/${change}-${previousBlock}`,
-      ].find((branch) => branches.includes(branch));
-      previousBlockUnmerged = previousBranch !== undefined && !mergedBranches.includes(previousBranch);
+      const previousBranch = laneForBlock(change, previousBlock, branches);
+      previousBlockUnmerged = previousBranch !== null && !mergedBranches.includes(previousBranch);
     }
     // Un cambio con todas las tareas hechas no se archiva hasta que su carril
-    // está en `main`: la PR y el merge son del coordinador, pero el estado no
-    // puede proponer `/opsx-archive` con la rama del bloque sin mergear.
+    // está en la rama principal: la PR y el merge son del coordinador, pero el estado
+    // no puede proponer `/opsx-archive` con la rama del bloque sin mergear.
     let blockUnmerged = false;
     if (total > 0 && done === total) {
-      const completeLane = [`feat/${change}-${block}`, `paralelo/${change}-${block}`]
-        .find((branch) => branches.includes(branch));
-      blockUnmerged = completeLane !== undefined && !mergedBranches.includes(completeLane);
+      const completeLane = laneForBlock(change, block, branches);
+      blockUnmerged = completeLane !== null && !mergedBranches.includes(completeLane);
     }
     const pr = pullRequestFor(lane, prs);
     const ci = pr ? ciState(pr.number) : lane && prs === null ? "?" : "—";
@@ -578,6 +610,9 @@ async function buildEstado(historico = false) {
       needsLane,
       previousBlock,
       previousBlockUnmerged,
+      openMergedBlocks,
+      unmergedBlocks,
+      pendingCloseBlock,
     };
     row.command = rowCommand(row, plan);
     row.reason = commandReason(row, plan);
@@ -1172,6 +1207,7 @@ async function syncAndValidateTasks() {
 
 const COMMAND_CLOSINGS = [
   "coordinar.md",
+  "cerrar-carril.md",
   "curar.md",
   "implementar.md",
   "openspec-review.md",
