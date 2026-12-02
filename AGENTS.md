@@ -78,7 +78,7 @@ Cuando aparece algo que no estaba en el plan —hallazgo de revisión, alerta, b
 ## Límites
 
 - Siempre: abrir specs y docs por la sección que toque y empezar `git diff` por `--stat` o filtrar por ruta. Antes de cerrar, los gates de § Comandos del lado tocado.
-- Pregunta antes: cambios de esquema, DNS, archivos nuevos o cualquier cambio en los permisos o el contrato de los agentes (`.opencode/agents/`).
+- Pregunta antes: cambios de esquema, DNS, archivos nuevos o cualquier cambio en los permisos o el contrato de los agentes (`.opencode/agents/`). Al planificar (`/opsx-propose`), si `design.md` requiere una decisión estructural no fijada ya por el repositorio (modelo de concurrencia, persistencia, colas, dependencias nuevas o fronteras entre módulos), presenta 2–3 opciones con sus trade-offs y espera elección antes de generar los artefactos; si el patrón ya existe en el código, síguelo sin preguntar.
 - Nunca: tocar producción sin rollback, editar migraciones ya aplicadas.
 - Nunca: implementar o revisar una tarea en la sesión principal; el cauce obligatorio es `/implementar` y `/revisar`. Cualquier otro subagente requiere petición explícita del usuario en ese mismo turno. Un «para» detiene toda ejecución hasta nueva autorización.
 - Subagentes: nunca dos sesiones simultáneas sobre la misma tarea o rama; sin brief cerrado no se lanza; si el `implementer` de la tarea sigue vivo en la sesión actual, el delta se le envía por continuación para reutilizar su contexto en caché en vez de abrir otro desde cero; un subagente no puede aprobar una confirmación de permiso.
