@@ -738,7 +738,7 @@ async function makeEstadoProjectBloque2() {
   return root;
 }
 
-test("--estado bloquea el bloque siguiente si el carril anterior no está mergeado", async () => {
+test("--estado pasa a mergear si el carril anterior no está mergeado", async () => {
   const root = await makeEstadoProjectBloque2();
   const result = spawnSync(
     process.execPath,
@@ -749,8 +749,10 @@ test("--estado bloquea el bloque siguiente si el carril anterior no está mergea
   const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: —$/m);
-  assert.match(out, /\| `nuevo` \| 1\/2 \| 2 \| .* \| bloqueado \| mergea el bloque 1 \|/);
-  assert.ok(!out.includes("[siguiente]"), "sin bloque anterior mergeado no hay siguiente paso");
+  assert.match(out, /\| `nuevo` \| 1\/2 \| 2 \| .* \| mergear \| mergea el bloque 1 \|/);
+  assert.match(out, /^\[hecho\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] mergear bloque 1$/m);
+  assert.match(out, /^\[pendiente\] \/coordinar nuevo 2$/m);
 });
 
 test("--estado avanza directamente a coordinar el bloque siguiente cuando el carril anterior está mergeado", async () => {
@@ -925,7 +927,7 @@ async function makeEstadoProjectCompleto() {
   return root;
 }
 
-test("--estado no propone archivar con el carril del cambio sin mergear", async () => {
+test("--estado pasa a mergear y no propone archivar con el carril del cambio sin mergear", async () => {
   const root = await makeEstadoProjectCompleto();
   const result = spawnSync(
     process.execPath,
@@ -936,10 +938,63 @@ test("--estado no propone archivar con el carril del cambio sin mergear", async 
   const out = normalizeEstado(result.stdout);
 
   assert.match(out, /^COMANDO: —$/m);
-  assert.match(out, /\| bloqueado \| mergea el bloque 1 \|/);
+  assert.match(out, /\| mergear \| mergea el bloque 1 \|/);
   assert.match(out, /^\[hecho\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] mergear bloque 1$/m);
   assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
-  assert.ok(!out.includes("[siguiente]"), "con el carril sin mergear no hay siguiente paso");
+});
+
+test("--estado lee el tasks.md del worktree activo aunque se ejecute desde main", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "aprobado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const lane = path.join(root, "paralelo", "nuevo-1");
+  assert.equal(
+    spawnSync("git", ["worktree", "add", lane, "-b", "feat/nuevo-1"], {
+      cwd: root,
+      encoding: "utf8",
+    }).status,
+    0,
+  );
+  const doneTasks = (await readFile(path.join(lane, "openspec", "changes", "nuevo", "tasks.md"), "utf8"))
+    .replaceAll("- [ ]", "- [x]");
+  await writeFile(path.join(lane, "openspec", "changes", "nuevo", "tasks.md"), doneTasks, "utf8");
+  spawnSync("git", ["-C", lane, "add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-C", lane, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "hecho"],
+    { cwd: root, encoding: "utf8" },
+  );
+
+  // Ejecutado desde main (donde tasks.md sigue 0/2), debe leer el 2/2 del worktree activo.
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+
+  assert.match(out, /\| `nuevo` \| 2\/2 \| 1 \| `feat\/nuevo-1` \| .* \| mergear \| mergea el bloque 1 \|/);
+  assert.match(out, /^COMANDO: —$/m);
+  assert.match(out, /^\[siguiente\] mergear bloque 1$/m);
+
+  // Si el worktree queda sucio, vuelve a bloqueado y deja mergear bloque 1 como pendiente.
+  await writeFile(path.join(lane, "sucio.txt"), "x\n", "utf8");
+  const dirtyRes = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(dirtyRes.status, 0, dirtyRes.stderr);
+  const dirtyOut = normalizeEstado(dirtyRes.stdout);
+  assert.match(dirtyOut, /\| bloqueado \| árbol sucio \|/);
+  assert.match(dirtyOut, /^\[pendiente\] mergear bloque 1$/m);
+  assert.ok(!dirtyOut.includes("[siguiente]"));
 });
 
 test("--estado propone archivar con el carril del cambio mergeado", async () => {
