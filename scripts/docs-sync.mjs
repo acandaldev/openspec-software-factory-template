@@ -11,7 +11,8 @@
 //                                        `--estado --historial` añade los archivados
 //   node scripts/docs-sync.mjs --registra <cambio> --comando "<texto>"
 //                            --estado-registro <pendiente|ejecutado|bloqueado|omitido>
-//                            [--origen <usuario|propuesto>] [--nota "<texto>"] [--id <C1>]
+//                            [--origen <usuario|propuesto>] [--autor "<texto>"]
+//                            [--nota "<texto>"] [--id <C1>]
 //                                        traza de comandos en
 //                                        openspec/changes/<cambio>/comandos.md
 //
@@ -21,6 +22,9 @@
 // - `stale_after` es opcional; si existe y ya pasó, el documento está caducado.
 // - En MEMORY.md solo se reescriben los números `hechas/total` de las filas que
 //   casan con un cambio de openspec. No se toca nada más del fichero.
+// - `docs/index.md` y `MEMORY.md` son ficheros compartidos: solo se escriben en
+//   la rama principal. En un carril o una PR se validan y se avisa, pero no se
+//   tocan, para que dos carriles no choquen al mergear.
 
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -73,6 +77,27 @@ const AGENTS_FILE = path.join(ROOT, DOCS_CONFIG.agentsFile);
 const CHANGES = path.join(ROOT, DOCS_CONFIG.changesDir);
 const MAIN_BRANCH = DOCS_CONFIG.mainBranch || "main";
 const EXCLUDED_DIRS = DOCS_CONFIG.excludedDirs;
+
+// Los índices compartidos (`docs/index.md` y `MEMORY.md`) solo se escriben en la
+// rama principal. En un carril o en una PR se validan, pero no se tocan: así dos
+// carriles no chocan por el mismo fichero. Sin git (tests, copia suelta) se
+// mantiene el comportamiento de escritura.
+function currentBranch() {
+  const result = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+    cwd: ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.error || result.status !== 0) return null;
+  const branch = (result.stdout ?? "").trim();
+  return branch && branch !== "HEAD" ? branch : null;
+}
+
+const CURRENT_BRANCH = currentBranch();
+const IS_MAIN_BRANCH =
+  CURRENT_BRANCH === null
+    ? !process.env.GITHUB_REF_NAME || process.env.GITHUB_REF_NAME === MAIN_BRANCH
+    : CURRENT_BRANCH === MAIN_BRANCH;
 
 // ---------------------------------------------------------------- plan (vista ejecutable)
 //   node scripts/docs-sync.mjs --plan <cambio>
@@ -341,6 +366,20 @@ function laneForBlock(change, block, branches) {
   return branches.find((branch) => names.includes(branch)) ?? null;
 }
 
+/** Ramas de `origin` sin el prefijo, para ver carriles de otros clones. */
+function remoteBranchNames(merged = false) {
+  const args = ["for-each-ref"];
+  if (merged) args.push("--merged", `origin/${MAIN_BRANCH}`);
+  args.push("--format=%(refname:short)", "refs/remotes/origin");
+  const out = gitOutput(args);
+  if (out === null) return [];
+  return out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("origin/") && line !== "origin/HEAD")
+    .map((line) => line.slice("origin/".length));
+}
+
 function worktreePaths() {
   const out = gitOutput(["worktree", "list", "--porcelain"]);
   const map = new Map();
@@ -403,7 +442,8 @@ function ciState(prNumber, lane = null) {
   try {
     const runs = JSON.parse(runsOut);
     if (!Array.isArray(runs) || runs.length === 0) return "—";
-    const headSha = gitOutput(["rev-parse", lane]);
+    // El carril puede ser remoto (otro clon) y no tener rama local.
+    const headSha = gitOutput(["rev-parse", lane]) ?? gitOutput(["rev-parse", `origin/${lane}`]);
     const matching = headSha ? runs.filter((run) => run.headSha === headSha) : runs;
     if (matching.length === 0) return "—";
     const states = matching.map((run) => String(run.conclusion || run.status || "").toUpperCase());
@@ -433,7 +473,9 @@ function planSummary(plan) {
 function nextTaskCommand(row, plan) {
   const next = plan.siguientes[0];
   if (!next) return null;
-  if (next.nivel === "HARD") return `/implementar ${row.change} ${next.id}`;
+  // Una tarea `[HARD]` se ejecuta sola; el resto se encadena por bloque. El
+  // único comando de implementación es `/coordinar`, con tarea o con bloque.
+  if (next.nivel === "HARD") return `/coordinar ${row.change} ${next.id}`;
   return `/coordinar ${row.change} ${next.bloque}`;
 }
 
@@ -512,11 +554,11 @@ function userSequence(row, plan) {
     const tasks = plan.tareas.filter((task) => task.bloque === block);
     const done = tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
     const merged = done && !unmergedBlocks.includes(block);
-    // El tramo del bloque en curso usa el comando real (`/implementar` por
-    // tarea o `/coordinar` por bloque); los bloques cerrados se resumen como
+    // El tramo del bloque en curso usa el comando real (`/coordinar` con tarea
+    // `[HARD]` o con bloque); los bloques cerrados se resumen como
     // `/coordinar`, que es la unidad de bloque.
     const implementation =
-      block === nextBlock && /^\/(?:implementar|coordinar)\b/.test(row.command)
+      block === nextBlock && /^\/coordinar\b/.test(row.command)
         ? row.command
         : `/coordinar ${row.change} ${block}`;
     steps.push({
@@ -665,12 +707,16 @@ async function buildEstado(historico = false) {
     entries.filter((entry) => entry.isDirectory() && entry.name !== "archive").map((entry) => entry.name),
     order,
   );
-  const branches = (gitOutput(["branch", "--format=%(refname:short)"]) ?? "")
+  const localBranches = (gitOutput(["branch", "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
-  const mergedBranches = (gitOutput(["branch", "--merged", MAIN_BRANCH, "--format=%(refname:short)"]) ?? "")
+  const localMerged = (gitOutput(["branch", "--merged", MAIN_BRANCH, "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
+  // Un carril puede existir solo en `origin` (otro clon). Se une a las ramas
+  // locales para que `--estado` no lo trate como inexistente.
+  const branches = [...new Set([...localBranches, ...remoteBranchNames()])];
+  const mergedBranches = [...new Set([...localMerged, ...remoteBranchNames(true)])];
   const worktrees = worktreePaths();
   const lanes = changes
     .map((change) => laneFor(change, branches, mergedBranches, worktrees))
@@ -810,9 +856,23 @@ async function buildEstado(historico = false) {
 const COMMAND_LOG_FILE = "comandos.md";
 const COMMAND_LOG_PREAMBLE =
   "# Comandos\n\nTraza de los comandos del harness de este cambio: lo propuesto, lo ejecutado, lo bloqueado y lo omitido. Es auditoría, no la fuente de `--estado`.";
-const COMMAND_LOG_TABLE = "| ID | Fecha y hora | Comando | Estado | Origen | Nota |\n|---|---|---|---|---|---|";
+const COMMAND_LOG_TABLE =
+  "| ID | Fecha y hora | Comando | Estado | Origen | Autor | Nota |\n|---|---|---|---|---|---|---|";
 const COMMAND_LOG_STATES = new Set(["pendiente", "ejecutado", "bloqueado", "omitido"]);
 const COMMAND_LOG_ORIGINS = new Set(["usuario", "propuesto"]);
+
+function gitAuthor() {
+  for (const key of ["user.name", "user.email"]) {
+    const result = spawnSync("git", ["config", key], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const value = (result.stdout ?? "").trim();
+    if (result.status === 0 && value) return value;
+  }
+  return "—";
+}
 
 function nowStamp(date = new Date()) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -844,12 +904,35 @@ function parseCommandLog(text) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const headerIndex = lines.findIndex((line) => /^\|\s*ID\s*\|/.test(line));
   if (headerIndex === -1) return { hasHeader: false, preamble: text.trimEnd(), rows: [] };
+  // La cabecera manda: los `comandos.md` anteriores a la columna `Autor` se
+  // siguen leyendo sin migrarlos a mano.
+  const header = splitCommandRow(lines[headerIndex]).map((cell) => cell.toLowerCase());
+  const column = (name) => header.indexOf(name.toLowerCase());
+  const columns = {
+    id: column("ID"),
+    when: column("Fecha y hora"),
+    command: column("Comando"),
+    estado: column("Estado"),
+    origen: column("Origen"),
+    autor: column("Autor"),
+    nota: column("Nota"),
+  };
   const rows = [];
   for (let i = headerIndex + 2; i < lines.length; i += 1) {
     if (!lines[i].startsWith("|")) break;
-    const [id, when, command, estado, origen, nota] = splitCommandRow(lines[i]);
+    const cells = splitCommandRow(lines[i]);
+    const value = (key) => (columns[key] >= 0 ? (cells[columns[key]] ?? "") : "");
+    const id = value("id");
     if (!id) continue;
-    rows.push({ id, when, command, estado, origen, nota });
+    rows.push({
+      id,
+      when: value("when"),
+      command: value("command"),
+      estado: value("estado"),
+      origen: value("origen"),
+      autor: value("autor"),
+      nota: value("nota"),
+    });
   }
   return { hasHeader: true, preamble: lines.slice(0, headerIndex).join("\n").trimEnd(), rows };
 }
@@ -858,7 +941,7 @@ function renderCommandLog({ preamble, rows }) {
   const head = `${preamble || COMMAND_LOG_PREAMBLE}\n\n${COMMAND_LOG_TABLE}`;
   const body = rows.map(
     (row) =>
-      `| ${[row.id, row.when, row.command, row.estado, row.origen, row.nota || "—"]
+      `| ${[row.id, row.when, row.command, row.estado, row.origen, row.autor || "—", row.nota || "—"]
         .map((cell) => String(cell).replace(/\|/g, "\\|"))
         .join(" | ")} |`,
   );
@@ -885,7 +968,7 @@ async function resolveChangeDir(change) {
   return null;
 }
 
-async function registerCommand({ change, id, command, estado, origin, note }) {
+async function registerCommand({ change, id, command, estado, origin, autor, note }) {
   // Git Bash (MSYS) convierte un argumento que empieza por `/` en una ruta de
   // Windows; se pasa sin la barra inicial y aquí se restaura.
   const normalized = command.replace(/\s+/g, " ").trim();
@@ -913,6 +996,7 @@ async function registerCommand({ change, id, command, estado, origin, note }) {
   const raw = await readFile(file, "utf8").catch(() => null);
   const log = raw === null ? parseCommandLog("") : parseCommandLog(raw);
   const stamp = nowStamp();
+  const author = autor ?? gitAuthor();
   const key = (text) => text.replace(/\s+/g, " ").trim();
   let row;
 
@@ -925,13 +1009,22 @@ async function registerCommand({ change, id, command, estado, origin, note }) {
     row.estado = estado;
     row.when = stamp;
     if (origin) row.origen = origin;
+    row.autor = author;
     if (note !== undefined) row.nota = note;
   } else if (estado === "pendiente") {
     // Una propuesta nueva sustituye a la pendiente anterior.
     for (const pending of log.rows) {
       if (pending.estado === "pendiente") pending.estado = "omitido";
     }
-    row = { id: nextCommandId(log.rows), when: stamp, command, estado, origen: origin ?? "propuesto", nota: note ?? "" };
+    row = {
+      id: nextCommandId(log.rows),
+      when: stamp,
+      command,
+      estado,
+      origen: origin ?? "propuesto",
+      autor: author,
+      nota: note ?? "",
+    };
     log.rows.push(row);
   } else {
     row = [...log.rows]
@@ -941,9 +1034,18 @@ async function registerCommand({ change, id, command, estado, origin, note }) {
       row.estado = estado;
       row.when = stamp;
       if (origin) row.origen = origin;
+      row.autor = author;
       if (note !== undefined) row.nota = note;
     } else {
-      row = { id: nextCommandId(log.rows), when: stamp, command, estado, origen: origin ?? "usuario", nota: note ?? "" };
+      row = {
+        id: nextCommandId(log.rows),
+        when: stamp,
+        command,
+        estado,
+        origen: origin ?? "usuario",
+        autor: author,
+        nota: note ?? "",
+      };
       log.rows.push(row);
     }
   }
@@ -963,7 +1065,7 @@ if (registraFlag !== -1) {
   const estado = valueOf("--estado-registro");
   if (!change || !command || !estado) {
     console.error(
-      "uso: node scripts/docs-sync.mjs --registra <cambio> --comando \"<texto>\" --estado-registro <pendiente|ejecutado|bloqueado|omitido> [--origen <usuario|propuesto>] [--nota \"<texto>\"] [--id <C1>]",
+      "uso: node scripts/docs-sync.mjs --registra <cambio> --comando \"<texto>\" --estado-registro <pendiente|ejecutado|bloqueado|omitido> [--origen <usuario|propuesto>] [--autor \"<texto>\"] [--nota \"<texto>\"] [--id <C1>]",
     );
     process.exit(2);
   }
@@ -973,6 +1075,7 @@ if (registraFlag !== -1) {
     command,
     estado,
     origin: valueOf("--origen"),
+    autor: valueOf("--autor"),
     note: valueOf("--nota"),
   });
   process.exit(0);
@@ -1119,11 +1222,21 @@ const indexText = [
 if (checkOnly) {
   const current = (await readFile(INDEX, "utf8").catch(() => "")).replace(/\r\n/g, "\n");
   if (current !== indexText) {
-    errors.push("docs/index.md está desfasado: ejecuta `node scripts/docs-sync.mjs`");
+    if (IS_MAIN_BRANCH) {
+      errors.push("docs/index.md está desfasado: ejecuta `node scripts/docs-sync.mjs`");
+    } else {
+      warnings.push(
+        `docs/index.md está desfasado en ${CURRENT_BRANCH ?? "HEAD"}; se regenera en ${MAIN_BRANCH} al cerrar`,
+      );
+    }
   }
-} else {
+} else if (IS_MAIN_BRANCH) {
   await writeFile(INDEX, indexText, "utf8");
   console.log(`docs/index.md regenerado (${rows.length} documentos)`);
+} else {
+  console.log(
+    `docs/index.md: en ${CURRENT_BRANCH ?? "HEAD"} no se escribe; se regenera en ${MAIN_BRANCH} al cerrar`,
+  );
 }
 
 // ------------------------------------------------------------- tasks.md (compactación y candados)
@@ -1378,7 +1491,6 @@ const COMMAND_CLOSINGS = [
   "coordinar.md",
   "cerrar-carril.md",
   "curar.md",
-  "implementar.md",
   "openspec-review.md",
   "preparar-carril.md",
   "revisar.md",
@@ -1460,8 +1572,7 @@ const rowRe = /^(\|\s*`)([^`]+)(`\s*\|\s*)(\d+)\/(\d+)(\s*\|.*)$/;
 const seen = new Set();
 let corrected = 0;
 
-const isMainBranch =
-  !process.env.GITHUB_REF_NAME || process.env.GITHUB_REF_NAME === DOCS_CONFIG.mainBranch;
+const isMainBranch = IS_MAIN_BRANCH;
 
 const memoryText = memory
   .split("\n")
@@ -1479,7 +1590,7 @@ const memoryText = memory
     corrected += 1;
     const fixed = `${m[1]}${name}${m[3]}${real.done}/${real.total}${m[6]}`;
     if (checkOnly) {
-      const msg = `MEMORY.md: "${name}" dice ${m[4]}/${m[5]} y tasks.md tiene ${real.done}/${real.total} (se actualiza al cerrar el bloque con \`node scripts/docs-sync.mjs\`)`;
+      const msg = `MEMORY.md: "${name}" dice ${m[4]}/${m[5]} y tasks.md tiene ${real.done}/${real.total} (se actualiza en ${MAIN_BRANCH} al cerrar con \`node scripts/docs-sync.mjs\`)`;
       if (isMainBranch) errors.push(msg);
       else warnings.push(msg);
     }
@@ -1495,13 +1606,17 @@ if (checkOnly) {
   if (memoryText !== memory && isMainBranch) {
     errors.push("MEMORY.md está desfasado en main: ejecuta `node scripts/docs-sync.mjs`");
   }
-} else {
+} else if (isMainBranch) {
   if (memoryText !== memory) {
     await writeFile(MEMORY, memoryText, "utf8");
     console.log(`MEMORY.md: ${corrected} fila(s) corregida(s)`);
   } else {
     console.log("MEMORY.md: al día");
   }
+} else {
+  console.log(
+    `MEMORY.md: en ${CURRENT_BRANCH ?? "HEAD"} no se escribe; se actualiza en ${MAIN_BRANCH} al cerrar`,
+  );
 }
 
 // Avisos suaves de higiene de contexto (nunca rompen CI)

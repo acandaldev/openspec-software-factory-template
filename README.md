@@ -74,14 +74,13 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 |---|---|---|
 | `/opsx-propose` | Antes de código | Crea proposal, spec, design y tasks. |
 | `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija por cambio, secuencia de comandos del usuario y siguiente comando. Solo lectura. |
-| `/implementar` | Una tarea | Brief + `implementer`; gates y commit en el worktree del bloque. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
-| `/coordinar` | Bloque | Abre el carril (retirando el anterior si ya está mergeado), encadena las tareas listas y para en las paradas. |
+| `/coordinar` | Bloque o tarea | Abre el carril (retirando el anterior si ya está mergeado), encadena las tareas listas o ejecuta una tarea suelta y para en las paradas. |
 | `/preparar-carril` | Opcional (mantenimiento) | Abre el worktree por separado con validación determinista y rollback (en el flujo normal lo hace `/coordinar`). |
 | `/cerrar-carril` | Opcional (mantenimiento) | Retira un carril mergeado por separado (en el flujo normal lo hace `/coordinar` al abrir el siguiente o `/curar`/archivo al final). |
-| `/curar` | Cierre de bloque o cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
-| `/openspec-review` | Antes de codificar o al cerrar un cambio | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
-| `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | Verifica, sincroniza y archiva. |
+| `/curar` | Cierre de cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
+| `/openspec-review` | Antes de codificar (y si cambian los artefactos) | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
+| `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | `/opsx-verify` es opcional y advisory; `/opsx-sync` y `/opsx-archive` cierran el cambio. |
 
 `/opsx-*` vienen de OpenSpec; el resto los aporta el template.
 
@@ -100,8 +99,8 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 
 - `AGENTS.md` con placeholders: contrato de proyecto, comandos, ramas, triaje y memoria.
 - Tres subagentes de OpenCode: `implementer`, `reviewer` y `openspec-reviewer`.
-- Comandos del adaptador OpenCode: `/implementar`, `/revisar`, `/coordinar`, `/preparar-carril`, `/cerrar-carril`, `/curar`, `/openspec-review` y `/estado`.
-- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`).
+- Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/preparar-carril`, `/cerrar-carril`, `/curar`, `/openspec-review` y `/estado`.
+- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal; en un carril o PR se validan con `--check`. La traza `comandos.md` registra también el autor de cada comando.
 - `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque, y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
 - `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.
@@ -121,7 +120,9 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 
 - **OpenCode-only en la v0.1.** Cambiar de harness exige traducir `.opencode/`, `opencode.jsonc`, modelos y permisos.
 - **Sin hooks deterministas.** El template no instala guards que se ejecuten solos; las reglas viven en `AGENTS.md`, agentes y comandos, y en los gates de los scripts.
-- **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista.
+- **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista. Lee ramas locales y de `origin`, así que ve carriles de otros clones si están empujados.
+- **Multiusuario limitado.** Está pensado para 2–4 personas con cambios independientes y un dueño por bloque: no hay claims, asignación de usuarios ni merge queue, y `Dominios` no se comprueba en código. Los bloques de un mismo cambio son seriales; dos carriles que tocan los mismos ficheros chocan en el merge.
+- **Ficheros compartidos.** `docs/index.md` y `MEMORY.md` solo se escriben en la rama principal; en un carril o PR se validan con `--check`. Así se evita que dos carriles choquen por el mismo índice.
 - **Bash, no PowerShell.** Los gates se encadenan en Git Bash o WSL.
 - **Sin auto-update.** Cada release se porta a mano; el template no cambia bajo los pies.
 

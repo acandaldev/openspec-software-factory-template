@@ -1,8 +1,8 @@
 ---
-description: "Opcional (mantenimiento): prepara el worktree de un bloque por separado con validación determinista y rollback. En el flujo habitual /coordinar e /implementar ya abren el carril automáticamente."
+description: "Opcional (mantenimiento): prepara el worktree de un bloque por separado con validación determinista y rollback. En el flujo habitual /coordinar ya abre el carril automáticamente."
 ---
 
-Prepara el carril del bloque indicado desde el árbol principal del repositorio. Es un comando **opcional de mantenimiento** para preparar un worktree sin arrancar tareas; en el flujo habitual, `/coordinar` e `/implementar` ya ejecutan `worktree-deps.mjs open` automáticamente. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
+Prepara el carril del bloque indicado desde el árbol principal del repositorio. Es un comando **opcional de mantenimiento** para preparar un worktree sin arrancar tareas; en el flujo habitual, `/coordinar` ya ejecuta `worktree-deps.mjs open` automáticamente. Es el único carril que puedes abrir en esta sesión; no cambies de cambio ni de bloque.
 
 Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 
@@ -31,6 +31,6 @@ Mueve la sesión al worktree (`session_move` a `paralelo/<cambio>-<bloque>`). El
 1. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
    `node scripts/docs-sync.mjs --registra <cambio> --comando "preparar-carril <cambio> <bloque>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "carril <bloque>"`
    Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin crear el carril. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques.
-2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. Debe recomendar `/coordinar <cambio> <bloque>` (o `/implementar` si empieza por `[HARD]`). No ejecutes el comando recomendado.
+2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. Debe recomendar `/coordinar <cambio> <bloque>` (o `/coordinar <cambio> <tarea>` si empieza por `[HARD]`). No ejecutes el comando recomendado.
 
 <!-- cierre:siguiente -->

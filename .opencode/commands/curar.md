@@ -1,13 +1,13 @@
 ---
-description: "Convierte la traza de un bloque o cambio (o de los últimos 7 días con --semana) en propuestas de refinamiento para docs/harness.md, con aprobación humana. NO revisa código ni cambia reglas por su cuenta."
+description: "Convierte la traza de un cambio (o de los últimos 7 días con --semana) en propuestas de refinamiento para docs/harness.md, con aprobación humana. NO revisa código ni cambia reglas por su cuenta."
 ---
 
-Convierte la traza de un bloque o cambio, o de los últimos 7 días con `--semana`, en **propuestas** de refinamiento. No implementa, no revisa código y no cambia reglas sin aprobación.
+Convierte la traza de un cambio, o de los últimos 7 días con `--semana`, en **propuestas** de refinamiento. No implementa, no revisa código y no cambia reglas sin aprobación.
 
 Argumentos: `$ARGUMENTS`
 
-- `<cambio> [bloque]`: traza de un cambio o de un bloque concreto.
-- `--semana`: barrido opcional de mantenimiento de los últimos 7 días; no sustituye el cierre de bloque o cambio.
+- `<cambio>`: traza del cambio completo. Es la cadencia normal, al cerrar el cambio.
+- `--semana`: barrido opcional de mantenimiento de los últimos 7 días; no sustituye el cierre del cambio.
 - Sin argumentos: retoma la tanda pendiente anotada en `MEMORY.md` § Pendiente.
 
 ## 1. Alcance
@@ -15,7 +15,7 @@ Argumentos: `$ARGUMENTS`
 - La cadencia la fija `AGENTS.md` § Comandos; este comando no la redefine.
 - Si es `--semana`, usa `git log --since="7 days ago"` y revisa `MEMORY.md` § Pendiente; si no hay traza, para.
 - Sin argumentos, lee la línea `**Curación**` de `MEMORY.md` § Pendiente y trabaja con la evidencia de la tanda anterior; no rebarre la semana.
-- Si es `<cambio> [bloque]`, lee solo `openspec/changes/<cambio>/tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero. Usa el rango de commits del bloque o del cambio; si está en un worktree, usa su ruta. Si el cambio ya tiene todas las tareas hechas y sus bloques están mergeados, antes de dejarlo listo para archivar retira cualquier carril mergeado abierto ejecutando desde la raíz `node scripts/worktree-deps.mjs close "<cambio>"` (idempotente; no toca ramas sin mergear).
+- Si es `<cambio>`, lee solo `openspec/changes/<cambio>/tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero. Usa el rango de commits del cambio; si está en un worktree, usa su ruta. Si el cambio ya tiene todas las tareas hechas y sus bloques están mergeados, antes de dejarlo listo para archivar retira cualquier carril mergeado abierto ejecutando desde la raíz `node scripts/worktree-deps.mjs close "<cambio>"` (idempotente; no toca ramas sin mergear).
 - No leas código de producción salvo que la traza lo exija. El curador trabaja con evidencia, no con el diff completo.
 
 ## 2. Evidencia
@@ -77,7 +77,7 @@ Un párrafo con: señales leídas, filas propuestas por tanda, filas rechazadas 
 ## Cierre
 
 1. Registra el cierre en `openspec/changes/<cambio>/comandos.md` (si la tanda tiene cambio):
-   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> [--nota "<filas aprobadas>"]`
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> [--autor "<nombre>"] [--nota "<filas aprobadas>"]`
    Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin aplicar la tanda.
 2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 

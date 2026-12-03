@@ -138,6 +138,44 @@ test("ejecutar dos veces es idempotente", async () => {
   assert.equal(await readFile(project.tasks, "utf8"), tasksOnce);
 });
 
+test("docs-sync no escribe los índices compartidos fuera de main", async () => {
+  const root = await makeEstadoProjectNuevo();
+  await writeFile(path.join(root, "docs", "nueva.md"), "---\ntype: guia\n---\n\n# Nueva\n", "utf8");
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace("- [ ] 1.1", "- [x] 1.1"),
+    "utf8",
+  );
+  assert.equal(
+    spawnSync("git", ["checkout", "-b", "feat/nuevo-1"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+
+  const laneRun = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs")],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(laneRun.status, 0, laneRun.stderr);
+  assert.match(laneRun.stdout, /no se escribe/);
+  assert.equal(await readFile(path.join(root, "docs", "index.md"), "utf8").catch(() => ""), "");
+  assert.match(await readFile(path.join(root, "MEMORY.md"), "utf8"), /\| `nuevo` \| 0\/2 \|/);
+
+  assert.equal(
+    spawnSync("git", ["checkout", "main"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+  const mainRun = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs")],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(mainRun.status, 0, mainRun.stderr);
+  assert.match(await readFile(path.join(root, "docs", "index.md"), "utf8"), /nueva\.md/);
+  assert.match(await readFile(path.join(root, "MEMORY.md"), "utf8"), /\| `nuevo` \| 1\/2 \|/);
+});
+
 test("lee excludedDirs y límites desde harness.config.json", async () => {
   const project = await makeProject(CANONICAL_HISTORY);
   await mkdir(path.join(project.root, "docs", "privado"), { recursive: true });
@@ -653,6 +691,36 @@ test("--siguiente recomienda coordinar cuando el carril ya existe", async () => 
   );
 });
 
+test("--estado y --siguiente ven un carril que solo existe en origin", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  assert.equal(
+    spawnSync("git", ["update-ref", "refs/remotes/origin/feat/nuevo-1", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    }).status,
+    0,
+  );
+
+  const siguiente = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.equal(
+    siguiente.stdout,
+    "SIGUIENTE: /coordinar nuevo 1\nMOTIVO: siguiente tarea lista del bloque 1\n",
+  );
+
+  const estado = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(estado.status, 0, estado.stderr);
+  assert.match(normalizeEstado(estado.stdout), /\| `nuevo` \| 0\/2 \| 1 \| `feat\/nuevo-1` \|/);
+});
+
 async function makeEstadoProjectVacio() {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-estado-vacio-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
@@ -695,7 +763,6 @@ test("los comandos del harness declaran el cierre con --siguiente", async () => 
     "cerrar-carril.md",
     "coordinar.md",
     "curar.md",
-    "implementar.md",
     "openspec-review.md",
     "preparar-carril.md",
     "revisar.md",
@@ -791,9 +858,11 @@ async function makeCommandLogProject() {
 }
 
 function runRegistra(root, args) {
+  // El autor se fija en el test para no depender del `git config` de la máquina.
+  const withAuthor = args.includes("--autor") ? args : [...args, "--autor", "Test"];
   return spawnSync(
     process.execPath,
-    [path.join(root, "scripts", "docs-sync.mjs"), "--registra", "nuevo", ...args],
+    [path.join(root, "scripts", "docs-sync.mjs"), "--registra", "nuevo", ...withAuthor],
     { cwd: root, encoding: "utf8" },
   );
 }
@@ -809,13 +878,13 @@ test("--registra crea comandos.md y actualiza la fila pendiente al ejecutarse", 
   ]);
   assert.equal(pending.status, 0, pending.stderr);
   let log = await readFile(file, "utf8");
-  assert.match(log, /^\| ID \| Fecha y hora \| Comando \| Estado \| Origen \| Nota \|$/m);
-  assert.match(log, /^\| C1 \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \| \/preparar-carril nuevo 1 \| pendiente \| propuesto \| falta el carril \|$/m);
+  assert.match(log, /^\| ID \| Fecha y hora \| Comando \| Estado \| Origen \| Autor \| Nota \|$/m);
+  assert.match(log, /^\| C1 \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \| \/preparar-carril nuevo 1 \| pendiente \| propuesto \| Test \| falta el carril \|$/m);
 
   const done = runRegistra(root, ["--comando", "/preparar-carril nuevo 1", "--estado-registro", "ejecutado"]);
   assert.equal(done.status, 0, done.stderr);
   log = await readFile(file, "utf8");
-  assert.match(log, /^\| C1 \| .* \| \/preparar-carril nuevo 1 \| ejecutado \| propuesto \| falta el carril \|$/m);
+  assert.match(log, /^\| C1 \| .* \| \/preparar-carril nuevo 1 \| ejecutado \| propuesto \| Test \| falta el carril \|$/m);
   assert.equal((log.match(/\| C\d+ \|/g) ?? []).length, 1, "la pendiente se actualiza, no se duplica");
 });
 
@@ -825,8 +894,25 @@ test("--registra sustituye la pendiente anterior por una propuesta nueva", async
   assert.equal(runRegistra(root, ["--comando", "/coordinar nuevo 1", "--estado-registro", "pendiente", "--origen", "propuesto"]).status, 0);
 
   const log = await readFile(file, "utf8");
-  assert.match(log, /^\| C1 \| .* \| \/openspec-review nuevo \| omitido \| propuesto \| — \|$/m);
-  assert.match(log, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| — \|$/m);
+  assert.match(log, /^\| C1 \| .* \| \/openspec-review nuevo \| omitido \| propuesto \| Test \| — \|$/m);
+  assert.match(log, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \| — \|$/m);
+});
+
+test("--registra migra una traza anterior sin columna Autor", async () => {
+  const { root, file } = await makeCommandLogProject();
+  await writeFile(
+    file,
+    "# Comandos\n\n| ID | Fecha y hora | Comando | Estado | Origen | Nota |\n|---|---|---|---|---|---|\n| C1 | 2026-01-01 00:00 | /opsx-propose | ejecutado | usuario | — |\n",
+    "utf8",
+  );
+
+  const result = runRegistra(root, ["--comando", "/coordinar nuevo 1", "--estado-registro", "ejecutado"]);
+  assert.equal(result.status, 0, result.stderr);
+  const log = await readFile(file, "utf8");
+
+  assert.match(log, /^\| ID \| Fecha y hora \| Comando \| Estado \| Origen \| Autor \| Nota \|$/m);
+  assert.match(log, /^\| C1 \| .* \| \/opsx-propose \| ejecutado \| usuario \| — \| — \|$/m);
+  assert.match(log, /^\| C2 \| .* \| \/coordinar nuevo 1 \| ejecutado \| usuario \| Test \| — \|$/m);
 });
 
 test("--registra rechaza un comando convertido en ruta por Git Bash", async () => {

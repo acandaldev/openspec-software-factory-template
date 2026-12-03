@@ -2,7 +2,7 @@
 description: "Opcional (mantenimiento): cierra y retira físicamente el carril de un bloque ya mergeado sin esperar al siguiente bloque ni al archivo. NO mergea ni despliega."
 ---
 
-Cierra físicamente el carril del bloque indicado cuando su PR ya está mergeada en la rama principal. Es un comando **opcional de mantenimiento**; en el flujo habitual, `/coordinar` e `/implementar` retiran automáticamente los carriles anteriores ya mergeados al abrir el siguiente bloque, y `/curar` / el cierre previo a `/opsx-archive` retiran el último con `worktree-deps.mjs close <cambio>`. No hace merge, no borra ramas remotas y no lanza despliegues.
+Cierra físicamente el carril del bloque indicado cuando su PR ya está mergeada en la rama principal. Es un comando **opcional de mantenimiento**; en el flujo habitual, `/coordinar` retira automáticamente los carriles anteriores ya mergeados al abrir el siguiente bloque, y `/curar` / el cierre previo a `/opsx-archive` retiran el último con `worktree-deps.mjs close <cambio>`. No hace merge, no borra ramas remotas y no lanza despliegues.
 
 Argumentos: `$ARGUMENTS` (`<cambio> <bloque>`; ejemplo: `notas 1`).
 

@@ -8,6 +8,8 @@ Cambio: `$ARGUMENTS`
 
 Si no se indica ningún cambio, usa el único cambio activo o pregunta cuál de los disponibles.
 
+Es la **puerta de entrada** del cambio. No la repitas al cerrar si los artefactos no cambiaron: `--estado` ya exige `APROBADO` para recomendar el archivo. `/opsx-verify` es opcional y advisory; no forma parte de la secuencia estándar.
+
 Pásale al subagente:
 - La ruta del repositorio y el nombre exacto del cambio.
 - La instrucción de leer `proposal.md`, `specs/**/spec.md`, `design.md` y `tasks.md`, y ejecutar `node scripts/docs-sync.mjs --plan <cambio>` para auditar también la coherencia, tamaño y dependencias de los bloques (`> Entrega: … · Dominios: …`, rama principal desplegable por bloque, sin dependencias invertidas ni exceso de tareas sin justificar).
@@ -24,7 +26,7 @@ El subagente no edita artefactos ni código. Como coordinador, solo escribes las
 2. Copia la tabla de hallazgos del informe a `## Hallazgos` de `tasks.md` (créala antes de `## Revisiones` si no existe) con las columnas `| ID | Alcance | Severidad | Dónde | Disposición | Dueño | Ronda |`, en una fila por hallazgo. La `Disposición` la decides tú con § Triaje de `AGENTS.md`: `corregido (ronda N)`, `Ahora`, `Bloque N`, `Después` (con destino) o `Fuera` (con motivo). Una fila sin disposición deja el veredicto en `CAMBIOS NECESARIOS`: no se aprueba con hallazgos en el aire.
 3. Pregunta al usuario **en bloque y una sola vez por ronda**, con la tabla entera y la disposición propuesta, solo si el hallazgo cambia alcance (partir o crear tarea, o dividir/fusionar bloques), toca contrato (`AGENTS.md`, agente, comando, permisos, migración, API pública o significado de un requisito), la prioridad es ambigua o el arreglo obliga a rehacer trabajo ya escrito. El resto lo clasificas y firmas tú; no inventes prioridad ni convoques por una errata.
 4. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
-   `node scripts/docs-sync.mjs --registra <cambio> --comando "openspec-review <cambio>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "<veredicto>"`
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "openspec-review <cambio>" --estado-registro ejecutado --origen <usuario|propuesto> [--autor "<nombre>"] --nota "<veredicto>"`
    Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin veredicto.
 5. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 

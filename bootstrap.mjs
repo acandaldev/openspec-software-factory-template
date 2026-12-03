@@ -475,7 +475,7 @@ Listo. Siguientes pasos:
 1. Revisa AGENTS.md y .opencode/agents/*.md.
 2. Si el proyecto aún no usa OpenSpec: openspec init.
 3. Crea el primer cambio con /opsx-propose <cambio>.
-4. Implementa con /implementar, revisa con /revisar, encadena con /coordinar y cura con /curar.
+4. Implementa con /coordinar (tarea o bloque), revisa con /revisar y cura con /curar al cerrar el cambio.
 `);
 }
 
