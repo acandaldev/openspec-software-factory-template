@@ -100,7 +100,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 - `AGENTS.md` con placeholders: contrato de proyecto, comandos, ramas, triaje y memoria.
 - Tres subagentes de OpenCode: `implementer`, `reviewer` y `openspec-reviewer`.
 - Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/preparar-carril`, `/cerrar-carril`, `/curar`, `/openspec-review` y `/estado`.
-- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal; en un carril o PR se validan con `--check`. La traza `comandos.md` registra también el autor de cada comando.
+- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
 - `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque, y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
 - `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.
@@ -122,7 +122,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 - **Sin hooks deterministas.** El template no instala guards que se ejecuten solos; las reglas viven en `AGENTS.md`, agentes y comandos, y en los gates de los scripts.
 - **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista. Lee ramas locales y las de `origin` conocidas del último `fetch` (usa `--fetch` si quieres refrescar `origin` antes), así que ve carriles de otros clones si están empujados.
 - **Multiusuario limitado.** Está pensado para 2–4 personas con cambios independientes y un dueño por bloque: no hay claims, asignación de usuarios ni merge queue, y `Dominios` no se comprueba en código. Los bloques de un mismo cambio son seriales; dos carriles que tocan los mismos ficheros chocan en el merge.
-- **Ficheros compartidos.** `docs/index.md` y `MEMORY.md` solo se escriben en la rama principal; en un carril o PR se validan con `--check`. Así se evita que dos carriles choquen por el mismo índice.
+- **Ficheros compartidos.** `docs/index.md` y `MEMORY.md` solo se escriben en la rama principal, automáticamente al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe el CI. Así se evitan choques entre PRs y pasos manuales tras cada bloque.
 - **Bash, no PowerShell.** Los gates se encadenan en Git Bash o WSL.
 - **Sin auto-update.** Cada release se porta a mano; el template no cambia bajo los pies.
 

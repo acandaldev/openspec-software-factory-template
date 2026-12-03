@@ -1232,8 +1232,18 @@ test("docs-sync trata HEAD detached local como no-main y respeta GITHUB_REF_NAME
     [path.join(root, "scripts", "docs-sync.mjs"), "--check"],
     { cwd: root, encoding: "utf8", env: { ...envWithoutGithub, GITHUB_REF_NAME: "main" } },
   );
-  assert.equal(mainCiCheck.status, 1);
-  assert.match(mainCiCheck.stderr, /docs\/index\.md está desfasado/);
+  assert.equal(mainCiCheck.status, 0, mainCiCheck.stderr);
+  assert.match(mainCiCheck.stderr, /aviso: docs\/index\.md está desfasado/);
+  assert.match(mainCiCheck.stderr, /aviso: MEMORY\.md:/);
+
+  const mainCiWrite = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs")],
+    { cwd: root, encoding: "utf8", env: { ...envWithoutGithub, GITHUB_REF_NAME: "main" } },
+  );
+  assert.equal(mainCiWrite.status, 0, mainCiWrite.stderr);
+  assert.match(await readFile(path.join(root, "docs", "index.md"), "utf8"), /nueva\.md/);
+  assert.match(await readFile(path.join(root, "MEMORY.md"), "utf8"), /\| `nuevo` \| 1\/2 \|/);
 });
 
 test("--estado no marca como mergeada una rama local con commits aunque origin/<rama> esté en origin/main", async () => {

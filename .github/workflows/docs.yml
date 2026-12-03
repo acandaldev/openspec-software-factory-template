@@ -55,8 +55,8 @@ jobs:
           node-version: 22
 
       # Falla si un .md de docs/ no tiene "type", si un "stale_after" venció,
-      # si docs/index.md no coincide con lo generado o si la tabla de avance de
-      # MEMORY.md no cuadra con los tasks.md.
+      # si falta comandos.md o hay marcadores de mutación. El desfase de
+      # docs/index.md y MEMORY.md solo emite aviso (se sincronizan al cerrar/archivar).
       - name: Documentación y memoria
         run: node scripts/docs-sync.mjs --check
 

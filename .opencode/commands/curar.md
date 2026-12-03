@@ -45,7 +45,7 @@ Devuelve **hasta 3 filas por tanda**. Cada una con:
 |---|---|---|---|---|---|
 | `YYYY-MM-DD` | Incidente / Propio | Qué falló o qué faltó | La regla o el cambio mínimo | `AGENTS.md`, comando, script, config o `docs/` | `pendiente` |
 
-Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda evidencia de §2 que no sea ruido y no entra en la tanda, no la descartes: propón otra tanda (§5).
+Si no hay evidencia suficiente, di «no hay nada que curar», sincroniza los índices en la rama principal ejecutando `node scripts/docs-sync.mjs` (si hay cambio listo para archivar) y para. Si queda evidencia de §2 que no sea ruido y no entra en la tanda, no la descartes: propón otra tanda (§5).
 
 ## 5. Aprobación y aplicación
 
@@ -53,7 +53,7 @@ Si no hay evidencia suficiente, di «no hay nada que curar» y para. Si queda ev
 - Si el usuario aprueba una fila que cambia una regla, aplica el cambio mínimo en el fichero correspondiente y actualiza `Commit` con el hash real.
 - Si la fila toca `AGENTS.md`, un agente o un comando, propágala en la misma tanda al sitio: `data/template.json` (con la versión del manifiesto al día si cambia la lista de comandos o agentes) y las páginas de `content/` de los idiomas afectados, más los readme que lo indexen. Una fila aplicada solo en el template deja el sitio publicado atrás.
 - Añade las filas aprobadas al final de `docs/harness.md` §2, sin reordenar las existentes.
-- Ejecuta `node scripts/docs-sync.mjs --check`; si falla, corrige solo lo que haya introducido el curador.
+- Ejecuta `node scripts/docs-sync.mjs` (en la rama principal regenera `docs/index.md` y `MEMORY.md` automáticamente) seguido de `node scripts/docs-sync.mjs --check`; si falla, corrige solo lo que haya introducido el curador.
 - Haz commit de `docs(harness): registra <resumen>` con las filas. Si la tanda se propagó al sitio, empuja también este commit de origen en la misma tanda (si no, quedan dos verdades); si no se propagó, se queda local salvo que el usuario pida empujar.
 - No edites `MEMORY.md` salvo la línea `**Curación**` de § Pendiente: escríbela al dejar filas pendientes y retírala al aplicarlas o rechazarlas.
 - Al terminar una tanda con filas pendientes, anota en `MEMORY.md` § Pendiente la línea `- **Curación**: N filas pendientes (<resumen>); ejecuta /curar.`

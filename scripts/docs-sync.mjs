@@ -24,8 +24,8 @@
 // - En MEMORY.md solo se reescriben los números `hechas/total` de las filas que
 //   casan con un cambio de openspec. No se toca nada más del fichero.
 // - `docs/index.md` y `MEMORY.md` son ficheros compartidos: solo se escriben en
-//   la rama principal. En un carril o una PR se validan y se avisa, pero no se
-//   tocan, para que dos carriles no choquen al mergear.
+//   la rama principal (al cerrar/archivar el cambio con `/curar` o `/opsx-archive`).
+//   En `--check`, su desfase emite aviso pero nunca rompe el CI.
 
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -1367,20 +1367,18 @@ const indexText = [
 if (checkOnly) {
   const current = (await readFile(INDEX, "utf8").catch(() => "")).replace(/\r\n/g, "\n");
   if (current !== indexText) {
-    if (IS_MAIN_BRANCH) {
-      errors.push("docs/index.md está desfasado: ejecuta `node scripts/docs-sync.mjs`");
-    } else {
-      warnings.push(
-        `docs/index.md está desfasado en ${CURRENT_BRANCH ?? "HEAD"}; se regenera en ${MAIN_BRANCH} al cerrar`,
-      );
-    }
+    warnings.push(
+      IS_MAIN_BRANCH
+        ? "docs/index.md está desfasado: se regenera automáticamente al cerrar/archivar el cambio con `node scripts/docs-sync.mjs`"
+        : `docs/index.md está desfasado en ${CURRENT_BRANCH ?? "HEAD"}; se regenera en ${MAIN_BRANCH} al cerrar el cambio`,
+    );
   }
 } else if (IS_MAIN_BRANCH) {
   await writeFile(INDEX, indexText, "utf8");
   console.log(`docs/index.md regenerado (${rows.length} documentos)`);
 } else {
   console.log(
-    `docs/index.md: en ${CURRENT_BRANCH ?? "HEAD"} no se escribe; se regenera en ${MAIN_BRANCH} al cerrar`,
+    `docs/index.md: en ${CURRENT_BRANCH ?? "HEAD"} no se escribe; se regenera en ${MAIN_BRANCH} al cerrar el cambio`,
   );
 }
 
@@ -1735,9 +1733,9 @@ const memoryText = memory
     corrected += 1;
     const fixed = `${m[1]}${name}${m[3]}${real.done}/${real.total}${m[6]}`;
     if (checkOnly) {
-      const msg = `MEMORY.md: "${name}" dice ${m[4]}/${m[5]} y tasks.md tiene ${real.done}/${real.total} (se actualiza en ${MAIN_BRANCH} al cerrar con \`node scripts/docs-sync.mjs\`)`;
-      if (isMainBranch) errors.push(msg);
-      else warnings.push(msg);
+      warnings.push(
+        `MEMORY.md: "${name}" dice ${m[4]}/${m[5]} y tasks.md tiene ${real.done}/${real.total} (se actualiza en ${MAIN_BRANCH} al cerrar/archivar el cambio con \`node scripts/docs-sync.mjs\`)`,
+      );
     }
     return fixed;
   })
@@ -1748,9 +1746,8 @@ for (const name of counts.keys()) {
 }
 
 if (checkOnly) {
-  if (memoryText !== memory && isMainBranch) {
-    errors.push(`MEMORY.md está desfasado en ${MAIN_BRANCH}: ejecuta \`node scripts/docs-sync.mjs\``);
-  }
+  // El desfase de cifras en MEMORY.md es aviso suave (ya registrado fila a fila)
+  // para no romper CI tras mergear bloques; se sincroniza al cerrar/archivar el cambio.
 } else if (isMainBranch) {
   if (memoryText !== memory) {
     await writeFile(MEMORY, memoryText, "utf8");
@@ -1760,7 +1757,7 @@ if (checkOnly) {
   }
 } else {
   console.log(
-    `MEMORY.md: en ${CURRENT_BRANCH ?? "HEAD"} no se escribe; se actualiza en ${MAIN_BRANCH} al cerrar`,
+    `MEMORY.md: en ${CURRENT_BRANCH ?? "HEAD"} no se escribe; se actualiza en ${MAIN_BRANCH} al cerrar el cambio`,
   );
 }
 
