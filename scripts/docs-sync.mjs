@@ -86,6 +86,53 @@ const BLOCK_RE = /^##\s+(\d+)\.\s*(.+)$/;
 const TASK_DEP_RE = /\bdep:\s*([0-9A-Za-z.\s,;]+)/i;
 const TASK_LEVEL_RE = /\[(HARD|FAST)\]/;
 
+function parseBlockMetadataLine(rawLine, block) {
+  const content = rawLine.trim().replace(/^>\s*/, "");
+  for (const segment of content.split(/\s*(?:·|\||;)\s*/)) {
+    const entregaMatch = /^entrega:\s*(.+)$/i.exec(segment);
+    if (entregaMatch) {
+      block.entrega = entregaMatch[1].trim();
+      continue;
+    }
+    const domMatch = /^dominios?:\s*(.+)$/i.exec(segment);
+    if (domMatch) {
+      block.dominios = domMatch[1]
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+  }
+}
+
+function buildBlockWarnings(blocks, tasks) {
+  const warnings = [];
+  for (const blk of blocks) {
+    if (!blk.entrega || blk.dominios.length === 0) {
+      warnings.push(
+        `bloque ${blk.numero}: falta '> Entrega: ... · Dominios: ...' bajo el encabezado`,
+      );
+    }
+    if (blk.totalTareas > 8) {
+      warnings.push(
+        `bloque ${blk.numero}: ${blk.totalTareas} tareas (>8); divide el bloque o justifica en Entrega que es un barrido homogéneo`,
+      );
+    } else if (blk.tareasRevisionBloque > 6) {
+      warnings.push(
+        `bloque ${blk.numero}: ${blk.tareasRevisionBloque} tareas NORMAL/[FAST] acumuladas en una sola revisión de bloque (>6)`,
+      );
+    }
+    if (blk.totalTareas === 1 && blocks.length > 1) {
+      const onlyTask = tasks.find((t) => t.bloque === blk.numero);
+      if (onlyTask?.nivel === "FAST") {
+        warnings.push(
+          `bloque ${blk.numero}: micro-bloque de 1 sola tarea [FAST]; valora agruparla en un bloque adyacente afín`,
+        );
+      }
+    }
+  }
+  return warnings;
+}
+
 function parseTaskPlan(text, change) {
   const blocks = [];
   const tasks = [];
@@ -93,8 +140,24 @@ function parseTaskPlan(text, change) {
   for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
     const b = BLOCK_RE.exec(rawLine);
     if (b) {
-      block = { numero: Number(b[1]), titulo: b[2].trim() };
+      block = {
+        numero: Number(b[1]),
+        titulo: b[2].trim(),
+        entrega: null,
+        dominios: [],
+        totalTareas: 0,
+        tareasRevisionBloque: 0,
+        dependeDeBloques: [],
+      };
       blocks.push(block);
+      continue;
+    }
+    if (/^##\s+/.test(rawLine)) {
+      block = null;
+      continue;
+    }
+    if (block && rawLine.trim().startsWith(">")) {
+      parseBlockMetadataLine(rawLine, block);
       continue;
     }
     const m = TASK_LINE_RE.exec(rawLine);
@@ -127,9 +190,25 @@ function parseTaskPlan(text, change) {
     }
   }
   const byId = new Map(tasks.map((t) => [t.id, t]));
+  for (const blk of blocks) {
+    const blkTasks = tasks.filter((t) => t.bloque === blk.numero);
+    blk.totalTareas = blkTasks.length;
+    blk.tareasRevisionBloque = blkTasks.filter((t) => t.nivel !== "HARD").length;
+    const depBlocks = new Set();
+    for (const t of blkTasks) {
+      for (const d of t.deps) {
+        const depTask = byId.get(d);
+        if (depTask && depTask.bloque !== null && depTask.bloque !== blk.numero) {
+          depBlocks.add(depTask.bloque);
+        }
+      }
+    }
+    blk.dependeDeBloques = [...depBlocks].sort((a, b) => a - b);
+  }
   const siguientes = tasks
     .filter((t) => t.estado === "pendiente" && t.deps.every((d) => byId.get(d)?.estado === "hecha"))
     .map((t) => ({ id: t.id, bloque: t.bloque, nivel: t.nivel }));
+  const avisos = buildBlockWarnings(blocks, tasks);
   return {
     cambio: change,
     fuente: `${DOCS_CONFIG.changesDir}/${change}/tasks.md`.replace(/\\/g, "/"),
@@ -137,11 +216,22 @@ function parseTaskPlan(text, change) {
     bloques: blocks,
     tareas: tasks,
     siguientes,
+    avisos,
   };
 }
 
 function planProblems(plan) {
   const problems = [];
+  const seenBlocks = new Set();
+  for (const blk of plan.bloques) {
+    if (seenBlocks.has(blk.numero)) {
+      problems.push(`bloque repetido: ## ${blk.numero}.`);
+    }
+    seenBlocks.add(blk.numero);
+    if (blk.totalTareas === 0) {
+      problems.push(`bloque vacío sin tareas: ## ${blk.numero}. ${blk.titulo}`);
+    }
+  }
   const ids = new Set();
   for (const t of plan.tareas) {
     if (ids.has(t.id)) problems.push(`id repetido: ${t.id}`);
@@ -151,7 +241,14 @@ function planProblems(plan) {
   const byId = new Map(plan.tareas.map((t) => [t.id, t]));
   for (const t of plan.tareas) {
     for (const d of t.deps) {
-      if (!ids.has(d)) problems.push(`${t.id} depende de ${d}, que no existe`);
+      const target = byId.get(d);
+      if (!target) {
+        problems.push(`${t.id} depende de ${d}, que no existe`);
+      } else if (t.bloque !== null && target.bloque !== null && target.bloque > t.bloque) {
+        problems.push(
+          `dependencia invertida entre bloques: ${t.id} (bloque ${t.bloque}) depende de ${d} (bloque ${target.bloque})`,
+        );
+      }
     }
   }
   const state = new Map(plan.tareas.map((t) => [t.id, 0]));

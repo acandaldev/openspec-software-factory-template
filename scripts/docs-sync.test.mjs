@@ -231,6 +231,94 @@ test("--plan falla con un ciclo o con una dependencia inexistente", async () => 
   assert.match(missing.stderr, /no existe/);
 });
 
+test("--plan parsea Entrega y Dominios, calcula dependeDeBloques y emite avisos de umbral", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  const richPlan = [
+    "# Tareas",
+    "",
+    "## 1. Núcleo",
+    "> Entrega: modelo y persistencia · Dominios: migraciones, Program.cs",
+    "",
+    "- [x] 1.1 [HARD] Esquema",
+    "- [ ] 1.2 Servicio",
+    "",
+    "## 2. Panel",
+    "> Entrega: vista del panel · Dominios: front-admin, i18n",
+    "",
+    "- [ ] 2.1 Cliente dep: 1.2",
+    "- [ ] 2.2 Tabla",
+    "- [ ] 2.3 Filtros",
+    "- [ ] 2.4 Detalle",
+    "- [ ] 2.5 Acciones",
+    "- [ ] 2.6 Exportación",
+    "- [ ] 2.7 [FAST] Docs",
+    "",
+    "## 3. Suelta",
+    "",
+    "- [ ] 3.1 [FAST] Retoque dep: 2.7",
+    "",
+  ].join("\n");
+  await writeFile(project.tasks, richPlan, "utf8");
+
+  const result = runPlan(project.root);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+
+  assert.equal(plan.bloques[0].entrega, "modelo y persistencia");
+  assert.deepEqual(plan.bloques[0].dominios, ["migraciones", "Program.cs"]);
+  assert.equal(plan.bloques[0].totalTareas, 2);
+  assert.equal(plan.bloques[0].tareasRevisionBloque, 1);
+  assert.deepEqual(plan.bloques[0].dependeDeBloques, []);
+
+  assert.deepEqual(plan.bloques[1].dependeDeBloques, [1]);
+  assert.equal(plan.bloques[1].totalTareas, 7);
+  assert.equal(plan.bloques[1].tareasRevisionBloque, 7);
+
+  assert.deepEqual(plan.bloques[2].dependeDeBloques, [2]);
+  assert.ok(
+    plan.avisos.some((w) => w.includes("bloque 2: 7 tareas NORMAL/[FAST]")),
+    `faltó aviso de umbral NORMAL/[FAST]: ${JSON.stringify(plan.avisos)}`,
+  );
+  assert.ok(
+    plan.avisos.some((w) => w.includes("bloque 3: falta '> Entrega:")),
+    `faltó aviso de metadatos en bloque 3: ${JSON.stringify(plan.avisos)}`,
+  );
+  assert.ok(
+    plan.avisos.some((w) => w.includes("bloque 3: micro-bloque de 1 sola tarea [FAST]")),
+    `faltó aviso de micro-bloque: ${JSON.stringify(plan.avisos)}`,
+  );
+});
+
+test("--plan falla ante dependencia invertida entre bloques, bloque vacío o repetido", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Base dep: 2.1\n\n## 2. B\n\n- [ ] 2.1 Futuro\n",
+    "utf8",
+  );
+  const inverted = runPlan(project.root);
+  assert.equal(inverted.status, 1);
+  assert.match(inverted.stderr, /dependencia invertida entre bloques: 1\.1 \(bloque 1\) depende de 2\.1 \(bloque 2\)/);
+
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. Vacío\n\n## 2. Con tarea\n\n- [ ] 2.1 Ok\n",
+    "utf8",
+  );
+  const empty = runPlan(project.root);
+  assert.equal(empty.status, 1);
+  assert.match(empty.stderr, /bloque vacío sin tareas: ## 1\./);
+
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Uno\n\n## 1. Duplicado\n\n- [ ] 1.2 Dos\n",
+    "utf8",
+  );
+  const duplicated = runPlan(project.root);
+  assert.equal(duplicated.status, 1);
+  assert.match(duplicated.stderr, /bloque repetido: ## 1\./);
+});
+
 // ------------------------------------------------------------------ --estado
 // `--estado` alinea la tabla y la secuencia con espacios; las aserciones
 // comparan con un solo espacio para no depender del ancho de las columnas.

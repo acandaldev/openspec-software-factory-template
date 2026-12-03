@@ -77,7 +77,11 @@ test("implementer deniega el borrado recursivo de PowerShell", async () => {
   assert.ok(text.includes('resource: "Remove-Item *"'), "implementer no deniega Remove-Item");
 });
 
-test("openspec-reviewer mantiene el shell en whitelist", async () => {
+test("openspec-reviewer mantiene el shell en whitelist y permite consultar --plan", async () => {
   const text = await readAgent("openspec-reviewer");
   assert.match(text, /- action: shell\n\s+resource: "\*"\n\s+effect: deny/);
+  assert.match(
+    text,
+    /- action: shell\n\s+resource: "node scripts\/docs-sync\.mjs --plan \*"\n\s+effect: allow/,
+  );
 });

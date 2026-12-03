@@ -46,6 +46,10 @@ El coordinador pasa el modelo explícito según la etiqueta y verifica la línea
 
 Una tarea se parte **antes de empezar** si cumple dos o más de: toca más de 3 ficheros de producción, mezcla dos flujos independientes, cruza más de un sistema externo o tiene más de 5 escenarios verificables por separado. Cada subtarea es un flujo observable con ≤3 ficheros de producción, ≤1 de test y su commit; las dependencias (`a` → `b`) se declaran en `tasks.md`. `[HARD]` no autoriza tareas grandes: cambia la revisión (1 a 1) y el modelo, no el tamaño.
 
+### Tamaño y coherencia de un bloque
+
+Un bloque (`## N.` en `tasks.md`) agrupa tareas de **un mismo resultado entregable** que deja `{{mainBranch}}` verde y desplegable por sí solo; nunca mezcla dos flujos independientes. Bajo cada `## N. <Título>` declara `> Entrega: <resultado verificable> · Dominios: <áreas o ficheros de colisión>` (las dependencias entre bloques las deduce `docs-sync --plan` desde `dep:`). Orientación: **2–6 tareas** por bloque (aviso si supera **8** totales o **6** `NORMAL`/`[FAST]` acumuladas en una sola revisión de bloque) y a lo sumo **una migración**; superar el umbral exige dividir el bloque antes de abrir carril o justificar en `Entrega` que es un barrido homogéneo. Reordenar o partir bloques con un carril abierto exige cerrar/mergear antes y actualizar `tasks.md` en `{{mainBranch}}`.
+
 ## Ramas y PR
 
 - `{{mainBranch}}` es la rama de integración: recibe merges de PR; el proyecto define cómo se despliega. La excepción es documentación y harness (`docs/`, `openspec/`, `.opencode/`, `AGENTS.md`).

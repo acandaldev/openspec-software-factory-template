@@ -1,6 +1,6 @@
 {
   "name": "openspec-software-factory-template",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "label": "v0.1",
   "harness": "opencode",
   "repository": "https://github.com/acandaldev/openspec-software-factory-template",
