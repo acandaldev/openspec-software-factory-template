@@ -52,7 +52,7 @@ Un bloque (`## N.` en `tasks.md`) agrupa tareas de **un mismo resultado entregab
 
 ## Ramas y PR
 
-- `{{mainBranch}}` es la rama de integración: recibe merges de PR; el proyecto define cómo se despliega. La excepción es documentación y harness (`docs/`, `openspec/`, `.opencode/`, `AGENTS.md`).
+- `{{mainBranch}}` es la rama de integración: recibe merges de PR; el proyecto define cómo se despliega. La excepción es documentación y harness (`docs/`, `openspec/`, `.opencode/`, `AGENTS.md`, `MEMORY.md`).
 - Un bloque es una fase entregable y su PR es el merge. Una rama por bloque (`## N.` de `tasks.md`): `feat/<cambio>-<bloque>`. Sus tareas son **commits dentro de esa rama**, no ramas aparte.
 - Una ejecución = un commit. El `implementer` commitea cada tarea en el worktree del bloque cuando los gates post-reversión están en verde y **no empuja**; el padre empuja la rama al cerrar el bloque y espera el CI. El `reviewer` revisa `{{mainBranch}}..<rama>`, nunca un árbol sin commitear: antes de su brief, `git status` debe estar limpio.
 - El commit de tarea lleva el brief en trailers al final del mensaje, copiados literales: `Brief-Cambio`, `Brief-Tareas`, `Brief-Nivel`, `Brief-Modelo`, `Brief-Aceptacion` y, si aplica, `Brief-Ficheros` y `Brief-Ronda`. El commit `chore: registra revisión` lleva a su vez `Review-Veredicto`, `Review-Modelo`, `Review-Ronda`, `Review-Hallazgos` (contadores `0 C · 2 W · 1 S`) y, en `CAMBIOS NECESARIOS`, `Review-Causa`; se hace **también** en una urgencia fuera de bloque (`fix/<tema>`), que no tiene `tasks.md` donde anotar la fila. La PR se mergea con merge commit, **nunca squash**, o los trailers se pierden.
