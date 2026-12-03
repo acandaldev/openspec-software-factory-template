@@ -38,6 +38,7 @@ Opciones:
   --review-fast <modelo>      Modelo de revisión [FAST]
   --review-copy-dir <ruta>    Directorio de copias de revisión
   --main-branch <rama>        Rama desplegable (por defecto, main)
+  --skip-model-check          No valida los IDs de modelo contra 'opencode models'
   --yes                       No pide confirmación
   --force                     Sobrescribe harness.config.json si existe
   --help                      Muestra esta ayuda
@@ -49,7 +50,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (!arg.startsWith("--")) throw new Error(`Argumento no reconocido: ${arg}`);
     const key = arg.slice(2);
-    if (key === "yes" || key === "force" || key === "help") {
+    if (key === "yes" || key === "force" || key === "help" || key === "skip-model-check") {
       parsed[key] = true;
       continue;
     }
@@ -76,6 +77,120 @@ function assertNoPlaceholders(file, text) {
   const found = [...text.matchAll(/\{\{([\w.-]+)\}\}/g)].map((match) => match[1]);
   if (found.length > 0) {
     throw new Error(`Placeholder sin resolver en ${file}: ${[...new Set(found)].join(", ")}`);
+  }
+}
+
+const MODEL_ID_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._:-]+)+(?:#[A-Za-z0-9._-]+)?$/;
+
+function parseAndValidateModelSyntax(value, label) {
+  const trimmed = String(value ?? "").trim();
+  if (!MODEL_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Formato de modelo inválido en "${label}" ("${trimmed}"): usa <proveedor>/<modelo>[#variante] sin espacios (p. ej. github-copilot/claude-sonnet-5.5#high).`,
+    );
+  }
+  const [base, variant = null] = trimmed.split("#");
+  return { full: trimmed, base, variant };
+}
+
+function discoverOpenCodeModels() {
+  const bin = process.env.OPENCODE_BIN || "opencode";
+  const res = spawnSync(bin, ["models"], {
+    encoding: "utf8",
+    shell: process.platform === "win32",
+    timeout: 15000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (res.error || res.status !== 0) {
+    return { available: null, list: [], byProvider: new Map() };
+  }
+  const list = (res.stdout ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.includes("/") && !line.startsWith("#") && !/\s/.test(line));
+  const unique = [...new Set(list)].sort();
+  const byProvider = new Map();
+  for (const id of unique) {
+    const provider = id.split("/")[0];
+    if (!byProvider.has(provider)) byProvider.set(provider, []);
+    byProvider.get(provider).push(id);
+  }
+  return { available: new Set(unique), list: unique, byProvider };
+}
+
+function suggestModels(base, list) {
+  const needle = (base.split("/").pop() || base).toLowerCase();
+  if (!needle) return [];
+  return list.filter((item) => item.toLowerCase().includes(needle)).slice(0, 5);
+}
+
+async function askInteractiveModel(rl, label, catalog, skipCheck) {
+  let lastMatches = catalog.list.length > 0 && catalog.list.length <= 25 ? catalog.list : [];
+  while (true) {
+    const raw = (await rl.question(`${label}: `)).trim();
+    if (!raw) {
+      process.stdout.write(`  El campo "${label}" es obligatorio.\n`);
+      continue;
+    }
+
+    if (catalog.list.length > 0) {
+      if (raw === "?") {
+        lastMatches = catalog.list;
+        lastMatches.forEach((m, idx) => process.stdout.write(`  ${idx + 1}) ${m}\n`));
+        process.stdout.write("  Elige número (ej. 1 o 1#high) o escribe parte del nombre para filtrar.\n");
+        continue;
+      }
+
+      const numMatch = /^(\d+)(#[A-Za-z0-9._-]+)?$/.exec(raw);
+      if (numMatch && lastMatches.length > 0) {
+        const chosenBase = lastMatches[Number(numMatch[1]) - 1];
+        if (!chosenBase) {
+          process.stdout.write(`  Número fuera de rango (1-${lastMatches.length}).\n`);
+          continue;
+        }
+        const resolved = `${chosenBase}${numMatch[2] ?? ""}`;
+        process.stdout.write(`  -> ${resolved}\n`);
+        return resolved;
+      }
+
+      if (!raw.includes("/")) {
+        const q = raw.toLowerCase();
+        const matches = catalog.list.filter((m) => m.toLowerCase().includes(q));
+        if (matches.length === 0) {
+          process.stdout.write(
+            `  Sin coincidencias para "${raw}" en 'opencode models'. Prueba otro texto o '?' para listar todos.\n`,
+          );
+          continue;
+        }
+        lastMatches = matches.slice(0, 30);
+        lastMatches.forEach((m, idx) => process.stdout.write(`  ${idx + 1}) ${m}\n`));
+        if (matches.length > 30) {
+          process.stdout.write(`  ... (${matches.length - 30} más; afina el filtro)\n`);
+        }
+        process.stdout.write("  Elige número (ej. 1 o 1#high) o escribe otro filtro.\n");
+        continue;
+      }
+    }
+
+    let parsed;
+    try {
+      parsed = parseAndValidateModelSyntax(raw, label);
+    } catch (err) {
+      process.stdout.write(`  ${err.message}\n`);
+      continue;
+    }
+
+    if (!skipCheck && catalog.available && !catalog.available.has(parsed.base)) {
+      const hints = suggestModels(parsed.base, catalog.list);
+      const hintMsg = hints.length > 0 ? ` Similares: ${hints.join(", ")}.` : "";
+      process.stdout.write(
+        `  El modelo "${parsed.base}" no figura en 'opencode models'. Ejecuta '/connect' en OpenCode (p. ej. GitHub Copilot) o escribe parte del nombre para filtrar.${hintMsg}\n`,
+      );
+      continue;
+    }
+
+    return parsed.full;
   }
 }
 
@@ -127,13 +242,15 @@ async function main() {
     mainBranch: flags["main-branch"] ?? "main",
   };
 
-  const required = [
+  const projectRequired = [
     ["name", "Nombre del proyecto"],
     ["stack", "Stack del proyecto"],
     ["sourceDirs", "Directorios de código"],
     ["build", "Comando de build"],
     ["test", "Comando de tests"],
     ["format", "Comando de formato"],
+  ];
+  const modelRequired = [
     ["implementHard", "Modelo de implementación [HARD]"],
     ["implementNormal", "Modelo de implementación NORMAL"],
     ["implementFast", "Modelo de implementación [FAST]"],
@@ -141,6 +258,7 @@ async function main() {
     ["reviewNormal", "Modelo de revisión NORMAL"],
     ["reviewFast", "Modelo de revisión [FAST]"],
   ];
+  const required = [...projectRequired, ...modelRequired];
 
   const missing = required.filter(([key]) => !values[key]);
   const interactive = process.stdin.isTTY && process.stdout.isTTY;
@@ -150,14 +268,50 @@ async function main() {
     );
   }
 
+  const skipModelCheck = Boolean(flags["skip-model-check"]);
+  const catalog = skipModelCheck
+    ? { available: null, list: [], byProvider: new Map() }
+    : discoverOpenCodeModels();
+
   if (interactive && !flags.yes) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
-      for (const [key, label] of required) {
+      for (const [key, label] of projectRequired) {
         if (!values[key]) {
           const answer = (await rl.question(`${label}: `)).trim();
           if (!answer) throw new Error(`El campo "${label}" es obligatorio.`);
           values[key] = answer;
+        }
+      }
+
+      if (modelRequired.some(([key]) => !values[key])) {
+        if (catalog.available && catalog.list.length > 0) {
+          const summary = [...catalog.byProvider.entries()]
+            .map(([prov, items]) => `${prov} (${items.length})`)
+            .join(", ");
+          process.stdout.write(`\nModelos detectados en 'opencode models': ${summary}\n`);
+          const externalProviders = [...catalog.byProvider.keys()].filter((p) => p !== "opencode");
+          if (externalProviders.length === 0) {
+            process.stdout.write(
+              "Aviso: aún no hay proveedores externos enganchados. Si vas a usar una suscripción (p. ej. GitHub Copilot), abre antes 'opencode', lanza '/connect' y repite el bootstrap.\n",
+            );
+          }
+          if (catalog.list.length <= 25) {
+            catalog.list.forEach((m, idx) => process.stdout.write(`  ${idx + 1}) ${m}\n`));
+          }
+          process.stdout.write(
+            "Puedes escribir el ID (<proveedor>/<modelo>[#variante]), un número (ej. 1 o 1#high), '?' para listar todos o texto para filtrar (ej. copilot, sonnet, gpt).\n\n",
+          );
+        } else if (!skipModelCheck) {
+          process.stdout.write(
+            "\nAviso: no se pudo consultar 'opencode models'. Asegúrate de instalar OpenCode y conectar tu proveedor con '/connect' (p. ej. GitHub Copilot).\n\n",
+          );
+        }
+
+        for (const [key, label] of modelRequired) {
+          if (!values[key]) {
+            values[key] = await askInteractiveModel(rl, label, catalog, skipModelCheck);
+          }
         }
       }
 
@@ -176,6 +330,23 @@ async function main() {
     } finally {
       rl.close();
     }
+  }
+
+  for (const [key, label] of modelRequired) {
+    const parsed = parseAndValidateModelSyntax(values[key], label);
+    values[key] = parsed.full;
+    if (!skipModelCheck && catalog.available && !catalog.available.has(parsed.base)) {
+      const hints = suggestModels(parsed.base, catalog.list);
+      const hintMsg = hints.length > 0 ? ` Similares disponibles: ${hints.join(", ")}.` : "";
+      throw new Error(
+        `El modelo "${parsed.full}" (${label}) no figura en 'opencode models'. Conecta antes el proveedor en OpenCode con '/connect' (p. ej. GitHub Copilot), verifica con 'opencode models' o añade --skip-model-check.${hintMsg}`,
+      );
+    }
+  }
+  if (!skipModelCheck && catalog.available === null && (!interactive || flags.yes)) {
+    process.stderr.write(
+      "Aviso: no se pudo consultar 'opencode models'; se omitió la validación contra proveedores conectados.\n",
+    );
   }
 
   values.slug = values.slug || slugify(values.name);

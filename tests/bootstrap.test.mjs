@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { chmod, cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -20,7 +20,7 @@ const COPY = [
   "data",
 ];
 
-const FLAGS = [
+const BASE_FLAGS = [
   "--yes",
   "--name",
   "Acme Notes",
@@ -54,6 +54,8 @@ const FLAGS = [
   "main",
 ];
 
+const FLAGS = [...BASE_FLAGS, "--skip-model-check"];
+
 async function makeProject() {
   const dir = await mkdtemp(path.join(tmpdir(), "osf-bootstrap-"));
   for (const entry of COPY) {
@@ -62,10 +64,27 @@ async function makeProject() {
   return dir;
 }
 
-function runBootstrap(dir, args = FLAGS) {
+async function makeFakeOpenCodeBin(dir, models) {
+  const scriptJs = path.join(dir, "fake-opencode.mjs");
+  await writeFile(
+    scriptJs,
+    `#!/usr/bin/env node\nif (process.argv[2] === "models") {\n  process.stdout.write(${JSON.stringify(`${models.join("\n")}\n`)});\n  process.exit(0);\n}\nprocess.exit(1);\n`,
+    "utf8",
+  );
+  if (process.platform === "win32") {
+    const cmdFile = path.join(dir, "fake-opencode.cmd");
+    await writeFile(cmdFile, `@echo off\r\n"${process.execPath}" "${scriptJs}" %*\r\n`, "utf8");
+    return cmdFile;
+  }
+  await chmod(scriptJs, 0o755);
+  return scriptJs;
+}
+
+function runBootstrap(dir, args = FLAGS, envExtra = {}) {
   return spawnSync(process.execPath, ["bootstrap.mjs", ...args], {
     cwd: dir,
     encoding: "utf8",
+    env: { ...process.env, ...envExtra },
   });
 }
 
@@ -184,6 +203,78 @@ test("bootstrap con --yes falla si faltan valores obligatorios", async () => {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Faltan valores/);
     assert.match(result.stderr, /Stack del proyecto/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bootstrap valida los seis modelos (con y sin #variante) contra opencode models", async () => {
+  const dir = await makeProject();
+  try {
+    const fakeBin = await makeFakeOpenCodeBin(dir, [
+      "github-copilot/claude-sonnet-5.5",
+      "github-copilot/claude-haiku-5.5",
+      "github-copilot/gpt-5.3-codex",
+    ]);
+    const args = [
+      "--yes",
+      "--name",
+      "Acme Notes",
+      "--stack",
+      "Node + TS",
+      "--source-dirs",
+      "src/",
+      "--build",
+      "npm run build",
+      "--test",
+      "npm test",
+      "--format",
+      "npm run format",
+      "--implement-hard",
+      "github-copilot/claude-sonnet-5.5#high",
+      "--implement-normal",
+      "github-copilot/gpt-5.3-codex",
+      "--implement-fast",
+      "github-copilot/claude-haiku-5.5",
+      "--review-hard",
+      "github-copilot/claude-sonnet-5.5#high",
+      "--review-normal",
+      "github-copilot/claude-haiku-5.5",
+      "--review-fast",
+      "github-copilot/claude-haiku-5.5",
+    ];
+    const ok = runBootstrap(dir, args, { OPENCODE_BIN: fakeBin });
+    assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+
+    const badArgs = [...args.slice(0, -1), "github-copilot/modelo-inexistente", "--force"];
+    const bad = runBootstrap(dir, badArgs, { OPENCODE_BIN: fakeBin });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /no figura en 'opencode models'/);
+    assert.match(bad.stderr, /\/connect/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bootstrap rechaza IDs de modelo sin proveedor o con espacios incluso con --skip-model-check", async () => {
+  const dir = await makeProject();
+  try {
+    const badNoSlash = [
+      ...BASE_FLAGS.filter((x) => x !== "provider/model-fast"),
+    ];
+    const idx = badNoSlash.indexOf("--implement-fast");
+    badNoSlash.splice(idx + 1, 0, "solo-modelo");
+    badNoSlash.push("--skip-model-check");
+
+    const r1 = runBootstrap(dir, badNoSlash);
+    assert.notEqual(r1.status, 0);
+    assert.match(r1.stderr, /Formato de modelo inválido/);
+
+    const badSpace = [...FLAGS];
+    badSpace[badSpace.indexOf("provider/model-hard#high")] = "provider/model-hard #high";
+    const r2 = runBootstrap(dir, badSpace);
+    assert.notEqual(r2.status, 0);
+    assert.match(r2.stderr, /sin espacios/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

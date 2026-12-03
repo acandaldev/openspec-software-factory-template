@@ -12,15 +12,16 @@ Necesitas OpenCode, OpenSpec, Node.js 22+ y Bash; el detalle está en [Requisito
 
 1. Crea el repositorio del proyecto desde este template (botón **Use this template** de GitHub) o copia el contenido en un proyecto existente.
 2. Inicializa OpenSpec si el proyecto aún no lo tiene (`openspec init`). Crea `openspec/config.yaml`; sin él, `/opsx-*` y `openspec validate` no funcionan.
-3. Ejecuta el bootstrap:
+3. Conecta tus modelos en OpenCode antes de configurar el proyecto: abre `opencode`, ejecuta `/connect` (p. ej. tu suscripción de **GitHub Copilot** por *device flow* sin API keys, OpenRouter o Anthropic) y comprueba los IDs enganchados con `opencode models`.
+4. Ejecuta el bootstrap:
 
 ```bash
 node bootstrap.mjs
 ```
 
-El modo interactivo pide nombre, slug, descripción, stack, directorios de código, comandos de build/test/formato, modelos por nivel, directorio de copias de revisión y rama principal.
+El modo interactivo pide nombre, slug, descripción, stack, directorios de código, comandos de build/test/formato, modelos por nivel, directorio de copias de revisión y rama principal. Para los seis modelos consulta `opencode models`, muestra los proveedores conectados, permite elegir por número o filtrar escribiendo parte del nombre (añadiendo opcionalmente `#high` / `#max`) y comprueba que cada ID exista.
 
-También acepta flags para automatizar:
+También acepta flags para automatizar (usa `--skip-model-check` solo si generas la configuración para otra máquina donde aún no está `opencode`):
 
 ```bash
 node bootstrap.mjs --yes \
@@ -31,20 +32,20 @@ node bootstrap.mjs --yes \
   --build "comando-de-build" \
   --test "comando-de-test" \
   --format "comando-de-formato" \
-  --implement-hard "<proveedor>/<modelo>#high" \
-  --implement-normal "<proveedor>/<modelo>" \
-  --implement-fast "<proveedor>/<modelo>" \
-  --review-hard "<proveedor>/<modelo>#high" \
-  --review-normal "<proveedor>/<modelo>" \
-  --review-fast "<proveedor>/<modelo>" \
+  --implement-hard "github-copilot/claude-sonnet-5.5#high" \
+  --implement-normal "github-copilot/gpt-5.3-codex" \
+  --implement-fast "github-copilot/claude-haiku-5.5" \
+  --review-hard "github-copilot/claude-sonnet-5.5#high" \
+  --review-normal "github-copilot/claude-haiku-5.5" \
+  --review-fast "github-copilot/claude-haiku-5.5" \
   --review-copy-dir ".review" \
   --main-branch main
 ```
 
-`node bootstrap.mjs --help` muestra todas las opciones. Sustituye los valores de ejemplo por los comandos reales de tu proyecto. Si `harness.config.json` ya existe, el bootstrap se niega a sobrescribirlo salvo que uses `--force`.
+`node bootstrap.mjs --help` muestra todas las opciones. Sustituye los comandos y modelos de ejemplo por los reales de tu instalación (`opencode models`). Si `harness.config.json` ya existe, el bootstrap se niega a sobrescribirlo salvo que uses `--force`.
 
-4. Revisa `AGENTS.md`, `.opencode/agents/*.md` y `.opencode/commands/revisar.md`: los placeholders deben haber desaparecido.
-5. Comprueba los gates:
+5. Revisa `AGENTS.md`, `.opencode/agents/*.md` y `.opencode/commands/revisar.md`: los placeholders deben haber desaparecido.
+6. Comprueba los gates:
 
 ```bash
 node scripts/docs-sync.mjs --check
@@ -52,7 +53,7 @@ node scripts/check-secrets.mjs
 npm test
 ```
 
-6. Crea el primer cambio con `/opsx-propose <cambio>`.
+7. Crea el primer cambio con `/opsx-propose <cambio>`.
 
 ## Requisitos
 
@@ -65,7 +66,7 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | **Node.js 22+** | Instalar: [nodejs.org](https://nodejs.org/) (LTS 22) | Solo el harness y el CI: bootstrap, `docs-sync`, `worktree-deps`, plan y tests. El producto no lo necesita. |
 | **Git y CI** | Tener ya: [git-scm.com](https://git-scm.com/downloads) y tu CI | Ramas, commits y PR; GitHub Actions en la implementación de referencia. |
 | **Bash** | Tener ya: Git Bash (incluido en Git for Windows) o `wsl --install` | Los agentes ejecutan los gates ahí; PowerShell no está soportado. |
-| **Modelos de OpenCode** | Configurar: `/connect` en OpenCode · [providers](https://opencode.ai/docs/providers) | Los seis IDs del bootstrap deben existir en tu instalación. |
+| **Modelos de OpenCode** | Conectar con `/connect` en OpenCode (p. ej. suscripción de **GitHub Copilot**, OpenRouter, Anthropic) y listar con `opencode models` · [providers](https://opencode.ai/docs/providers) | `bootstrap.mjs` filtra y valida los seis IDs contra `opencode models`. |
 
 ## Comandos
 
