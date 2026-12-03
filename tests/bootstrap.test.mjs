@@ -130,6 +130,10 @@ test("bootstrap sustituye placeholders, escribe configuración y valida", async 
     assert.ok(!revisar.includes("{{"), "revisar.md conserva placeholders");
     assert.ok(revisar.includes("AGENTS.md"), "revisar.md delega la matriz en AGENTS.md");
 
+    const coordinar = await readFile(path.join(dir, ".opencode/commands/coordinar.md"), "utf8");
+    assert.ok(!coordinar.includes("{{"), "coordinar.md conserva placeholders");
+    assert.ok(coordinar.includes("`main`"), "coordinar.md resuelve {{mainBranch}}");
+
     assert.ok(await exists(path.join(dir, "docs/index.md")));
     assert.ok(await exists(path.join(dir, "openspec/changes")));
     assert.ok(await exists(path.join(dir, "openspec/specs")));

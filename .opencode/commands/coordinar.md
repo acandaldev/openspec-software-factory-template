@@ -8,7 +8,7 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque|tarea>`; ejemplos: `notas 1`, `notas
 
 ## Reglas de esta sesión (coordinador)
 
-1. **No implementes ni revises aquí.** Delega siempre en `implementer` y `reviewer` con los mismos brief y gates que `/revisar`; esta sesión escribe el brief, verifica y encadena. No uses `/opsx-apply` para implementar tareas: el cauce es este comando.
+1. **No implementes ni revises aquí.** Delega siempre en `implementer` (con el brief de § Brief a implementer) y en `reviewer` (con el brief y gates de `/revisar`); esta sesión escribe el brief, verifica y encadena. No cargues `proposal.md`, `design.md`, `specs/**` ni `tasks.md` completo en la sesión principal ni uses `/opsx-apply` para implementar tareas: el cauce es este comando.
 2. **El orden lo da el plan, no la memoria**: `node scripts/docs-sync.mjs --plan <cambio>`.
    - Si el argumento es un bloque, toma en orden las tareas con `bloque == <bloque>`, `estado: pendiente` y todas sus `deps` en `hecha`.
    - Si es una tarea (por ejemplo `1.1`), toma solo esa; no encadenes el resto del bloque.
@@ -19,8 +19,23 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque|tarea>`; ejemplos: `notas 1`, `notas
 4. **Nivel de cada tarea**: aplica la columna «Ejecución» de `AGENTS.md` § Comandos («Modelo por nivel»). No mezcles niveles en un lote: el modelo lo fija el nivel más alto.
 5. **Ejecución**:
    - **Bloque**: agrupa las tareas listas del mismo nivel hasta el tope de la columna «Ejecución» de `AGENTS.md`, pasa el rango en un solo brief con las claves `Brief-*` a `implementer` y deja que commitee una tarea = un commit. **No empujes por tarea ni por lote**: el push es del bloque y el CI de código se espera al abrir la PR (paso 7). Revisión: `[HARD]` tras cada tarea; NORMAL y `[FAST]` al cerrar el bloque, antes de la PR (excepción: el primer lote del carril se revisa antes de seguir); si el veredicto es `CAMBIOS NECESARIOS`, delta al implementer vivo (máx. 3 rondas, tope obligatorio).
-   - **Tarea suelta**: una sola invocación, sin lote y sin encadenar el resto del bloque; al terminar, para y deja la revisión a `/revisar`.
+   - **Tarea suelta**: una sola invocación, sin lote y sin encadenar el resto del bloque; al terminar, para y deja la revisión a `/revisar`. Si esa tarea completa la última pendiente del bloque, tras su revisión aplican las reglas de cierre de bloque del paso 7 (suite completa, `docs-sync --check`, push y PR).
    - El brief no endurece el protocolo: las mutaciones y pasadas verdes las fija `implementer.md` según el nivel; si hace falta más evidencia, sube el nivel de la tarea, no la cifra.
+   - Si la tarea cumple dos o más criterios de `AGENTS.md` § Tamaño de una tarea, pártela antes de lanzarla.
+   - **Control tras la ejecución**: si `implementer` devuelve bloqueo, fallo sin resolver, nueva dependencia o incoherencia del plan, detén la secuencia y muéstralo. Si agota pasos sin marcar `tasks.md`, **no marques a ciegas**: ejecuta los gates y, solo si pasan en verde, marca la tarea indicando que el cierre lo hizo el coordinador. Si tu entorno expone el coste exacto y difiere del anotado en `tasks.md`, actualiza `Coste:`. Si la tarea crea o edita `docs/`, recuerda que lleva frontmatter `type:` (y `stale_after` si envejece).
+
+## Brief a implementer
+
+Pasa siempre estas claves exactas (el implementer las copia literales como trailers en el commit):
+
+- `Brief-Cambio`: `<cambio>` · **Worktree**: `paralelo/<cambio>-<bloque>` (ruta absoluta); trabaja y commitea ahí, nunca en el árbol principal.
+- `Brief-Tareas`: `<id>` o la lista del lote · `Brief-Nivel`: `[FAST]` | `NORMAL` | `[HARD]` (si es `[HARD]`, exige verificar atomicidad transaccional, concurrencia, idempotencia y casos borde).
+- `Brief-Modelo`: el modelo explícito de la tabla de `AGENTS.md` · **Entorno y Modelo (traza)**: `<Entorno> / <Modelo (variante)>`, con la variante obligatoria.
+- `Brief-Aceptacion`: criterio de aceptación en una línea, observable y verificable.
+- `Brief-Ficheros`: las rutas que el alcance debe tocar, y solo esas. Si toca un contrato, incluye también los tests y fixtures que construyen el tipo afectado.
+- `Brief-Ronda`: solo en un delta de revisión.
+
+## Paradas y cierre de bloque
 6. **Paradas**: informa con una línea de motivo y termina el bucle.
    - Tarea `[HARD]` recién revisada (no encadenes la siguiente sin que el usuario la vea).
    - Tercera ronda de `CAMBIOS NECESARIOS` en la misma tarea (tope obligatorio de `revisar`: no se lanza una cuarta sin autorización del usuario).
@@ -30,7 +45,7 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque|tarea>`; ejemplos: `notas 1`, `notas
    - CI en rojo que el reintento no arregla.
    - Fin del bloque o de la tarea suelta.
    - Umbral de contexto: checkpoint en `MEMORY.md` al 75–80 %, parar al 85–87 %.
-7. **Al cerrar el bloque**: revisión pendiente del bloque para NORMAL/`[FAST]`, suite completa, `node scripts/docs-sync.mjs --check` en el carril (valida; no escribe `docs/index.md` ni `MEMORY.md`), push, pregunta si abrir el PR y, si se abre, espera su CI. Tras el merge, desde `main`, ejecuta `node scripts/docs-sync.mjs`, commitea `docs: sincroniza índices` y empuja: es la excepción de documentación/harness y deja `docs/index.md` y `MEMORY.md` al día sin que los carriles choquen. **No lances deploy por bloque**: los merges no despliegan. Al cerrar el carril, si el proyecto tiene deploy, lánzalo y espera. No edites `MEMORY.md` a mano; las cifras las ajusta `docs-sync` en `main`.
+7. **Al cerrar el bloque**: revisión pendiente del bloque para NORMAL/`[FAST]`, suite completa, `node scripts/docs-sync.mjs --check` en el carril (valida; no escribe `docs/index.md` ni `MEMORY.md`), push, pregunta si abrir el PR y, si se abre, espera su CI. Tras el merge, desde `{{mainBranch}}`, ejecuta `node scripts/docs-sync.mjs`, commitea `docs: sincroniza índices` y empuja: es la excepción de documentación/harness y deja `docs/index.md` y `MEMORY.md` al día sin que los carriles choquen. **No lances deploy por bloque**: los merges no despliegan. Al cerrar el carril, si el proyecto tiene deploy, lánzalo y espera. No edites `MEMORY.md` a mano; las cifras las ajusta `docs-sync` en `{{mainBranch}}`.
 8. **Curación**: `/curar <cambio>` se ejecuta al cerrar el cambio, no al cerrar cada bloque.
 9. **Salida**: una línea por tarea (id, nivel, modelo, resultado, coste) y, al final, qué tareas quedan pendientes del bloque o de la tarea y por qué se paró.
 

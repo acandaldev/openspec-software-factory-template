@@ -691,15 +691,45 @@ test("--siguiente recomienda coordinar cuando el carril ya existe", async () => 
   );
 });
 
-test("--estado y --siguiente ven un carril que solo existe en origin", async () => {
+test("--estado y --siguiente marcan esperando y leen tasks.md de origin en un carril solo remoto", async () => {
   const root = await makeEstadoProjectRevisado("APROBADO");
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "base"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const mainSha = spawnSync("git", ["rev-parse", "main"], { cwd: root, encoding: "utf8" }).stdout.trim();
   assert.equal(
-    spawnSync("git", ["update-ref", "refs/remotes/origin/feat/nuevo-1", "HEAD"], {
+    spawnSync("git", ["update-ref", "refs/remotes/origin/main", mainSha], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+  assert.equal(
+    spawnSync("git", ["switch", "-c", "feat/nuevo-1"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace("- [ ] 1.1", "- [x] 1.1"),
+    "utf8",
+  );
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=other@example.test", "-c", "user.name=Other", "commit", "-m", "avance remoto"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const remoteSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
+  assert.equal(
+    spawnSync("git", ["update-ref", "refs/remotes/origin/feat/nuevo-1", remoteSha], {
       cwd: root,
       encoding: "utf8",
     }).status,
     0,
   );
+  assert.equal(spawnSync("git", ["switch", "main"], { cwd: root, encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["branch", "-D", "feat/nuevo-1"], { cwd: root, encoding: "utf8" }).status, 0);
 
   const siguiente = spawnSync(
     process.execPath,
@@ -709,7 +739,7 @@ test("--estado y --siguiente ven un carril que solo existe en origin", async () 
   assert.equal(siguiente.status, 0, siguiente.stderr);
   assert.equal(
     siguiente.stdout,
-    "SIGUIENTE: /coordinar nuevo 1\nMOTIVO: siguiente tarea lista del bloque 1\n",
+    "SIGUIENTE: —\nMOTIVO: carril remoto en origin (otro clon)\n",
   );
 
   const estado = spawnSync(
@@ -718,7 +748,10 @@ test("--estado y --siguiente ven un carril que solo existe en origin", async () 
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(estado.status, 0, estado.stderr);
-  assert.match(normalizeEstado(estado.stdout), /\| `nuevo` \| 0\/2 \| 1 \| `feat\/nuevo-1` \|/);
+  assert.match(
+    normalizeEstado(estado.stdout),
+    /\| `nuevo` \| 1\/2 \| 1 \| `feat\/nuevo-1` \| .* \| esperando \| carril remoto en origin \(otro clon\) \|/,
+  );
 });
 
 async function makeEstadoProjectVacio() {
@@ -1146,4 +1179,240 @@ test("--estado propone archivar directamente cuando el último carril está merg
   );
   assert.match(out, /^\[siguiente\] \/opsx-archive nuevo$/m);
   assert.doesNotMatch(out, /\/cerrar-carril/);
+});
+
+test("docs-sync trata HEAD detached local como no-main y respeta GITHUB_REF_NAME en CI", async () => {
+  const root = await makeEstadoProjectNuevo();
+  await writeFile(
+    path.join(root, "openspec", "changes", "nuevo", "comandos.md"),
+    "# Comandos\n\n| ID | Fecha y hora | Comando | Estado | Origen | Autor | Nota |\n|---|---|---|---|---|---|---|\n| C1 | 2026-01-01 00:00 | /opsx-propose | ejecutado | usuario | Test | — |\n",
+    "utf8",
+  );
+  await writeFile(path.join(root, "docs", "nueva.md"), "---\ntype: guia\n---\n\n# Nueva\n", "utf8");
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace("- [ ] 1.1", "- [x] 1.1"),
+    "utf8",
+  );
+  assert.equal(
+    spawnSync("git", ["checkout", "--detach", "HEAD"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+
+  const envWithoutGithub = { ...process.env };
+  delete envWithoutGithub.GITHUB_REF_NAME;
+
+  const detachedWrite = spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs")], {
+    cwd: root,
+    encoding: "utf8",
+    env: envWithoutGithub,
+  });
+  assert.equal(detachedWrite.status, 0, detachedWrite.stderr);
+  assert.match(detachedWrite.stdout, /no se escribe/);
+  assert.equal(await readFile(path.join(root, "docs", "index.md"), "utf8").catch(() => ""), "");
+
+  const detachedCheck = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--check"],
+    { cwd: root, encoding: "utf8", env: envWithoutGithub },
+  );
+  assert.equal(detachedCheck.status, 0, detachedCheck.stderr);
+  assert.match(detachedCheck.stderr, /aviso: docs\/index\.md está desfasado en HEAD/);
+
+  const prCiCheck = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--check"],
+    { cwd: root, encoding: "utf8", env: { ...envWithoutGithub, GITHUB_REF_NAME: "42/merge" } },
+  );
+  assert.equal(prCiCheck.status, 0, prCiCheck.stderr);
+
+  const mainCiCheck = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--check"],
+    { cwd: root, encoding: "utf8", env: { ...envWithoutGithub, GITHUB_REF_NAME: "main" } },
+  );
+  assert.equal(mainCiCheck.status, 1);
+  assert.match(mainCiCheck.stderr, /docs\/index\.md está desfasado/);
+});
+
+test("--estado no marca como mergeada una rama local con commits aunque origin/<rama> esté en origin/main", async () => {
+  const root = await makeEstadoProjectCompleto();
+  const mainSha = spawnSync("git", ["rev-parse", "main"], { cwd: root, encoding: "utf8" }).stdout.trim();
+  assert.equal(
+    spawnSync("git", ["update-ref", "refs/remotes/origin/main", mainSha], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+  assert.equal(
+    spawnSync("git", ["update-ref", "refs/remotes/origin/feat/nuevo-1", mainSha], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+  assert.match(out, /\| mergear \| mergea el bloque 1 \|/);
+  assert.match(out, /^COMANDO: —$/m);
+});
+
+test("--registra normaliza --autor vacío, preserva autor con --id y rechaza flag sin valor", async () => {
+  const { root, file } = await makeCommandLogProject();
+  spawnSync("git", ["config", "user.name", "GitUser"], { cwd: root, encoding: "utf8" });
+
+  const emptyAutor = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--registra", "nuevo",
+      "--comando", "coordinar nuevo 1",
+      "--estado-registro", "ejecutado",
+      "--autor", "   ",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(emptyAutor.status, 0, emptyAutor.stderr);
+  let log = await readFile(file, "utf8");
+  assert.match(log, /^\| C1 \| .* \| \/coordinar nuevo 1 \| ejecutado \| usuario \| GitUser \| — \|$/m);
+
+  // Editar por --id sin pasar --autor conserva el autor original.
+  spawnSync("git", ["config", "user.name", "OtroUsuario"], { cwd: root, encoding: "utf8" });
+  const editById = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--registra", "nuevo",
+      "--id", "C1",
+      "--comando", "coordinar nuevo 1",
+      "--estado-registro", "omitido",
+      "--nota", "ajustada",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(editById.status, 0, editById.stderr);
+  log = await readFile(file, "utf8");
+  assert.match(log, /^\| C1 \| .* \| \/coordinar nuevo 1 \| omitido \| usuario \| GitUser \| ajustada \|$/m);
+
+  const missingVal = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--registra", "nuevo",
+      "--comando", "coordinar nuevo 1",
+      "--estado-registro", "ejecutado",
+      "--autor",
+      "--nota", "x",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(missingVal.status, 2);
+  assert.match(missingVal.stderr, /falta el valor de --autor/);
+});
+
+test("--estado --fetch actualiza origin y detecta un carril recién empujado por otro clon", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "base"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const bare = await mkdtemp(path.join(tmpdir(), "docs-sync-bare-"));
+  const other = await mkdtemp(path.join(tmpdir(), "docs-sync-other-"));
+  assert.equal(spawnSync("git", ["init", "--bare", "-b", "main"], { cwd: bare, encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["remote", "add", "origin", bare], { cwd: root, encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["push", "-u", "origin", "main"], { cwd: root, encoding: "utf8" }).status, 0);
+
+  // Otro clon crea y empuja feat/nuevo-1.
+  assert.equal(spawnSync("git", ["clone", bare, other], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("git", ["switch", "-c", "feat/nuevo-1"], { cwd: other, encoding: "utf8" }).status, 0);
+  await writeFile(path.join(other, "otro.txt"), "ok\n", "utf8");
+  spawnSync("git", ["add", "otro.txt"], { cwd: other, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=other@example.test", "-c", "user.name=Other", "commit", "-m", "carril"],
+    { cwd: other, encoding: "utf8" },
+  );
+  assert.equal(spawnSync("git", ["push", "-u", "origin", "feat/nuevo-1"], { cwd: other, encoding: "utf8" }).status, 0);
+
+  // Sin --fetch, el clon local aún no ve el carril remoto.
+  const offline = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(offline.status, 0, offline.stderr);
+  assert.match(normalizeEstado(offline.stdout), /\| `nuevo` \| 0\/2 \| 1 \| — \|/);
+
+  // Con --fetch, actualiza origin y muestra `feat/nuevo-1`.
+  const online = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado", "--fetch"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(online.status, 0, online.stderr);
+  assert.match(normalizeEstado(online.stdout), /\| `nuevo` \| 0\/2 \| 1 \| `feat\/nuevo-1` \|/);
+});
+
+test("--estado y --siguiente exigen /revisar tras una tarea [HARD] hecha sin APROBADO en ## Revisiones", async () => {
+  const root = await makeEstadoProjectNuevo();
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  const baseTasks = [
+    "# Tareas",
+    "",
+    "## 1. Base",
+    "",
+    "- [x] 1.1 [HARD] Modelo",
+    "- [ ] 1.2 Endpoint",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |",
+    "",
+  ].join("\n");
+  await writeFile(tasksPath, baseTasks, "utf8");
+
+  const pending = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(pending.status, 0, pending.stderr);
+  assert.equal(
+    pending.stdout,
+    "SIGUIENTE: /revisar nuevo 1.1\nMOTIVO: revisión pendiente de tarea [HARD] 1.1\n",
+  );
+
+  // Con CAMBIOS NECESARIOS sigue pidiendo /revisar.
+  await writeFile(
+    tasksPath,
+    `${baseTasks}| 1.1 | CAMBIOS NECESARIOS · causa: test | Test/Modelo | ~1k tok | 2026-11-30 12:10 |\n`,
+    "utf8",
+  );
+  const changes = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(changes.status, 0, changes.stderr);
+  assert.match(changes.stdout, /^SIGUIENTE: \/revisar nuevo 1\.1\nMOTIVO: revisión \[HARD\] 1\.1 con CAMBIOS NECESARIOS/);
+
+  // Al registrar 1.1 (delta) APROBADO avanza a la siguiente tarea del bloque.
+  await writeFile(
+    tasksPath,
+    `${baseTasks}| 1.1 | CAMBIOS NECESARIOS · causa: test | Test/Modelo | ~1k tok | 2026-11-30 12:10 |\n| 1.1 (delta) | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-11-30 12:20 |\n`,
+    "utf8",
+  );
+  const approved = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--siguiente"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.match(approved.stdout, /^SIGUIENTE: \/coordinar nuevo 1\n/);
 });

@@ -120,7 +120,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 
 - **OpenCode-only en la v0.1.** Cambiar de harness exige traducir `.opencode/`, `opencode.jsonc`, modelos y permisos.
 - **Sin hooks deterministas.** El template no instala guards que se ejecuten solos; las reglas viven en `AGENTS.md`, agentes y comandos, y en los gates de los scripts.
-- **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista. Lee ramas locales y de `origin`, así que ve carriles de otros clones si están empujados.
+- **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista. Lee ramas locales y las de `origin` conocidas del último `fetch` (usa `--fetch` si quieres refrescar `origin` antes), así que ve carriles de otros clones si están empujados.
 - **Multiusuario limitado.** Está pensado para 2–4 personas con cambios independientes y un dueño por bloque: no hay claims, asignación de usuarios ni merge queue, y `Dominios` no se comprueba en código. Los bloques de un mismo cambio son seriales; dos carriles que tocan los mismos ficheros chocan en el merge.
 - **Ficheros compartidos.** `docs/index.md` y `MEMORY.md` solo se escriben en la rama principal; en un carril o PR se validan con `--check`. Así se evita que dos carriles choquen por el mismo índice.
 - **Bash, no PowerShell.** Los gates se encadenan en Git Bash o WSL.

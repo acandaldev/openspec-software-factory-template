@@ -407,6 +407,7 @@ async function main() {
     ".opencode/agents/implementer.md",
     ".opencode/agents/reviewer.md",
     ".opencode/agents/openspec-reviewer.md",
+    ".opencode/commands/coordinar.md",
     ".opencode/commands/revisar.md",
     "MEMORY.md",
     "docs/harness.md",

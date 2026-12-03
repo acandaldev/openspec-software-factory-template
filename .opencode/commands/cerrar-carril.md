@@ -29,7 +29,7 @@ Si el script falla, **no intentes forzar el borrado** (`--force`, `rm -rf` ni `g
 ## Cierre
 
 1. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
-   `node scripts/docs-sync.mjs --registra <cambio> --comando "cerrar-carril <cambio> <bloque>" --estado-registro ejecutado --origen <usuario|propuesto> --nota "carril <bloque> retirado"`
+   `node scripts/docs-sync.mjs --registra <cambio> --comando "cerrar-carril <cambio> <bloque>" --estado-registro ejecutado --origen <usuario|propuesto> [--autor "<nombre>"] --nota "carril <bloque> retirado"`
    Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin retirar el carril. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques.
 2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
 

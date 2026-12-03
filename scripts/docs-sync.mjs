@@ -8,7 +8,8 @@
 //   node scripts/docs-sync.mjs --check   solo valida; falla si algo no cuadra
 //   node scripts/docs-sync.mjs --estado  tabla determinista de estado, secuencia de
 //                                        comandos del usuario y siguiente comando;
-//                                        `--estado --historial` añade los archivados
+//                                        `--estado --historial` añade los archivados;
+//                                        `--fetch` ejecuta `git fetch --prune origin` antes
 //   node scripts/docs-sync.mjs --registra <cambio> --comando "<texto>"
 //                            --estado-registro <pendiente|ejecutado|bloqueado|omitido>
 //                            [--origen <usuario|propuesto>] [--autor "<texto>"]
@@ -79,25 +80,35 @@ const MAIN_BRANCH = DOCS_CONFIG.mainBranch || "main";
 const EXCLUDED_DIRS = DOCS_CONFIG.excludedDirs;
 
 // Los índices compartidos (`docs/index.md` y `MEMORY.md`) solo se escriben en la
-// rama principal. En un carril o en una PR se validan, pero no se tocan: así dos
-// carriles no chocan por el mismo fichero. Sin git (tests, copia suelta) se
-// mantiene el comportamiento de escritura.
-function currentBranch() {
+// rama principal. En un carril, en una PR o en HEAD detached local se validan,
+// pero no se tocan: así dos carriles no chocan por el mismo fichero. Sin git
+// (tests aislados, copia suelta) se mantiene el comportamiento de escritura.
+function gitBranchState() {
+  const inside = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+    cwd: ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (inside.error || inside.status !== 0 || (inside.stdout ?? "").trim() !== "true") {
+    return { inGit: false, branch: null };
+  }
   const result = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
     cwd: ROOT,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
   });
-  if (result.error || result.status !== 0) return null;
+  if (result.error || result.status !== 0) return { inGit: true, branch: null };
   const branch = (result.stdout ?? "").trim();
-  return branch && branch !== "HEAD" ? branch : null;
+  return { inGit: true, branch: branch && branch !== "HEAD" ? branch : null };
 }
 
-const CURRENT_BRANCH = currentBranch();
-const IS_MAIN_BRANCH =
-  CURRENT_BRANCH === null
-    ? !process.env.GITHUB_REF_NAME || process.env.GITHUB_REF_NAME === MAIN_BRANCH
-    : CURRENT_BRANCH === MAIN_BRANCH;
+const BRANCH_STATE = gitBranchState();
+const CURRENT_BRANCH = BRANCH_STATE.branch;
+const IS_MAIN_BRANCH = !BRANCH_STATE.inGit
+  ? !process.env.GITHUB_REF_NAME || process.env.GITHUB_REF_NAME === MAIN_BRANCH
+  : CURRENT_BRANCH !== null
+    ? CURRENT_BRANCH === MAIN_BRANCH
+    : process.env.GITHUB_REF_NAME === MAIN_BRANCH;
 
 // ---------------------------------------------------------------- plan (vista ejecutable)
 //   node scripts/docs-sync.mjs --plan <cambio>
@@ -376,8 +387,20 @@ function remoteBranchNames(merged = false) {
   return out
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.startsWith("origin/") && line !== "origin/HEAD")
+    .filter(
+      (line) =>
+        line.startsWith("origin/") && line !== "origin/HEAD" && line !== `origin/${MAIN_BRANCH}`,
+    )
     .map((line) => line.slice("origin/".length));
+}
+
+function fetchOriginIfRequested(shouldFetch) {
+  if (!shouldFetch) return;
+  if (gitOutput(["remote", "get-url", "origin"]) === null) return;
+  const out = gitOutput(["fetch", "--prune", "origin"]);
+  if (out === null) {
+    console.error("aviso: no se pudo actualizar origin con --fetch; se usa el estado local");
+  }
 }
 
 function worktreePaths() {
@@ -442,8 +465,9 @@ function ciState(prNumber, lane = null) {
   try {
     const runs = JSON.parse(runsOut);
     if (!Array.isArray(runs) || runs.length === 0) return "—";
-    // El carril puede ser remoto (otro clon) y no tener rama local.
-    const headSha = gitOutput(["rev-parse", lane]) ?? gitOutput(["rev-parse", `origin/${lane}`]);
+    // Prioriza `origin/${lane}` (el commit evaluado por el CI de la PR) y cae a
+    // la rama local si aún no existe referencia remota.
+    const headSha = gitOutput(["rev-parse", `origin/${lane}`]) ?? gitOutput(["rev-parse", lane]);
     const matching = headSha ? runs.filter((run) => run.headSha === headSha) : runs;
     if (matching.length === 0) return "—";
     const states = matching.map((run) => String(run.conclusion || run.status || "").toUpperCase());
@@ -491,6 +515,7 @@ function rowCommand(row, plan) {
   ) {
     return "—";
   }
+  if (row.pendingHardReview) return `/revisar ${row.change} ${row.pendingHardReview.id}`;
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
   return nextTaskCommand(row, plan) ?? "—";
 }
@@ -504,6 +529,11 @@ function commandReason(row, plan) {
     return row.review.status === "changes"
       ? "revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite /openspec-review"
       : "artefactos sin revisar";
+  }
+  if (row.pendingHardReview) {
+    return row.pendingHardReview.status === "changes"
+      ? `revisión [HARD] ${row.pendingHardReview.id} con CAMBIOS NECESARIOS: corrige y repite /revisar`
+      : `revisión pendiente de tarea [HARD] ${row.pendingHardReview.id}`;
   }
   if (row.estado === "completo") {
     return row.pendingCloseBlock !== null
@@ -552,13 +582,15 @@ function userSequence(row, plan) {
   ];
   for (const block of blocks) {
     const tasks = plan.tareas.filter((task) => task.bloque === block);
-    const done = tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
+    const pendingReviewInBlock = row.pendingHardReview?.bloque === block;
+    const done = !pendingReviewInBlock && tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
     const merged = done && !unmergedBlocks.includes(block);
     // El tramo del bloque en curso usa el comando real (`/coordinar` con tarea
-    // `[HARD]` o con bloque); los bloques cerrados se resumen como
-    // `/coordinar`, que es la unidad de bloque.
-    const implementation =
-      block === nextBlock && /^\/coordinar\b/.test(row.command)
+    // `[HARD]` o con bloque, o `/revisar` si queda pendiente revisar una `[HARD]`);
+    // los bloques cerrados se resumen como `/coordinar`, que es la unidad de bloque.
+    const implementation = pendingReviewInBlock
+      ? row.command
+      : block === nextBlock && /^\/coordinar\b/.test(row.command)
         ? row.command
         : `/coordinar ${row.change} ${block}`;
     steps.push({
@@ -649,6 +681,75 @@ function readArtifactReview(tasksText) {
   return { status: /^aprobado\b/i.test(verdict) ? "approved" : "changes", verdict };
 }
 
+// Lee la tabla `## Revisiones` para comprobar el último veredicto de cada tarea
+// (soporta IDs sueltos, `(delta)`, listas `1.1, 1.2`, rangos `1.1-1.3` / `1.1–1.3`
+// y alcances de bloque `bloque N`). Se usa para exigir `/revisar` en tareas `[HARD]`
+// hechas dentro del bloque en curso o sin mergear.
+function readTaskReviews(tasksText, plan) {
+  const lines = tasksText.replace(/\r\n/g, "\n").split("\n");
+  const orderedIds = plan.tareas.map((task) => task.id);
+  const verdicts = new Map();
+  let inRevisiones = false;
+  for (const line of lines) {
+    if (/^##\s+Revisiones\b/.test(line)) {
+      inRevisiones = true;
+      continue;
+    }
+    if (inRevisiones && /^##\s+/.test(line)) break;
+    if (!inRevisiones || !line.startsWith("|")) continue;
+    const match = /^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|/.exec(line);
+    if (!match) continue;
+    const rawScope = match[1].trim();
+    const rawVerdict = match[2].trim();
+    if (/^alcance$/i.test(rawScope) || /^-+$/.test(rawScope) || /^artefactos$/i.test(rawScope)) {
+      continue;
+    }
+    const status = /^aprobado\b/i.test(rawVerdict) ? "approved" : "changes";
+    const cleaned = rawScope.replace(/\s*\(delta\)\s*/gi, " ").trim();
+    const blockMatch = /\bbloque\s+(\d+)\b/i.exec(cleaned);
+    if (blockMatch) {
+      const blockNum = Number(blockMatch[1]);
+      for (const task of plan.tareas) {
+        if (task.bloque === blockNum) verdicts.set(task.id, status);
+      }
+    }
+    for (const part of cleaned.split(/[,;/+]+/)) {
+      const token = part.trim();
+      if (!token) continue;
+      const rangeMatch = /^([0-9]+(?:\.[0-9]+)*[a-z]?)\s*[-–]\s*([0-9]+(?:\.[0-9]+)*[a-z]?)$/.exec(token);
+      if (rangeMatch) {
+        const startIdx = orderedIds.indexOf(rangeMatch[1]);
+        const endIdx = orderedIds.indexOf(rangeMatch[2]);
+        if (startIdx !== -1 && endIdx !== -1 && startIdx <= endIdx) {
+          for (let i = startIdx; i <= endIdx; i += 1) {
+            verdicts.set(orderedIds[i], status);
+          }
+        }
+        continue;
+      }
+      for (const idMatch of token.matchAll(/\b([0-9]+\.[0-9]+[a-z]?)\b/g)) {
+        verdicts.set(idMatch[1], status);
+      }
+    }
+  }
+  return verdicts;
+}
+
+function pendingHardReviewFor(plan, taskReviews, unmergedBlocks, currentBlock, done, total) {
+  const activeBlock = Number(currentBlock);
+  for (const task of plan.tareas) {
+    if (task.nivel !== "HARD" || task.estado !== "hecha") continue;
+    const inUnmergedBlock = unmergedBlocks.includes(task.bloque);
+    const inActiveIncompleteBlock = done < total && Number.isFinite(activeBlock) && task.bloque === activeBlock;
+    if (!inUnmergedBlock && !inActiveIncompleteBlock) continue;
+    const status = taskReviews.get(task.id);
+    if (status !== "approved") {
+      return { id: task.id, bloque: task.bloque, status: status ?? "missing" };
+    }
+  }
+  return null;
+}
+
 function archivedHint(names) {
   if (names.length === 0) return null;
   return `ARCHIVADOS: ${names.length} (último: ${names[names.length - 1]}) — usa --historial para verlos`;
@@ -710,13 +811,24 @@ async function buildEstado(historico = false) {
   const localBranches = (gitOutput(["branch", "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
-  const localMerged = (gitOutput(["branch", "--merged", MAIN_BRANCH, "--format=%(refname:short)"]) ?? "")
+  const localBranchSet = new Set(localBranches);
+  const localMergedIntoMain = (gitOutput(["branch", "--merged", MAIN_BRANCH, "--format=%(refname:short)"]) ?? "")
+    .split("\n")
+    .filter(Boolean);
+  const localMergedIntoOriginMain = (
+    gitOutput(["branch", "--merged", `origin/${MAIN_BRANCH}`, "--format=%(refname:short)"]) ?? ""
+  )
     .split("\n")
     .filter(Boolean);
   // Un carril puede existir solo en `origin` (otro clon). Se une a las ramas
-  // locales para que `--estado` no lo trate como inexistente.
+  // locales para que `--estado` no lo trate como inexistente, pero el estado
+  // mergeado de `origin/*` solo aplica a ramas sin copia local: una rama local
+  // con commits sin empujar nunca queda marcada como mergeada por un `origin/*` atrasado.
+  const remoteOnlyMerged = remoteBranchNames(true).filter((name) => !localBranchSet.has(name));
   const branches = [...new Set([...localBranches, ...remoteBranchNames()])];
-  const mergedBranches = [...new Set([...localMerged, ...remoteBranchNames(true)])];
+  const mergedBranches = [
+    ...new Set([...localMergedIntoMain, ...localMergedIntoOriginMain, ...remoteOnlyMerged]),
+  ];
   const worktrees = worktreePaths();
   const lanes = changes
     .map((change) => laneFor(change, branches, mergedBranches, worktrees))
@@ -729,15 +841,21 @@ async function buildEstado(historico = false) {
     // mergeado, lee el `tasks.md` del worktree para mostrar el avance real
     // aunque `/estado` se invoque desde la raíz (`main`).
     const activeWorktree = lane && !mergedBranches.includes(lane) ? worktrees.get(lane) : null;
+    const remoteOnlyLane = Boolean(lane && !mergedBranches.includes(lane) && !localBranchSet.has(lane) && !activeWorktree);
     const worktreeTasksPath = activeWorktree
       ? path.join(activeWorktree, DOCS_CONFIG.changesDir, change, "tasks.md")
       : null;
+    const remoteTasksSpec = remoteOnlyLane
+      ? `origin/${lane}:${DOCS_CONFIG.changesDir.replace(/\\/g, "/")}/${change}/tasks.md`
+      : null;
     const raw =
       (worktreeTasksPath ? await readFile(worktreeTasksPath, "utf8").catch(() => null) : null) ??
+      (remoteTasksSpec ? gitOutput(["show", remoteTasksSpec]) : null) ??
       (await readFile(path.join(CHANGES, change, "tasks.md"), "utf8").catch(() => null));
     if (raw === null) continue;
     const plan = parseTaskPlan(raw, change);
     const review = readArtifactReview(raw);
+    const taskReviews = readTaskReviews(raw, plan);
     const { done, total, block } = planSummary(plan);
     const next = plan.siguientes[0];
     const blockLane = next ? laneForBlock(change, next.bloque, branches) : null;
@@ -775,6 +893,7 @@ async function buildEstado(historico = false) {
       const completeLane = laneForBlock(change, block, branches);
       blockUnmerged = completeLane !== null && !mergedBranches.includes(completeLane);
     }
+    const pendingHardReview = pendingHardReviewFor(plan, taskReviews, unmergedBlocks, block, done, total);
     const pr = pullRequestFor(lane, prs);
     const ci = pr ? ciState(pr.number, lane) : lane && prs === null ? "?" : "—";
     const dirty = laneDirty(lane, worktrees);
@@ -787,6 +906,11 @@ async function buildEstado(historico = false) {
     } else if (ci === "en curso") {
       estado = "esperando";
       motivo = "CI en curso";
+    } else if (remoteOnlyLane && !(total > 0 && done === total && blockUnmerged)) {
+      estado = "esperando";
+      motivo = "carril remoto en origin (otro clon)";
+    } else if (pendingHardReview) {
+      estado = "listo";
     } else if (total > 0 && done === total) {
       if (blockUnmerged) {
         estado = "mergear";
@@ -821,6 +945,7 @@ async function buildEstado(historico = false) {
       mergeBlock,
       blockPrs,
       review,
+      pendingHardReview,
       blockLane,
       needsLane,
       previousBlock,
@@ -996,7 +1121,8 @@ async function registerCommand({ change, id, command, estado, origin, autor, not
   const raw = await readFile(file, "utf8").catch(() => null);
   const log = raw === null ? parseCommandLog("") : parseCommandLog(raw);
   const stamp = nowStamp();
-  const author = autor ?? gitAuthor();
+  const explicitAuthor = typeof autor === "string" && autor.trim().length > 0 ? autor.trim() : undefined;
+  const author = explicitAuthor ?? gitAuthor();
   const key = (text) => text.replace(/\s+/g, " ").trim();
   let row;
 
@@ -1009,7 +1135,7 @@ async function registerCommand({ change, id, command, estado, origin, autor, not
     row.estado = estado;
     row.when = stamp;
     if (origin) row.origen = origin;
-    row.autor = author;
+    if (explicitAuthor !== undefined) row.autor = explicitAuthor;
     if (note !== undefined) row.nota = note;
   } else if (estado === "pendiente") {
     // Una propuesta nueva sustituye a la pendiente anterior.
@@ -1054,12 +1180,28 @@ async function registerCommand({ change, id, command, estado, origin, autor, not
   console.log(`${path.relative(ROOT, file).split(path.sep).join("/")}: ${row.id} ${estado}`);
 }
 
+const REGISTRA_FLAGS = new Set([
+  "--registra",
+  "--comando",
+  "--estado-registro",
+  "--origen",
+  "--autor",
+  "--nota",
+  "--id",
+]);
+
 const registraFlag = process.argv.indexOf("--registra");
 if (registraFlag !== -1) {
   const change = process.argv[registraFlag + 1];
   const valueOf = (flag) => {
     const index = process.argv.indexOf(flag);
-    return index === -1 ? undefined : process.argv[index + 1];
+    if (index === -1) return undefined;
+    const next = process.argv[index + 1];
+    if (next === undefined || REGISTRA_FLAGS.has(next)) {
+      console.error(`falta el valor de ${flag}`);
+      process.exit(2);
+    }
+    return next;
   };
   const command = valueOf("--comando");
   const estado = valueOf("--estado-registro");
@@ -1083,13 +1225,16 @@ if (registraFlag !== -1) {
 
 const estadoFlag = process.argv.indexOf("--estado");
 const historicoFlag = process.argv.includes("--historial");
+const fetchFlag = process.argv.includes("--fetch");
 if (estadoFlag !== -1) {
+  fetchOriginIfRequested(fetchFlag);
   const { rows, command, reason, hint, curation } = await buildEstado(historicoFlag);
   process.stdout.write(formatEstado(rows, command, reason, hint, curation), () => process.exit(0));
 }
 
 const siguienteFlag = process.argv.indexOf("--siguiente");
 if (siguienteFlag !== -1) {
+  fetchOriginIfRequested(fetchFlag);
   const { command, reason } = await buildEstado(false);
   process.stdout.write(`SIGUIENTE: ${command}
 MOTIVO: ${reason}
@@ -1604,7 +1749,7 @@ for (const name of counts.keys()) {
 
 if (checkOnly) {
   if (memoryText !== memory && isMainBranch) {
-    errors.push("MEMORY.md está desfasado en main: ejecuta `node scripts/docs-sync.mjs`");
+    errors.push(`MEMORY.md está desfasado en ${MAIN_BRANCH}: ejecuta \`node scripts/docs-sync.mjs\``);
   }
 } else if (isMainBranch) {
   if (memoryText !== memory) {
