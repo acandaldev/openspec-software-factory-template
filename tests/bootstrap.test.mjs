@@ -137,6 +137,13 @@ test("bootstrap sustituye placeholders, escribe configuración y valida", async 
     assert.ok(await exists(path.join(dir, "docs/index.md")));
     assert.ok(await exists(path.join(dir, "openspec/changes")));
     assert.ok(await exists(path.join(dir, "openspec/specs")));
+
+    const harness = await readFile(path.join(dir, "docs/harness.md"), "utf8");
+    assert.match(harness, /## 2\. Registro de refinamientos/);
+    assert.match(harness, /\| Fecha \| Origen \| Hueco \| Decisión \| Dónde \| Commit \|/);
+    assert.match(harness, /## 3\. Métricas/);
+    assert.ok(!harness.includes("AvailabilityResponse"), "bootstrap no debe heredar incidentes del proyecto de origen");
+    assert.ok(!harness.includes("| 24-nov |"), "bootstrap debe iniciar la tabla §2 limpia");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

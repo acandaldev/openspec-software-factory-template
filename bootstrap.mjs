@@ -214,6 +214,24 @@ async function runNode(label, args) {
   process.stdout.write(`[${label}] OK\n`);
 }
 
+function resetHarnessHistoryForAdoption(text) {
+  const sectionStart = text.indexOf("## 2. Registro de refinamientos");
+  const nextSection = text.indexOf("\n## 3.", sectionStart);
+  if (sectionStart === -1 || nextSection === -1) return text;
+  const freshSection = [
+    "## 2. Registro de refinamientos",
+    "",
+    "Solo entran decisiones que cambiaron el comportamiento del sistema. Un ajuste de presupuesto, una versión de paquete o una preferencia no entran. `/curar` propone 0–3 filas por tanda; el humano aprueba antes de cambiar una regla.",
+    "",
+    "*(El historial de refinamientos del template de origen puede consultarse en `openspec-software-factory-template/docs/harness.md`; esta tabla registra solo las decisiones de este proyecto.)*",
+    "",
+    "| Fecha | Origen | Hueco | Decisión | Dónde | Commit |",
+    "|---|---|---|---|---|---|",
+    "",
+  ].join("\n");
+  return text.slice(0, sectionStart) + freshSection + text.slice(nextSection + 1);
+}
+
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
   if (flags.help) {
@@ -419,6 +437,9 @@ async function main() {
     let text = await readFile(full, "utf8");
     for (const [key, value] of Object.entries(replacements)) {
       text = text.replaceAll(`{{${key}}}`, value);
+    }
+    if (file === "docs/harness.md") {
+      text = resetHarnessHistoryForAdoption(text);
     }
     assertNoPlaceholders(file, text);
     await writeFile(full, text, "utf8");
