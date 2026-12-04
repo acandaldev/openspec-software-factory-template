@@ -51,10 +51,10 @@ Si no hay evidencia suficiente, di «no hay nada que curar», sincroniza los ín
 
 - Muestra las filas y pide aprobación explícita. No edites `AGENTS.md`, comandos, scripts ni permisos en este paso.
 - Si el usuario aprueba una fila que cambia una regla, aplica el cambio mínimo en el fichero correspondiente y actualiza `Commit` con el hash real.
-- Si la fila toca `AGENTS.md`, un agente o un comando, propágala en la misma tanda al sitio: `data/template.json` (con la versión del manifiesto al día si cambia la lista de comandos o agentes) y las páginas de `content/` de los idiomas afectados, más los readme que lo indexen. Una fila aplicada solo en el template deja el sitio publicado atrás.
+- Si la fila toca `AGENTS.md`, un agente o un comando, actualiza en la misma tanda cualquier espejo, índice o manifiesto que el proyecto mantenga (en este repo plantilla, `template.json` y el sitio publicado).
 - Añade las filas aprobadas al final de `docs/harness.md` §2, sin reordenar las existentes.
 - Ejecuta `node scripts/docs-sync.mjs` (en la rama principal regenera `docs/index.md` y `MEMORY.md` automáticamente) seguido de `node scripts/docs-sync.mjs --check`; si falla, corrige solo lo que haya introducido el curador.
-- Haz commit de `docs(harness): registra <resumen>` con las filas. Si la tanda se propagó al sitio, empuja también este commit de origen en la misma tanda (si no, quedan dos verdades); si no se propagó, se queda local salvo que el usuario pida empujar.
+- Haz commit de `docs(harness): registra <resumen>` con las filas; queda local salvo que el usuario pida empujar (o que el cambio se propague a un repo derivado/sitio).
 - No edites `MEMORY.md` salvo la línea `**Curación**` de § Pendiente: escríbela al dejar filas pendientes y retírala al aplicarlas o rechazarlas.
 - Al terminar una tanda con filas pendientes, anota en `MEMORY.md` § Pendiente la línea `- **Curación**: N filas pendientes (<resumen>); ejecuta /curar.`
 - **Tandas**: cada tanda se aprueba, se aplica, se valida y se commitea antes de empezar la siguiente; nunca dos tandas sin aprobación entre medias. Si el usuario para a mitad, no apliques las filas restantes: lístalas en la salida como pendientes, con su evidencia y el motivo por el que no entraron.

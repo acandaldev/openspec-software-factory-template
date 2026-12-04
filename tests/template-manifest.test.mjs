@@ -81,3 +81,26 @@ test("opencode.jsonc deja codegraph desactivado por defecto", async () => {
   assert.equal(server.disabled, true);
   assert.equal(server.codemode, false);
 });
+
+test("AGENTS.md y .opencode/ no contienen fugas del proyecto de origen ni de .NET", async () => {
+  const files = [
+    "AGENTS.md",
+    ".opencode/agents/reviewer.md",
+    ".opencode/commands/revisar.md",
+    ".opencode/commands/curar.md",
+  ];
+  const forbidden = [
+    /AddScoped|AddSingleton|AddTransient/,
+    /\bServiceProvider\b/,
+    /\bSupportedTypes\b|\bComposeAsync\b|\bIEmailSender\b|\boutbox_messages\b/,
+    /los cuatro locales|\(es,\s*gl,\s*en,\s*fr\)/i,
+    /data\/template\.json/,
+  ];
+
+  for (const rel of files) {
+    const content = await readFile(path.join(ROOT, rel), "utf8");
+    for (const pattern of forbidden) {
+      assert.doesNotMatch(content, pattern, `${rel} contiene una fuga prohibida: ${pattern}`);
+    }
+  }
+});

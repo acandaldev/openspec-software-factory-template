@@ -11,7 +11,7 @@ La guía completa, con el ejemplo y la FAQ de comandos, está en [acandaldev.git
 Necesitas OpenCode, OpenSpec, Node.js 22+ y Bash; el detalle está en [Requisitos](#requisitos).
 
 1. Crea el repositorio del proyecto desde este template (botón **Use this template** de GitHub) o copia el contenido en un proyecto existente.
-2. Inicializa OpenSpec si el proyecto aún no lo tiene (`openspec init`). Crea `openspec/config.yaml`; sin él, `/opsx-*` y `openspec validate` no funcionan.
+2. Inicializa OpenSpec si el proyecto aún no lo tiene (`openspec init`); el comando crea `openspec/config.yaml` con el esquema por defecto. Sin ese fichero, `/opsx-*` y `openspec validate` no funcionan. Si el proyecto ya tenía OpenSpec de una versión anterior, comprueba que `openspec/config.yaml` existe.
 3. Conecta tus modelos en OpenCode antes de configurar el proyecto: abre `opencode`, ejecuta `/connect` (p. ej. tu suscripción de **GitHub Copilot** por *device flow* sin API keys, OpenRouter o Anthropic) y comprueba los IDs enganchados con `opencode models`.
 4. Ejecuta el bootstrap:
 
@@ -171,7 +171,7 @@ No guardes credenciales en el repositorio. `scripts/check-secrets.mjs` corre en 
 
 El template no se sincroniza automáticamente con los proyectos que lo usan. Cada release se compara y se porta a mano, revisando primero qué aplica y qué no. Los cambios de una v0.1 no prometen compatibilidad con adaptaciones locales.
 
-`template.json` es el contrato legible por máquina. Si cambias la versión, un comando o un agente, actualízalo en el mismo commit; el test de manifest lo verifica. El sitio público guarda una copia en `data/template.json` y su CI falla si divergen.
+`template.json` es el contrato legible por máquina. Si cambias `AGENTS.md`, un agente, un comando o la versión, propágalo en la misma tanda a `template.json` y al sitio público (`data/template.json` y páginas de `content/` en ES/EN); el test de manifest y el CI del sitio verifican que no diverjan.
 
 ## Documentación
 
