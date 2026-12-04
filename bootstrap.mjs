@@ -456,7 +456,10 @@ async function main() {
       limits: {
         maxResultChars: 240,
         memoryMaxLines: 85,
+        memoryMaxChars: 6500,
         agentsMaxLines: 125,
+        agentsMaxChars: 14000,
+        agentsMaxLineChars: 450,
       },
       mutationMarkerPattern: "\\b(Mutaci[oó]n temporal|TODO:\\s*revertir)\\b",
     },

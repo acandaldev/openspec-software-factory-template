@@ -1,5 +1,12 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    { "action": "edit", "resource": "AGENTS.md", "effect": "ask" },
+    { "action": "edit", "resource": "**/AGENTS.md", "effect": "ask" },
+    { "action": "edit", "resource": ".opencode/**", "effect": "ask" },
+    { "action": "edit", "resource": ".agents/**", "effect": "ask" },
+    { "action": "edit", "resource": "harness.config.json", "effect": "ask" }
+  ],
   "mcp": {
     "servers": {
       "codegraph": {

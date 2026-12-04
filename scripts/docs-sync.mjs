@@ -46,7 +46,10 @@ const DEFAULT_DOCS_CONFIG = {
   limits: {
     maxResultChars: 240,
     memoryMaxLines: 85,
+    memoryMaxChars: 6500,
     agentsMaxLines: 125,
+    agentsMaxChars: 14000,
+    agentsMaxLineChars: 450,
   },
   mutationMarkerPattern: "\\b(Mutaci[oó]n temporal|TODO:\\s*revertir)\\b",
 };
@@ -1761,22 +1764,50 @@ if (checkOnly) {
   );
 }
 
-// Avisos suaves de higiene de contexto (nunca rompen CI)
+// Higiene de contexto: líneas son aviso suave; caracteres totales y longitud de línea son error duro
 const memoryMaxLines = DOCS_CONFIG.limits.memoryMaxLines;
+const memoryMaxChars = DOCS_CONFIG.limits.memoryMaxChars;
 const memoryLineCount = memoryText.split("\n").length;
+const memoryCharCount = memoryText.length;
 if (memoryLineCount > memoryMaxLines) {
   warnings.push(
     `MEMORY.md tiene ${memoryLineCount} líneas (orientación: ≤${memoryMaxLines} líneas para no cargar contexto de inicio)`,
   );
 }
+if (memoryMaxChars > 0 && memoryCharCount > memoryMaxChars) {
+  errors.push(
+    `MEMORY.md tiene ${memoryCharCount} caracteres (máximo ${memoryMaxChars}: mueve detalle histórico a docs/)`,
+  );
+}
 const agentsMaxLines = DOCS_CONFIG.limits.agentsMaxLines;
+const agentsMaxChars = DOCS_CONFIG.limits.agentsMaxChars;
+const agentsMaxLineChars = DOCS_CONFIG.limits.agentsMaxLineChars;
 const agentsRaw = await readFile(AGENTS_FILE, "utf8").catch(() => "");
 if (agentsRaw) {
-  const agentsLineCount = agentsRaw.replace(/\r\n/g, "\n").split("\n").length;
+  const agentsNormalized = agentsRaw.replace(/\r\n/g, "\n");
+  const agentsLines = agentsNormalized.split("\n");
+  const agentsLineCount = agentsLines.length;
+  const agentsCharCount = agentsNormalized.length;
   if (agentsLineCount > agentsMaxLines) {
     warnings.push(
       `AGENTS.md tiene ${agentsLineCount} líneas (orientación: ≤${agentsMaxLines} líneas)`,
     );
+  }
+  if (agentsMaxChars > 0 && agentsCharCount > agentsMaxChars) {
+    errors.push(
+      `AGENTS.md tiene ${agentsCharCount} caracteres (máximo ${agentsMaxChars}: mueve reglas de stack o procedimientos a comandos/docs/)`,
+    );
+  }
+  if (agentsMaxLineChars > 0) {
+    for (let i = 0; i < agentsLines.length; i += 1) {
+      const line = agentsLines[i];
+      if (line.trimStart().startsWith("|")) continue;
+      if (line.length > agentsMaxLineChars) {
+        errors.push(
+          `AGENTS.md:${i + 1} tiene ${line.length} caracteres (máximo ${agentsMaxLineChars} por línea: divide el párrafo o mueve el detalle a un comando/doc)`,
+        );
+      }
+    }
   }
 }
 

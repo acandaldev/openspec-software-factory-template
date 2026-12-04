@@ -85,3 +85,33 @@ test("openspec-reviewer mantiene el shell en whitelist y permite consultar --pla
     /- action: shell\n\s+resource: "node scripts\/docs-sync\.mjs --plan \*"\n\s+effect: allow/,
   );
 });
+
+test("implementer deniega editar contratos del harness y opencode.jsonc exige confirmación", async () => {
+  const protectedPaths = [
+    "AGENTS.md",
+    "**/AGENTS.md",
+    ".opencode/**",
+    ".agents/**",
+    "harness.config.json",
+  ];
+  const implementer = await readAgent("implementer");
+  for (const resource of protectedPaths) {
+    assert.match(
+      implementer,
+      new RegExp(`- action: edit\\n\\s+resource: "${resource.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\n\\s+effect: deny`),
+      `implementer no deniega edit sobre ${resource}`,
+    );
+  }
+
+  const config = JSON.parse(await readFile(path.join(ROOT, "opencode.jsonc"), "utf8"));
+  const perms = config.permissions ?? [];
+  for (const resource of protectedPaths) {
+    assert.ok(
+      perms.some((p) => p.action === "edit" && p.resource === resource && p.effect === "ask"),
+      `opencode.jsonc no exige ask al editar ${resource}`,
+    );
+  }
+
+  const reviewer = await readAgent("reviewer");
+  assert.match(reviewer, /AGENTS\.md.*Brief-Ficheros.*CRITICAL/);
+});

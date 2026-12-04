@@ -1426,3 +1426,56 @@ test("--estado y --siguiente exigen /revisar tras una tarea [HARD] hecha sin APR
   assert.equal(approved.status, 0, approved.stderr);
   assert.match(approved.stdout, /^SIGUIENTE: \/coordinar nuevo 1\n/);
 });
+
+test("--check falla ante AGENTS.md o MEMORY.md inflados y ante líneas apelotonadas (respetando tablas)", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  await writeFile(
+    path.join(project.root, "harness.config.json"),
+    JSON.stringify({
+      docs: {
+        limits: {
+          memoryMaxLines: 85,
+          memoryMaxChars: 400,
+          agentsMaxLines: 125,
+          agentsMaxChars: 500,
+          agentsMaxLineChars: 120,
+        },
+      },
+    }),
+    "utf8",
+  );
+  // Tabla larga (>120 chars) permitida; líneas normales cortas: debe pasar.
+  await writeFile(
+    path.join(project.root, "AGENTS.md"),
+    `# Contrato\n\n| Col1 | Col2 |\n|---|---|\n| ${"x".repeat(140)} | ok |\n\n- Regla corta.\n`,
+    "utf8",
+  );
+  assert.equal(runSync(project.root).status, 0);
+  const okRes = spawnSync(
+    process.execPath,
+    [path.join(project.root, "scripts", "docs-sync.mjs"), "--check"],
+    { cwd: project.root, encoding: "utf8" },
+  );
+  assert.equal(okRes.status, 0, okRes.stderr);
+
+  // Línea no-tabla apelotonada >120 chars y tamaño total >500 chars: debe fallar.
+  await writeFile(
+    path.join(project.root, "AGENTS.md"),
+    `# Contrato\n\n- ${"palabra ".repeat(70)}\n`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(project.root, "MEMORY.md"),
+    `# Memoria\n\n| Cambio | Hechas/Total | Estado |\n|---|---|---|\n| \`${CHANGE}\` | 1/1 | ok |\n\n${"m".repeat(420)}\n`,
+    "utf8",
+  );
+  const badRes = spawnSync(
+    process.execPath,
+    [path.join(project.root, "scripts", "docs-sync.mjs"), "--check"],
+    { cwd: project.root, encoding: "utf8" },
+  );
+  assert.equal(badRes.status, 1, "debe fallar en --check al superar los límites duros");
+  assert.match(badRes.stderr, /MEMORY\.md tiene \d+ caracteres \(máximo 400/);
+  assert.match(badRes.stderr, /AGENTS\.md tiene \d+ caracteres \(máximo 500/);
+  assert.match(badRes.stderr, /AGENTS\.md:3 tiene \d+ caracteres \(máximo 120 por línea/);
+});

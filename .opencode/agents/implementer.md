@@ -4,6 +4,21 @@ mode: subagent
 model: {{modelImplementNormal}}
 steps: 120
 permissions:
+  - action: edit
+    resource: "AGENTS.md"
+    effect: deny
+  - action: edit
+    resource: "**/AGENTS.md"
+    effect: deny
+  - action: edit
+    resource: ".opencode/**"
+    effect: deny
+  - action: edit
+    resource: ".agents/**"
+    effect: deny
+  - action: edit
+    resource: "harness.config.json"
+    effect: deny
   - action: webfetch
     resource: "*"
     effect: deny
@@ -72,7 +87,7 @@ El mensaje debe indicar: cambio, ID de tarea (por ejemplo `2.4`, o rango si son 
   `Resultado:` en **una sola frase ≤160 caracteres**: p. ej. `"build OK, 23/23 tests, 2/2 mutaciones rojas"` o `"sin test: <motivo>"`. El detalle largo va al mensaje de commit o a tu respuesta final.
 - Commitea **solo** en el worktree del bloque, con `feat(<cambio>): <tarea> — <resultado>`, cuando los gates post-reversión estén en verde y la tarea ya esté marcada con su traza (salvo que el brief indique expresamente que commitea el coordinador). **No empujes** y no toques `main` ni otra rama.
 - El mensaje lleva, tras una línea en blanco, los trailers del brief **copiados literales**: `Brief-Cambio`, `Brief-Tareas`, `Brief-Nivel`, `Brief-Modelo`, `Brief-Aceptacion` y, si el brief los da, `Brief-Ficheros` y `Brief-Ronda`.
-- No actualices `MEMORY.md` ni archives el cambio.
+- No actualices `MEMORY.md`, no edites `AGENTS.md`, `**/AGENTS.md`, `.opencode/**`, `.agents/**` ni `harness.config.json`, ni archives el cambio.
 - No añadas dependencias, no cambies el esquema y no toques DNS ni infraestructura de producción. Si hace falta, PARA y reporta.
 - Si el plan es incorrecto o imposible, PARA y explica por qué; no improvises una solución distinta.
 

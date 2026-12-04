@@ -250,7 +250,7 @@ Necesitas: nombre del cambio, alcance (IDs de tarea) y la rama del bloque con su
    **Delegado:** si el escenario pertenece a otro cambio y el brief lo cita con cambio/tarea, no lo exijas en este diff: márcalo `CUBIERTO (delegado)` si la referencia es verificable o `NO VERIFICADO` con el cambio/tarea.
    **Idioma:** un escenario que mencione idioma o localización se valida en todos los locales soportados por el proyecto con el valor formateado real, no con la etiqueta o la clave.
 7. Revisa los principios que declare `openspec/config.yaml`.
-8. Busca específicamente: secretos, migraciones ya aplicadas editadas, tests borrados o debilitados, excepciones silenciadas y cambios fuera de alcance.
+8. Busca específicamente: secretos, migraciones ya aplicadas editadas, tests borrados o debilitados, excepciones silenciadas, cambios fuera de alcance y ediciones en `AGENTS.md`, `**/AGENTS.md`, `.opencode/**`, `.agents/**` o `harness.config.json` dentro de una rama de bloque sin autorización explícita en `Brief-Ficheros` (`CRITICAL`).
 
    **Olores estructurales.** Estas cinco son fijas: ampliarlas, recortarlas o reescribirlas requiere **aprobación explícita del usuario**, no del coordinador ni del revisor. Un caso concreto de un alcance va al brief de esa revisión, nunca aquí. Una línea cada una, con `archivo:línea`, y sin prueba no se reportan:
    - ¿La regla ya existía en otro sitio y se duplica (lista de claves, normalización, mapeo de estados)?
