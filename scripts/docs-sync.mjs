@@ -16,6 +16,12 @@
 //                            [--nota "<texto>"] [--id <C1>]
 //                                        traza de comandos en
 //                                        openspec/changes/<cambio>/comandos.md
+//   node scripts/docs-sync.mjs --cierre [<cambio>] --comando "<texto>"
+//                            [--estado-registro <ejecutado|bloqueado|omitido>]
+//                            [--origen <usuario|propuesto>] [--autor "<texto>"]
+//                            [--nota "<texto>"] [--fetch]
+//                                        cierra comando en 1 llamada: registra,
+//                                        calcula --siguiente y anota pendiente
 //
 // Reglas:
 // - Todo .md bajo docs/ lleva frontmatter con `type` (excepto index.md y los
@@ -1219,31 +1225,34 @@ async function registerCommand({ change, id, command, estado, origin, autor, not
   console.log(`${path.relative(ROOT, file).split(path.sep).join("/")}: ${row.id} ${estado}`);
 }
 
-const REGISTRA_FLAGS = new Set([
+const COMMAND_CLI_FLAGS = new Set([
   "--registra",
+  "--cierre",
   "--comando",
   "--estado-registro",
   "--origen",
   "--autor",
   "--nota",
   "--id",
+  "--fetch",
 ]);
+
+function readCliFlagValue(argv, flag) {
+  const index = argv.indexOf(flag);
+  if (index === -1) return undefined;
+  const next = argv[index + 1];
+  if (next === undefined || COMMAND_CLI_FLAGS.has(next)) {
+    console.error(`falta el valor de ${flag}`);
+    process.exit(2);
+  }
+  return next;
+}
 
 const registraFlag = process.argv.indexOf("--registra");
 if (registraFlag !== -1) {
   const change = process.argv[registraFlag + 1];
-  const valueOf = (flag) => {
-    const index = process.argv.indexOf(flag);
-    if (index === -1) return undefined;
-    const next = process.argv[index + 1];
-    if (next === undefined || REGISTRA_FLAGS.has(next)) {
-      console.error(`falta el valor de ${flag}`);
-      process.exit(2);
-    }
-    return next;
-  };
-  const command = valueOf("--comando");
-  const estado = valueOf("--estado-registro");
+  const command = readCliFlagValue(process.argv, "--comando");
+  const estado = readCliFlagValue(process.argv, "--estado-registro");
   if (!change || !command || !estado) {
     console.error(
       "uso: node scripts/docs-sync.mjs --registra <cambio> --comando \"<texto>\" --estado-registro <pendiente|ejecutado|bloqueado|omitido> [--origen <usuario|propuesto>] [--autor \"<texto>\"] [--nota \"<texto>\"] [--id <C1>]",
@@ -1252,14 +1261,63 @@ if (registraFlag !== -1) {
   }
   await registerCommand({
     change,
-    id: valueOf("--id"),
+    id: readCliFlagValue(process.argv, "--id"),
     command,
     estado,
-    origin: valueOf("--origen"),
-    autor: valueOf("--autor"),
-    note: valueOf("--nota"),
+    origin: readCliFlagValue(process.argv, "--origen"),
+    autor: readCliFlagValue(process.argv, "--autor"),
+    note: readCliFlagValue(process.argv, "--nota"),
   });
   process.exit(0);
+}
+
+const cierreFlag = process.argv.indexOf("--cierre");
+if (cierreFlag !== -1) {
+  const nextToken = process.argv[cierreFlag + 1];
+  const change =
+    nextToken !== undefined && !COMMAND_CLI_FLAGS.has(nextToken) && !nextToken.startsWith("--")
+      ? nextToken
+      : undefined;
+  const command = readCliFlagValue(process.argv, "--comando");
+  const estado = readCliFlagValue(process.argv, "--estado-registro") ?? "ejecutado";
+  const origin = readCliFlagValue(process.argv, "--origen");
+  const autor = readCliFlagValue(process.argv, "--autor");
+  const note = readCliFlagValue(process.argv, "--nota");
+  if (!COMMAND_LOG_STATES.has(estado)) {
+    console.error(`estado inválido: ${estado} (usa ${[...COMMAND_LOG_STATES].join(", ")})`);
+    process.exit(2);
+  }
+  if (origin !== undefined && !COMMAND_LOG_ORIGINS.has(origin)) {
+    console.error(`origen inválido: ${origin} (usa ${[...COMMAND_LOG_ORIGINS].join(", ")})`);
+    process.exit(2);
+  }
+  if (change && !command) {
+    console.error(
+      "uso: node scripts/docs-sync.mjs --cierre [<cambio>] --comando \"<texto>\" [--estado-registro <ejecutado|bloqueado|omitido>] [--origen <usuario|propuesto>] [--autor \"<texto>\"] [--nota \"<texto>\"] [--fetch]",
+    );
+    process.exit(2);
+  }
+  if (change && command) {
+    await registerCommand({ change, command, estado, origin, autor, note });
+  }
+  fetchOriginIfRequested(process.argv.includes("--fetch"));
+  const { rows, command: nextCommand, reason } = await buildEstado(false);
+  if (nextCommand && nextCommand !== "—") {
+    const chosen = rows.find((row) => row.command === nextCommand) ?? null;
+    if (chosen) {
+      await registerCommand({
+        change: chosen.change,
+        command: nextCommand,
+        estado: "pendiente",
+        origin: "propuesto",
+        autor,
+        note: reason,
+      });
+    }
+  }
+  process.stdout.write(`SIGUIENTE: ${nextCommand}
+MOTIVO: ${reason}
+`, () => process.exit(0));
 }
 
 const estadoFlag = process.argv.indexOf("--estado");
@@ -1671,10 +1729,8 @@ async function syncAndValidateTasks() {
 
 const COMMAND_CLOSINGS = [
   "coordinar.md",
-  "cerrar-carril.md",
   "curar.md",
   "openspec-review.md",
-  "preparar-carril.md",
   "revisar.md",
 ];
 

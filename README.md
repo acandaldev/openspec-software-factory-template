@@ -76,8 +76,6 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija por cambio, secuencia de comandos del usuario y siguiente comando. Solo lectura. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
 | `/coordinar` | Bloque o tarea | Abre el carril (retirando el anterior si ya está mergeado), encadena las tareas listas o ejecuta una tarea suelta y para en las paradas. |
-| `/preparar-carril` | Opcional (mantenimiento) | Abre el worktree por separado con validación determinista y rollback (en el flujo normal lo hace `/coordinar`). |
-| `/cerrar-carril` | Opcional (mantenimiento) | Retira un carril mergeado por separado (en el flujo normal lo hace `/coordinar` al abrir el siguiente o `/curar`/archivo al final). |
 | `/curar` | Cierre de cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
 | `/openspec-review` | Antes de codificar (y si cambian los artefactos) | Revisa coherencia entre artefactos y deja en `tasks.md` los hallazgos con su disposición. |
 | `/opsx-verify`, `/opsx-sync`, `/opsx-archive` | Cierre | `/opsx-verify` es opcional y advisory; `/opsx-sync` y `/opsx-archive` cierran el cambio. |
@@ -99,9 +97,9 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 
 - `AGENTS.md` con placeholders: contrato de proyecto, comandos, ramas, triaje y memoria.
 - Tres subagentes de OpenCode: `implementer`, `reviewer` y `openspec-reviewer`.
-- Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/preparar-carril`, `/cerrar-carril`, `/curar`, `/openspec-review` y `/estado`.
-- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md`, valida límites duros de tamaño/longitud de línea en `AGENTS.md` y `MEMORY.md`, y calcula `--plan` (incluyendo capa `test:` y bloques) y `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
-- `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque, y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
+- Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/curar`, `/openspec-review` y `/estado`.
+- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md`, valida límites duros de tamaño/longitud de línea en `AGENTS.md` y `MEMORY.md`, y calcula `--plan` (incluyendo capa `test:` y bloques), `--estado`/`--siguiente` y `--cierre` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
+- `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque (invocado por `/coordinar`, `/curar` y disponible también en CLI para mantenimiento manual), y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
 - `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.
 - `template.json`: manifiesto legible por máquina (versión, harness, repositorio, sitio, comandos y agentes). El sitio lo copia y comprueba que no diverge.

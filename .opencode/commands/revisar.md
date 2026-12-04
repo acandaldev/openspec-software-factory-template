@@ -27,8 +27,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
    - **Diff**: `git diff --stat {{mainBranch}}..feat/<cambio>-<bloque>` (solo el stat).
    - **Desviaciones**: las declaradas por `implementer`; si no hay, «ninguna».
    - **Entorno y Modelo**: el modelo explícito de la tabla, para que lo incluya junto con el coste/tokens en la cabecera del informe (`Agente: ... | Coste: ...`).
-   - **No repitas en el brief** los criterios de la tarea ni el contenido de la spec: `reviewer` los lee de `tasks.md` y de `specs/` en la copia. El brief no se ablanda ni crece entre rondas: mismos criterios, más los hallazgos.
-   - Pide explícitamente la **matriz escenario → evidencia** de todo el alcance. Un informe sin ella, o con un escenario sin evidencia, no es válido para `APROBADO`. Si el alcance añade un registro en el contenedor DI/IoC, el brief exige el test que resuelva el consumidor desde el contenedor real de la aplicación, no desde un arnés que registre a mano.
+   - **No repitas en el brief** los criterios de la tarea ni la spec (el protocolo de revisión y mutaciones vive en `.opencode/agents/reviewer.md`): `reviewer` los lee en la copia y el brief no se ablanda entre rondas. Pide explícitamente la **matriz escenario → evidencia** completa; sin ella, o con un escenario `NO CUBIERTO`/`NO VERIFICADO` sin aplazamiento, no es válido para `APROBADO`.
 5. **Verifica el modelo del informe antes de aceptarlo**:
    - La línea `Agente: ...` del informe debe coincidir con el modelo que exige la matriz para el nivel del alcance. Si no coincide, la revisión **no es válida**: relánzala con el modelo correcto y no registres la fila.
 6. **Salida y registro automático**:
@@ -51,9 +50,6 @@ Sigue la política de `AGENTS.md` (§ Ramas y PR). El commit de la revisión va 
 
 ## Cierre
 
-1. Registra el cierre en `openspec/changes/<cambio>/comandos.md`:
-   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> [--autor "<nombre>"] --nota "<veredicto y ronda>"`
-   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin veredicto. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques.
-2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
+Ejecuta en una sola llamada `node scripts/docs-sync.mjs --cierre [<cambio>] --comando "revisar <argumentos>" --estado-registro ejecutado [--autor "<nombre>"] --nota "<veredicto y ronda>"` (omite `<cambio>` solo en urgencias `fix/<tema>` sin cambio; usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin veredicto) y muestra `SIGUIENTE` y `MOTIVO` tal cual, sin ejecutar la recomendación.
 
 <!-- cierre:siguiente -->

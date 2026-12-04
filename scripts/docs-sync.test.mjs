@@ -793,15 +793,14 @@ test("--siguiente recomienda /curar con una tanda pendiente y /opsx-propose sin 
 test("los comandos del harness declaran el cierre con --siguiente", async () => {
   const root = path.resolve(HERE, "..");
   for (const name of [
-    "cerrar-carril.md",
     "coordinar.md",
     "curar.md",
     "openspec-review.md",
-    "preparar-carril.md",
     "revisar.md",
   ]) {
     const text = await readFile(path.join(root, ".opencode", "commands", name), "utf8");
     assert.match(text, /<!-- cierre:siguiente -->/, `${name} no declara el cierre`);
+    assert.match(text, /--cierre/, `${name} no usa --cierre en una sola llamada`);
   }
 });
 
@@ -1525,4 +1524,62 @@ test("--plan parsea capa test:, avisa si falta en pendientes, ignora 'sin test:'
   assert.equal(badRes.status, 1, "debe fallar ante capas test inválidas");
   assert.match(badRes.stderr, /tarea 1\.1: etiqueta test inválida "manual"/);
   assert.match(badRes.stderr, /tarea 1\.2: etiqueta test inválida "unit\+none"/);
+});
+
+test("--cierre registra ejecución, calcula --siguiente y anota propuesta pendiente en una llamada", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  const logPath = path.join(root, "openspec", "changes", "nuevo", "comandos.md");
+
+  // Propuesta previa que coincidirá con el comando ejecutado.
+  assert.equal(
+    runRegistra(root, [
+      "--comando", "openspec-review nuevo",
+      "--estado-registro", "pendiente",
+      "--origen", "propuesto",
+      "--nota", "revisar artefactos",
+    ]).status,
+    0,
+  );
+
+  const cierre = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--cierre", "nuevo",
+      "--comando", "openspec-review nuevo",
+      "--autor", "Test",
+      "--nota", "artefactos APROBADO",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.match(
+    cierre.stdout,
+    /SIGUIENTE: \/coordinar nuevo 1\nMOTIVO: siguiente tarea lista del bloque 1 \(abrirá el carril\)\n$/,
+  );
+
+  const log = await readFile(logPath, "utf8");
+  assert.match(
+    log,
+    /^\| C1 \| .* \| \/openspec-review nuevo \| ejecutado \| propuesto \| Test \| artefactos APROBADO \|$/m,
+  );
+  assert.match(
+    log,
+    /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \| siguiente tarea lista del bloque 1 \(abrirá el carril\) \|$/m,
+  );
+
+  // Sin <cambio> (ej. /curar --semana), calcula SIGUIENTE sin fallar por falta de directorio.
+  const withoutChange = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--cierre",
+      "--comando", "curar --semana",
+      "--autor", "Test",
+      "--nota", "sin hallazgos",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(withoutChange.status, 0, withoutChange.stderr);
+  assert.match(withoutChange.stdout, /SIGUIENTE: \/coordinar nuevo 1\nMOTIVO:/);
 });

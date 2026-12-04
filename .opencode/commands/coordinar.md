@@ -52,9 +52,6 @@ Pasa siempre estas claves exactas (el implementer las copia literales como trail
 
 ## Cierre
 
-1. Registra el cierre en `openspec/changes/<cambio>/comandos.md` (si el comando tiene cambio):
-   `node scripts/docs-sync.mjs --registra <cambio> --comando "<comando y argumentos, sin la barra inicial>" --estado-registro ejecutado --origen <usuario|propuesto> [--autor "<nombre>"] [--nota "<resultado en una línea>"]`
-   Usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin completar. Si el comando llegó desde una recomendación de `--siguiente`, la fila `pendiente` ya existe y esta llamada la actualiza; no la dupliques. El autor se toma de `git config user.name` si no se pasa.
-2. Ejecuta `node scripts/docs-sync.mjs --siguiente`, registra su `SIGUIENTE` como `pendiente` con `--origen propuesto --nota "<MOTIVO>"` (si es `—`, no registres nada) y muestra la salida tal cual. No ejecutes el comando recomendado.
+Ejecuta en una sola llamada `node scripts/docs-sync.mjs --cierre <cambio> --comando "coordinar <argumentos>" --estado-registro ejecutado [--autor "<nombre>"] [--nota "<resultado en una línea>"]` (usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin completar) y muestra al final `SIGUIENTE` y `MOTIVO` tal cual, sin ejecutar la recomendación. `--cierre` actualiza la fila `pendiente` si existía, registra el siguiente propuesto y respeta `git config user.name` si se omite `--autor`.
 
 <!-- cierre:siguiente -->
