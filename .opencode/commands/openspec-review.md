@@ -12,7 +12,7 @@ Es la **puerta de entrada** del cambio. No la repitas al cerrar si los artefacto
 
 Pásale al subagente:
 - La ruta del repositorio y el nombre exacto del cambio.
-- La instrucción de leer `proposal.md`, `specs/**/spec.md`, `design.md` y `tasks.md`, y ejecutar `node scripts/docs-sync.mjs --plan <cambio>` para auditar también la coherencia, tamaño y dependencias de los bloques (`> Entrega: … · Dominios: …`, rama principal desplegable por bloque, sin dependencias invertidas ni exceso de tareas sin justificar).
+- La instrucción de leer `proposal.md`, `specs/**/spec.md`, `design.md` y `tasks.md`, y ejecutar `node scripts/docs-sync.mjs --plan <cambio>` para auditar también la coherencia, tamaño, dependencias de los bloques (`> Entrega: … · Dominios: …`, rama principal desplegable por bloque, sin dependencias invertidas ni exceso de tareas sin justificar) y que la capa `(test: unit|integration|e2e|none)` de cada tarea encaje con el riesgo del escenario.
 - Que construya la **matriz escenario → tarea** de todos los escenarios del cambio. Un escenario sin tarea ni cobertura delegada citada (cambio, tarea y dueño) es `CRITICAL` salvo `Fuera del MVP` con motivo y dueño; una cobertura delegada citada es `CUBIERTO (delegado)` y una tarea que solo cubre una parte del escenario es `WARNING`. El `SHALL`/`MUST` manda: si exige entregar, enviar o notificar y ningún escenario lo refleja, es `CRITICAL`, y una tarea que solo encola no lo cubre aunque el escenario solo diga «se encola».
 - Que devuelva el informe con la línea `Agente: <Entorno>/<Modelo> | Coste: <$X.XXX o ~Nk tok> | Fecha: <YYYY-MM-DD HH:mm>`, veredicto, matriz escenario → tarea, hallazgos por severidad (CRITICAL/WARNING/SUGGESTION) con fichero y línea, y recomendación por hallazgo.
 

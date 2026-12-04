@@ -30,6 +30,7 @@ Pasa siempre estas claves exactas (el implementer las copia literales como trail
 
 - `Brief-Cambio`: `<cambio>` · **Worktree**: `paralelo/<cambio>-<bloque>` (ruta absoluta); trabaja y commitea ahí, nunca en el árbol principal.
 - `Brief-Tareas`: `<id>` o la lista del lote · `Brief-Nivel`: `[FAST]` | `NORMAL` | `[HARD]` (si es `[HARD]`, exige verificar atomicidad transaccional, concurrencia, idempotencia y casos borde).
+- `Brief-Test`: capa de verificación fijada en `tasks.md` (`unit`, `integration`, `e2e`, `none` o combinación con `+`), si la tarea la declara.
 - `Brief-Modelo`: el modelo explícito de la tabla de `AGENTS.md` · **Entorno y Modelo (traza)**: `<Entorno> / <Modelo (variante)>`, con la variante obligatoria.
 - `Brief-Aceptacion`: criterio de aceptación en una línea, observable y verificable.
 - `Brief-Ficheros`: las rutas que el alcance debe tocar, y solo esas. Si toca un contrato, incluye también los tests y fixtures que construyen el tipo afectado.

@@ -124,6 +124,24 @@ const TASK_LINE_RE = /^- \[( |x|X)\]\s+([0-9]+(?:\.[0-9]+)*[a-z]?)(?:\s+(.*))?$/
 const BLOCK_RE = /^##\s+(\d+)\.\s*(.+)$/;
 const TASK_DEP_RE = /\bdep:\s*([0-9A-Za-z.\s,;]+)/i;
 const TASK_LEVEL_RE = /\[(HARD|FAST)\]/;
+const TASK_TEST_RE = /(?<!\bsin\s)(?:\(\s*test:\s*([^)]+?)\s*\)|\btest:\s*([a-z0-9_+,-]+))/i;
+const VALID_TEST_LAYERS = new Set(["unit", "integration", "e2e", "none"]);
+
+function parseTaskTestLayers(head) {
+  const m = TASK_TEST_RE.exec(head);
+  if (!m) return { layers: null, invalid: null };
+  const raw = (m[1] ?? m[2] ?? "").trim();
+  const parts = raw
+    .split("+")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return { layers: null, invalid: raw || "(vacío)" };
+  const unique = [...new Set(parts)];
+  const hasInvalid = unique.some((p) => !VALID_TEST_LAYERS.has(p));
+  const mixesNone = unique.includes("none") && unique.length > 1;
+  if (hasInvalid || mixesNone) return { layers: null, invalid: raw };
+  return { layers: unique, invalid: null };
+}
 
 function parseBlockMetadataLine(rawLine, block) {
   const content = rawLine.trim().replace(/^>\s*/, "");
@@ -168,6 +186,14 @@ function buildBlockWarnings(blocks, tasks) {
         );
       }
     }
+    const missingTest = tasks
+      .filter((t) => t.bloque === blk.numero && t.estado === "pendiente" && !t.test && !t.testInvalido)
+      .map((t) => t.id);
+    if (missingTest.length > 0) {
+      warnings.push(
+        `bloque ${blk.numero}: tareas pendientes sin capa (test: unit|integration|e2e|none): ${missingTest.join(", ")}`,
+      );
+    }
   }
   return warnings;
 }
@@ -202,23 +228,28 @@ function parseTaskPlan(text, change) {
     const m = TASK_LINE_RE.exec(rawLine);
     if (!m) continue;
     const [, mark, id, rest = ""] = m;
-    const explicit = (TASK_DEP_RE.exec(rest)?.[1] ?? "")
+    const head = rest.split("— [Agente:")[0];
+    const explicit = (TASK_DEP_RE.exec(head)?.[1] ?? "")
       .split(/[\s,;]+/)
       .map((s) => s.trim())
       .filter((s) => /^[0-9]+(\.[0-9]+)*[a-z]?$/.test(s));
-    const body = rest
-      .split("— [Agente:")[0]
+    const parsedTest = parseTaskTestLayers(head);
+    const body = head
       .replace(TASK_DEP_RE, "")
+      .replace(TASK_TEST_RE, "")
       .replace(/\s+/g, " ")
       .trim();
-    tasks.push({
+    const task = {
       id,
       bloque: block ? block.numero : null,
-      nivel: TASK_LEVEL_RE.exec(rest)?.[1] ?? "NORMAL",
+      nivel: TASK_LEVEL_RE.exec(head)?.[1] ?? "NORMAL",
+      test: parsedTest.layers,
       estado: mark.trim() === "" ? "pendiente" : "hecha",
       deps: explicit,
       texto: body.slice(0, 160),
-    });
+    };
+    if (parsedTest.invalid !== null) task.testInvalido = parsedTest.invalid;
+    tasks.push(task);
   }
   // Dependencia implícita: dentro de un bloque, la tarea anterior.
   for (let i = 1; i < tasks.length; i += 1) {
@@ -246,7 +277,7 @@ function parseTaskPlan(text, change) {
   }
   const siguientes = tasks
     .filter((t) => t.estado === "pendiente" && t.deps.every((d) => byId.get(d)?.estado === "hecha"))
-    .map((t) => ({ id: t.id, bloque: t.bloque, nivel: t.nivel }));
+    .map((t) => ({ id: t.id, bloque: t.bloque, nivel: t.nivel, test: t.test }));
   const avisos = buildBlockWarnings(blocks, tasks);
   return {
     cambio: change,
@@ -276,6 +307,11 @@ function planProblems(plan) {
     if (ids.has(t.id)) problems.push(`id repetido: ${t.id}`);
     ids.add(t.id);
     if (t.bloque === null) problems.push(`tarea fuera de un bloque "## N.": ${t.id}`);
+    if (t.testInvalido) {
+      problems.push(
+        `tarea ${t.id}: etiqueta test inválida "${t.testInvalido}" (usa unit, integration, e2e o none; combinables con +, sin mezclar none)`,
+      );
+    }
   }
   const byId = new Map(plan.tareas.map((t) => [t.id, t]));
   for (const t of plan.tareas) {

@@ -42,7 +42,7 @@ Cuando se te indique un cambio:
    - ¿Cada capacidad del proposal tiene su delta spec y viceversa?
    - ¿Cada requisito tiene al menos un escenario verificable y usa SHALL/MUST?
    - ¿El design cubre y no contradice los requisitos? ¿Hay decisiones sin reflejo en tareas?
-   - ¿Cada tarea tiene verificación y está en el grupo correcto?
+   - ¿Cada tarea declara su capa de verificación `(test: unit|integration|e2e|none)` (combinables con `+`) y encaja con el riesgo del escenario? Omitir `test:` en una tarea de código es `WARNING`; asignar `test: unit` donde el escenario exige persistencia, contenedor DI, HTTP o entrega real (`integration`) o interacción/layout de UI (`e2e`) es `CRITICAL`.
    - ¿Cada bloque (`## N.`) declara `> Entrega: … · Dominios: …`, agrupa un único resultado coherente y deja la rama principal verde y desplegable al integrarse solo? Si `docs-sync --plan` falla (ciclo, bloque vacío/repetido o dependencia invertida hacia un bloque posterior) o si un bloque deja contratos/migraciones rotos en la rama principal al mergearse solo, es `CRITICAL`. Si falta `Entrega`/`Dominios`, mezcla dos flujos independientes, entierra más de una migración sin motivo o dispara avisos de tamaño (>8 tareas totales, >6 `NORMAL`/`[FAST]` acumuladas o micro-bloque de 1 `[FAST]`) sin justificación de barrido homogéneo en `Entrega`, es `WARNING`.
    - ¿Hay duplicación o contradicción con `openspec/config.yaml` y con otros cambios activos?
 4. Construye la matriz **escenario → tarea** con todos los escenarios de los `specs/**/spec.md` del cambio, no solo los requisitos. Para cada escenario:

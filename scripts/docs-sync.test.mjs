@@ -1479,3 +1479,50 @@ test("--check falla ante AGENTS.md o MEMORY.md inflados y ante líneas apelotona
   assert.match(badRes.stderr, /AGENTS\.md tiene \d+ caracteres \(máximo 500/);
   assert.match(badRes.stderr, /AGENTS\.md:3 tiene \d+ caracteres \(máximo 120 por línea/);
 });
+
+test("--plan parsea capa test:, avisa si falta en pendientes, ignora 'sin test:' y falla con valores inválidos", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  const validTasks = [
+    "# Tareas",
+    "",
+    "## 1. Pagos y UI",
+    "> Entrega: cobro idempotente y botón · Dominios: api, ui",
+    "",
+    "- [x] 1.1 Documentar flujo (test: none) — [Agente: Test/Modelo (high) | Coste: ~1k tok] — Resultado: sin test: documentación",
+    "- [ ] 1.2 [HARD] Webhook de pago (test: unit+integration)",
+    "- [ ] 1.3 Botón en cuenta (test: e2e) dep: 1.2",
+    "- [ ] 1.4 Regla sin etiqueta",
+    "",
+  ].join("\n");
+  await writeFile(project.tasks, validTasks, "utf8");
+
+  const okRes = runPlan(project.root);
+  assert.equal(okRes.status, 0, okRes.stderr);
+  const plan = JSON.parse(okRes.stdout);
+  assert.deepEqual(plan.tareas[0].test, ["none"]);
+  assert.deepEqual(plan.tareas[1].test, ["unit", "integration"]);
+  assert.deepEqual(plan.tareas[2].test, ["e2e"]);
+  assert.equal(plan.tareas[3].test, null);
+  assert.deepEqual(plan.siguientes[0].test, ["unit", "integration"]);
+  assert.ok(
+    plan.avisos.some((w) => w.includes("bloque 1: tareas pendientes sin capa") && w.includes("1.4")),
+    `faltó aviso por 1.4 sin test:: ${JSON.stringify(plan.avisos)}`,
+  );
+
+  // Valor fuera de vocabulario y mezcla de none deben fallar en --plan.
+  const invalidTasks = [
+    "# Tareas",
+    "",
+    "## 1. Inválido",
+    "> Entrega: prueba · Dominios: api",
+    "",
+    "- [ ] 1.1 Algo (test: manual)",
+    "- [ ] 1.2 Otro (test: unit+none)",
+    "",
+  ].join("\n");
+  await writeFile(project.tasks, invalidTasks, "utf8");
+  const badRes = runPlan(project.root);
+  assert.equal(badRes.status, 1, "debe fallar ante capas test inválidas");
+  assert.match(badRes.stderr, /tarea 1\.1: etiqueta test inválida "manual"/);
+  assert.match(badRes.stderr, /tarea 1\.2: etiqueta test inválida "unit\+none"/);
+});

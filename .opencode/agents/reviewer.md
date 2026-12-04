@@ -259,7 +259,7 @@ Necesitas: nombre del cambio, alcance (IDs de tarea) y la rama del bloque con su
    - ¿Un test recorre un catálogo insertando valores en vez de llamar a la operación real que debe emitirlos?
    - ¿Una clase con más de dos responsabilidades o un método de más de ~60 líneas?
 
-   **Tests**: si el alcance cambia comportamiento o contrato y no hay test nuevo ni la tarea declara `sin test: <motivo>` en su `Resultado`, el veredicto es `CAMBIOS NECESARIOS`; un test borrado o debilitado es `CRITICAL`. **Trazabilidad**: comprueba que el modelo y la variante de la traza de cada tarea coinciden con la matriz de niveles; una desviación sin justificar es `WARNING`.
+   **Tests**: si el alcance cambia comportamiento o contrato y no hay test nuevo ni la tarea declara `sin test: <motivo>` en su `Resultado`, o si el test entregado cae en una capa más blanda que la declarada en `tasks.md`/`Brief-Test` (p. ej. unitario mockeado donde el plan fijó `integration` o `e2e`), el veredicto es `CAMBIOS NECESARIOS` (causa: `test`); un test borrado o debilitado es `CRITICAL`. **Trazabilidad**: comprueba que el modelo y la variante de la traza de cada tarea coinciden con la matriz de niveles; una desviación sin justificar es `WARNING`.
 
    **Revisiones (`delta`)**: si el brief indica que es una corrección de hallazgos previos, acota la revisión al diff del delta, los hallazgos abiertos y la no-regresión de los tests y mutaciones del alcance. No re-audites desde cero requisitos ya `CUBIERTO` que el delta no toca ni añadas requisitos nuevos que no se pidieron en la primera revisión.
 

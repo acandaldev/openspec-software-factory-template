@@ -43,6 +43,7 @@ El coordinador verifica la línea `Agente:` del informe contra esta tabla; si no
 ### Tamaño de tarea y de bloque
 
 - **Tarea:** pártela **antes de empezar** si cumple ≥2 de: >3 ficheros de producción, mezcla 2 flujos independientes, cruza >1 sistema externo o >5 escenarios verificables por separado. Cada subtarea deja un flujo observable (≤3 ficheros de producción, ≤1 de test, su commit) con dependencias en `tasks.md`. `[HARD]` cambia modelo y revisión, no el tamaño.
+- **Capa de prueba:** cada tarea declara `(test: unit|integration|e2e|none)` (combinables con `+`, sin mezclar `none`); `--plan` valida el vocabulario y avisa si falta, `openspec-reviewer` audita que encaje con el riesgo del escenario y `reviewer` rechaza pruebas más blandas que la acordada.
 - **Bloque (`## N.`):** agrupa un mismo resultado entregable que deja `{{mainBranch}}` verde y desplegable; declara `> Entrega: <resultado> · Dominios: <áreas>`. Orientación: **2–6 tareas** (aviso en `--plan` si supera 8 totales o 6 `NORMAL`/`[FAST]`) y ≤1 migración. Reordenar o partir bloques con carril abierto exige cerrar/mergear antes y actualizar `tasks.md` en `{{mainBranch}}`.
 
 ## Ramas y PR

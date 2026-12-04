@@ -100,7 +100,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 - `AGENTS.md` con placeholders: contrato de proyecto, comandos, ramas, triaje y memoria.
 - Tres subagentes de OpenCode: `implementer`, `reviewer` y `openspec-reviewer`.
 - Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/preparar-carril`, `/cerrar-carril`, `/curar`, `/openspec-review` y `/estado`.
-- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md` y calcula `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
+- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md`, valida límites duros de tamaño/longitud de línea en `AGENTS.md` y `MEMORY.md`, y calcula `--plan` (incluyendo capa `test:` y bloques) y `--estado`/`--siguiente` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
 - `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque, y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
 - `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.
@@ -148,15 +148,16 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 | `openspec/specs/` | Especificaciones vivas. |
 | `MEMORY.md` | Estado operativo, no registro histórico. |
 
-## Niveles y modelos
+## Niveles, pruebas y modelos
 
-La etiqueta de `tasks.md` decide el modelo de la sesión hija y el tamaño del lote:
+La etiqueta de `tasks.md` decide el modelo de la sesión hija, el tamaño del lote y la capa de verificación antes de codificar:
 
 - `[HARD]`: una tarea por ejecución y revisión por tarea.
 - NORMAL: lotes de tareas del mismo bloque; revisión al cerrar el bloque.
 - `[FAST]`: lotes mayores del mismo grupo; revisión al cerrar el bloque.
+- `(test: unit|integration|e2e|none)` (combinables con `+`, p. ej. `test: unit+integration`): fija en el plan la capa de prueba esperada para la tarea; `docs-sync --plan` valida el vocabulario y avisa si falta, `openspec-reviewer` audita que encaje con el riesgo del escenario y `reviewer` rechaza pruebas más blandas que la acordada.
 
-La tabla canónica, con modelos y umbrales exactos, vive en `AGENTS.md` § Comandos («Modelo por nivel»). El coordinador pasa el modelo explícito y verifica la línea `Agente:` del informe de revisión contra `AGENTS.md`. Si no coincide, la revisión no es válida.
+La tabla canónica, con modelos y umbrales exactos, vive en `AGENTS.md` § Comandos («Modelo por nivel»). El coordinador pasa el modelo explícito y verifica la línea `Agente:` del informe de revisión contra `AGENTS.md`. Si no coincide, la revisión no es válida. `implementer` tiene bloqueada la edición de contratos (`AGENTS.md`, `.opencode/**`, `harness.config.json`) y `opencode.jsonc` exige confirmación interactiva (`ask`) al coordinador.
 
 ## Secretos y datos
 
