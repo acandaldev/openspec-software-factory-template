@@ -81,6 +81,7 @@ Cuando aparece algo fuera del plan (hallazgo, alerta, bug o petición), clasifí
 
 - Siempre: abrir specs y docs por la sección que toque, empezar `git diff` por `--stat` o ruta y pasar los gates del lado tocado antes de cerrar.
 - Pregunta antes: cambios de esquema, DNS, archivos nuevos o cualquier edición en `AGENTS.md`, `**/AGENTS.md`, `.opencode/**`, `.agents/**` o `harness.config.json`. En `/opsx-propose`, si `design.md` exige una decisión estructural no fijada por el repo (concurrencia, persistencia, colas, dependencias nuevas o fronteras entre módulos), presenta 2–3 opciones con trade-offs y espera elección.
+- Clarificación funcional en `/opsx-propose`: antes de escribir `specs/` y `tasks.md`, barre 5 ejes (exclusiones, bordes/permisos, idempotencia/concurrencia, fallos externos y ciclo de vida/borrado); si hay ambigüedad con impacto real, haz como máximo 5 preguntas cerradas (2–4 opciones) y cierra las respuestas en `specs/`.
 - Nunca: tocar producción sin rollback, editar migraciones ya aplicadas, guardar secretos, ni implementar/revisar una tarea en la sesión principal (`/coordinar` y `/revisar` son obligatorios; cualquier otro subagente exige petición explícita en ese turno). Un «para» detiene toda ejecución.
 - Subagentes: nunca dos sesiones simultáneas sobre la misma tarea o rama; sin brief cerrado no se lanza; si el `implementer` de la tarea sigue vivo, el delta va por continuación para reutilizar caché; un subagente no aprueba permisos.
 
