@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -315,6 +315,71 @@ test("open cierra automáticamente el carril anterior mergeado y limpio al abrir
   assert.equal(git(root, ["branch", "--list", "feat/demo-1"]).stdout.trim(), "");
   assert.equal(fs.existsSync(nextLane), true);
 });
+
+// Windows mantiene el handle del directorio de trabajo de un proceso vivo: un
+// watcher rezagado (o el daemon de CodeGraph, que deja `.codegraph`) impide
+// borrar la carpeta del carril ya mergeado. El flujo debe avisar y abrir el
+// siguiente carril; en Linux el escenario no aplica (rmdir funciona con procesos
+// vivos) y el test se omite.
+test(
+  "open continúa si la carpeta huérfana del carril mergeado solo tiene .codegraph bloqueado",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const tasks = [
+      "# Tareas",
+      "",
+      "## 1. A",
+      "",
+      "- [x] 1.1 Hecha",
+      "",
+      "## 2. B",
+      "",
+      "- [ ] 2.1 Pendiente",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-12-02 12:00 |",
+      "",
+    ].join("\n");
+    const { root } = await setupLaneFixture(t, { tasks });
+    const previousLane = path.join(root, "paralelo", "demo-1");
+    const nextLane = path.join(root, "paralelo", "demo-2");
+    assert.equal(git(root, ["branch", "feat/demo-1"]).status, 0);
+    await mkdir(path.join(previousLane, ".codegraph"), { recursive: true });
+    await writeFile(path.join(previousLane, ".codegraph", "daemon.pid"), "999999\n", "utf8");
+
+    const holder = spawn(
+      process.execPath,
+      ["-e", "process.stdout.write('ready');setTimeout(() => {}, 60000)"],
+      { cwd: previousLane, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const stopHolder = () =>
+      new Promise((resolve) => {
+        if (holder.exitCode !== null || holder.signalCode !== null) return resolve();
+        holder.once("exit", resolve);
+        holder.kill();
+      });
+    t.after(() => {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill();
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        holder.stdout.once("data", resolve);
+        holder.once("error", reject);
+      });
+
+      const opened = runScript(["open", "demo", "2", "--root", root, "--no-fetch", "--no-codegraph"]);
+      assert.equal(opened.status, 0, opened.stderr);
+      assert.match(opened.stdout, /WARN no se pudo borrar/);
+      assert.match(opened.stdout, /OPEN feat\/demo-2/);
+      assert.equal(fs.existsSync(nextLane), true);
+    } finally {
+      await stopHolder();
+    }
+  },
+);
 
 test("open rechaza abrir el bloque siguiente si el carril anterior mergeado está sucio", async (t) => {
   const tasks = [

@@ -258,6 +258,10 @@ function findRemainingFiles(dir, relBase = "") {
   const files = [];
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
+    // `.codegraph` es caché de herramienta, no trabajo del carril: un daemon
+    // vivo puede mantenerla bloqueada y no debe impedir retirar un carril ya
+    // mergeado (la carpeta se reintenta en el próximo open/close).
+    if (!relBase && entry.name === ".codegraph") continue;
     const full = path.join(dir, entry.name);
     const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
     const st = lstatOrNull(full);
@@ -269,6 +273,25 @@ function findRemainingFiles(dir, relBase = "") {
     }
   }
   return files;
+}
+
+// Windows: un watcher vivo (CodeGraph, editor, servidor) puede mantener el handle
+// de una carpeta de carril ya mergeada aunque esté vacía. Se tolera solo un error
+// de bloqueo y solo si no queda ningún fichero real dentro; el resto de fallos
+// (permisos, ficheros sin registrar, enlaces) siguen abortando.
+const LOCK_ERROR_CODES = /^(EBUSY|EPERM|EACCES|ENOTEMPTY)$/;
+const LOCK_ERROR_HINTS = /device or resource busy|resource busy or locked|invalid argument/i;
+
+function canIgnoreLockedEmptyDir(wtPath, error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  const message = String(error?.message ?? error ?? "");
+  if (!LOCK_ERROR_CODES.test(code) && !LOCK_ERROR_HINTS.test(message)) return false;
+  if (!fs.existsSync(wtPath)) return true;
+  try {
+    return findRemainingFiles(wtPath).length === 0;
+  } catch {
+    return false;
+  }
 }
 
 function git(cwd, args) {
@@ -687,7 +710,16 @@ function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) 
     }
 
     if (registeredWtPath) {
-      gitMust(root, ["worktree", "remove", registeredWtPath], "git worktree remove");
+      try {
+        gitMust(root, ["worktree", "remove", registeredWtPath], "git worktree remove");
+      } catch (error) {
+        // Windows: un watcher vivo puede impedir borrar la carpeta aunque el
+        // worktree ya esté desregistrado y no quede nada propio dentro. No
+        // bloquea el carril siguiente: se avisa y se reintenta en el próximo
+        // open/close (la carpeta huérfana sigue en `paralelo/` hasta entonces).
+        if (!canIgnoreLockedEmptyDir(wtPath, error)) throw error;
+        console.log(`WARN no se pudo borrar ${wtPath} (carpeta vacía bloqueada); se reintentará en el próximo open/close`);
+      }
     } else {
       const remainingFiles = findRemainingFiles(wtPath);
       if (remainingFiles.length > 0) {
@@ -695,7 +727,12 @@ function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) 
           `El directorio huérfano ${wtPath} contiene ficheros sin registrar (${remainingFiles.slice(0, 5).join(", ")}); revísalo manualmente.`,
         );
       }
-      fs.rmSync(wtPath, { recursive: true, force: true });
+      try {
+        fs.rmSync(wtPath, { recursive: true, force: true });
+      } catch (error) {
+        if (!canIgnoreLockedEmptyDir(wtPath, error)) throw error;
+        console.log(`WARN no se pudo borrar ${wtPath} (carpeta vacía bloqueada); se reintentará en el próximo open/close`);
+      }
     }
   }
 

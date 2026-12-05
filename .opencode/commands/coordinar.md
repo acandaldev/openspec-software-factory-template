@@ -22,6 +22,7 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque|tarea>`; ejemplos: `notas 1`, `notas
    - **Tarea suelta**: una sola invocación, sin lote y sin encadenar el resto del bloque; al terminar, para y deja la revisión a `/revisar`. Si esa tarea completa la última pendiente del bloque, tras su revisión aplican las reglas de cierre de bloque del paso 7 (suite completa, `docs-sync --check`, push y PR).
    - El brief no endurece el protocolo: las mutaciones y pasadas verdes las fija `implementer.md` según el nivel; si hace falta más evidencia, sube el nivel de la tarea, no la cifra.
    - Si la tarea cumple dos o más criterios de `AGENTS.md` § Tamaño de una tarea, pártela antes de lanzarla.
+   - Si la tarea incluye una verificación manual en un entorno desplegado (pre o producción), el brief pide solo los gates locales y deja la verificación externa como tarea aparte (`[ ]`, `test: none`, dueño coordinador/usuario); el `implementer` no la marca.
    - **Control tras la ejecución**: si `implementer` devuelve bloqueo, fallo sin resolver, nueva dependencia o incoherencia del plan, detén la secuencia y muéstralo. Si agota pasos sin marcar `tasks.md`, **no marques a ciegas**: ejecuta los gates y, solo si pasan en verde, marca la tarea indicando que el cierre lo hizo el coordinador. Si tu entorno expone el coste exacto y difiere del anotado en `tasks.md`, actualiza `Coste:`. Si la tarea crea o edita `docs/`, recuerda que lleva frontmatter `type:` (y `stale_after` si envejece).
 
 ## Brief a implementer

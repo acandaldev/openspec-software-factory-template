@@ -15,7 +15,7 @@ Argumentos: `$ARGUMENTS`
 - La cadencia la fija `AGENTS.md` § Comandos; este comando no la redefine.
 - Si es `--semana`, usa `git log --since="7 days ago"` y revisa `MEMORY.md` § Pendiente; si no hay traza, para.
 - Sin argumentos, lee la línea `**Curación**` de `MEMORY.md` § Pendiente y trabaja con la evidencia de la tanda anterior; no rebarre la semana.
-- Si es `<cambio>`, lee solo `openspec/changes/<cambio>/tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero. Usa el rango de commits del cambio; si está en un worktree, usa su ruta. Si el cambio ya tiene todas las tareas hechas y sus bloques están mergeados, antes de dejarlo listo para archivar retira cualquier carril mergeado abierto ejecutando desde la raíz `node scripts/worktree-deps.mjs close "<cambio>"` (idempotente; no toca ramas sin mergear).
+- Si es `<cambio>`, lee solo su `tasks.md` (líneas de tarea y `## Revisiones`), no el cambio entero: primero `openspec/changes/<cambio>/tasks.md`; si no existe, `openspec/changes/archive/*-<cambio>/tasks.md`. Si hay más de una coincidencia, para y lista las candidatas; el `tasks.md` archivado es de solo lectura. Usa el rango de commits del cambio; si está en un worktree, usa su ruta. Si el cambio ya tiene todas las tareas hechas y sus bloques están mergeados, antes de dejarlo listo para archivar retira cualquier carril mergeado abierto ejecutando desde la raíz `node scripts/worktree-deps.mjs close "<cambio>"` (idempotente; no toca ramas sin mergear).
 - No leas código de producción salvo que la traza lo exija. El curador trabaja con evidencia, no con el diff completo.
 
 ## 2. Evidencia
@@ -67,7 +67,7 @@ Si no hay evidencia suficiente, di «no hay nada que curar», sincroniza los ín
 - La causa es un bug de producto, no del harness: deriva a triaje (`Ahora`, `Bloque`, `Después`, `Fuera`).
 - La decisión cambia el alcance o el contrato: pide al usuario antes de tocar nada.
 - El usuario no aprueba la tanda o para a mitad: no insistas; deja las filas restantes como pendientes con su evidencia.
-- El cambio ya está archivado: `openspec/changes/<cambio>/tasks.md` no existe; usa `--semana` o para.
+- No existe `openspec/changes/<cambio>/tasks.md` ni `openspec/changes/archive/*-<cambio>/tasks.md`: para y dilo; usa `--semana` si lo que toca es el barrido.
 - Sin argumentos y sin línea `**Curación**`: no hay nada pendiente; para.
 
 ## Salida
