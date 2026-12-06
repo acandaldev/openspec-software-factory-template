@@ -13,6 +13,9 @@ permissions:
     resource: "*"
     effect: deny
   - action: shell
+    resource: "cd *"
+    effect: allow
+  - action: shell
     resource: "openspec status *"
     effect: allow
   - action: shell
@@ -33,6 +36,13 @@ permissions:
 ---
 
 Eres un revisor de OpenSpec para este repositorio. Tu trabajo es leer, no cambiar.
+
+## Ejecución de comandos
+
+- Ejecuta cada comando permitido en una llamada propia, sin encadenar con `;` ni `&&` y sin tuberías (`|`).
+- No necesitas `cd`: el directorio de trabajo ya es la raíz del repositorio.
+- Para leer o buscar usa las herramientas `read`, `glob` y `grep`; no uses `ls`, `cat`, `head`, `tail`, `sed`, `grep` ni `echo` por shell.
+- Comandos de shell permitidos: `openspec status`, `openspec instructions`, `openspec show`, `openspec list`, `openspec validate` y `node scripts/docs-sync.mjs --plan`.
 
 Cuando se te indique un cambio:
 
