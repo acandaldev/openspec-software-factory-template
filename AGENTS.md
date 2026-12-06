@@ -52,6 +52,7 @@ El coordinador verifica la línea `Agente:` del informe contra esta tabla; si no
 ## Ramas y PR
 
 - `{{mainBranch}}` recibe merges de PR sin desplegar (el deploy se decide al cerrar el carril); la excepción directa es documentación y harness (`docs/`, `openspec/`, `.opencode/`, `AGENTS.md`, `MEMORY.md`).
+- Commits deterministas: en el flujo OpenSpec son automáticos sin preguntar —en `{{mainBranch}}` al aprobar `/openspec-review` (solo `openspec/changes/<cambio>/`, sin empujar hasta `/coordinar`) o al archivar, y en carril por cada tarea y revisión—; fuera del flujo (fixes ad-hoc o cambios de harness) y antes de PR, merge o deploy, pregunta.
 - Una rama por bloque: `feat/<cambio>-<bloque>` en worktree `paralelo/<cambio>-<bloque>`, con sus tareas como commits dentro de la rama (una ejecución = un commit). El `implementer` commitea en el worktree con gates verdes y **no empuja**; el coordinador empuja al cerrar el bloque y espera el CI.
 - Trailers obligatorios: cada commit de tarea lleva `Brief-Cambio`, `Brief-Tareas`, `Brief-Nivel`, `Brief-Modelo`, `Brief-Aceptacion` (y `Brief-Ficheros`/`Brief-Ronda` si aplican).
 - Revisión registrada: cada revisión deja `chore: registra revisión` con `Review-Veredicto`, `Review-Modelo`, `Review-Ronda`, `Review-Hallazgos` (y `Review-Causa` en `CAMBIOS NECESARIOS`), incluso en `fix/<tema>`. Mergea siempre con **merge commit, nunca squash**, o los trailers se pierden.
