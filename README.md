@@ -174,6 +174,7 @@ El template no se sincroniza automáticamente con los proyectos que lo usan. Cad
 
 ## Documentación
 
+- `docs/referencia-tecnica.md`: referencia técnica completa de `docs-sync.mjs`, `worktree-deps.mjs`, `harness.config.json` (`automation`, límites) y reglas finas de auditoría.
 - `docs/harness.md`: por qué el harness es como es y registro de refinamientos.
 - `docs/codegraph.md`: módulo opcional de exploración de código.
 - `docs/index.md`: mapa generado de la documentación.

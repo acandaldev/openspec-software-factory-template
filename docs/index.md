@@ -8,3 +8,4 @@ Mapa de `docs/`. Abre el documento y solo la sección que toque.
 |---|---|---|---|---|---|
 | [CodeGraph (opcional)](codegraph.md) | Guía | módulo opcional de exploración de código con CodeGraph | stable | — | 3 KB |
 | [Cómo trabajamos: harness, bucles y refinamientos](harness.md) | Proceso | bucles, registro de refinamientos y mantenimiento del harness | stable | — | 33 KB |
+| [Referencia técnica del template](referencia-tecnica.md) | Referencia | referencia técnica completa de scripts, harness.config.json, automation y reglas de auditoría | stable | — | 8 KB |
