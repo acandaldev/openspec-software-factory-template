@@ -9,7 +9,7 @@ Argumentos: `$ARGUMENTS` (`<cambio> <bloque|tarea>`; ejemplos: `notas 1`, `notas
 ## Reglas de esta sesión (coordinador)
 
 1. **No implementes ni revises aquí.** Delega siempre en `implementer` (con el brief de § Brief a implementer) y en `reviewer` (con el brief y gates de `/revisar`); esta sesión escribe el brief, verifica y encadena. No cargues `proposal.md`, `design.md`, `specs/**` ni `tasks.md` completo en la sesión principal ni uses `/opsx-apply` para implementar tareas: el cauce es este comando.
-2. **El orden lo da el plan, no la memoria**: `node scripts/docs-sync.mjs --plan <cambio>`.
+2. **El orden lo da el plan, no la memoria**: `node scripts/docs-sync.mjs --plan <cambio>` y, dentro del carril, `node scripts/docs-sync.mjs --decide` (devuelve en JSON el `state`, `action`, lote `tasks`, `reviewScope`, `level`, `model` y `prompt` exactos sin escribir nada).
    - Si el argumento es un bloque, toma en orden las tareas con `bloque == <bloque>`, `estado: pendiente` y todas sus `deps` en `hecha`.
    - Si es una tarea (por ejemplo `1.1`), toma solo esa; no encadenes el resto del bloque.
    - Si el plan falla (ciclo, dependencia rota), PARA y muestra el error.

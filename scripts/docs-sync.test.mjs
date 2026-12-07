@@ -1971,3 +1971,159 @@ test("--estado bloquea ante 2 rondas seguidas con la misma Review-Causa o 3 rond
   assert.match(parsed3.rows[0].motivo, /tope de 3 rondas en revisión de 1\.1/);
   assert.equal(parsed3.command, "—");
 });
+
+test("--decide devuelve acción, lote por nivel, modelo, revisión del primer lote y prompt sin ensuciar el árbol", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  await writeFile(
+    path.join(root, "harness.config.json"),
+    JSON.stringify({
+      models: {
+        implementHard: "prov/impl-hard#high",
+        implementNormal: "prov/impl-normal",
+        implementFast: "prov/impl-fast",
+        reviewHard: "prov/rev-hard#high",
+        reviewNormal: "prov/rev-normal",
+        reviewFast: "prov/rev-fast",
+      },
+      automation: {
+        openPr: "ask",
+        merge: "ask",
+        pauseAfterHard: true,
+        ambiguity: "fail",
+        domainCollision: "stop",
+      },
+    }),
+    "utf8",
+  );
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  const renderTasks = (lines, reviews = []) =>
+    [
+      "# Tareas",
+      "",
+      "## 1. Núcleo",
+      "> Entrega: flujo completo · Dominios: api",
+      "",
+      ...lines,
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:00 |",
+      ...reviews,
+      "",
+    ].join("\n");
+
+  const initialLines = [
+    "- [ ] 1.1 [HARD] Dominio (test: unit)",
+    "- [ ] 1.2 Servicio (test: integration)",
+    "- [ ] 1.3 Endpoint (test: integration)",
+    "- [ ] 1.4 Vista (test: e2e)",
+    "- [ ] 1.5 [FAST] Copy (test: none)",
+    "- [ ] 1.6 [FAST] Docs (test: none)",
+  ];
+  await writeFile(tasksPath, renderTasks(initialLines), "utf8");
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: prepara plan completo"]);
+
+  const decide = (cwd, extra = []) => {
+    const res = spawnSync(
+      process.execPath,
+      [path.join(root, "scripts", "docs-sync.mjs"), "--decide", ...extra],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  // 1. Sin carril todavía -> open-lane.
+  const dOpen = decide(root);
+  assert.equal(dOpen.state, "lane-missing");
+  assert.equal(dOpen.action, "open-lane");
+
+  // Abre worktree del bloque 1.
+  const wt = path.join(root, "paralelo", "nuevo-1");
+  runGit(["worktree", "add", "-b", "feat/nuevo-1", wt]);
+  const wtTasks = path.join(wt, "openspec", "changes", "nuevo", "tasks.md");
+
+  // 2. Tarea [HARD] lista -> implement 1 a 1 con implementHard.
+  const dHard = decide(wt);
+  assert.equal(dHard.state, "task-ready");
+  assert.equal(dHard.action, "implement");
+  assert.deepEqual(dHard.tasks, ["1.1"]);
+  assert.equal(dHard.level, "HARD");
+  assert.equal(dHard.model, "prov/impl-hard#high");
+  assert.equal(runGit(["status", "--porcelain"], wt), "", "--decide no ensucia el worktree");
+
+  // 3. 1.1 [HARD] hecha sin revisión -> review-pending tiene prioridad sobre 1.2 lista.
+  const afterHard = [...initialLines];
+  afterHard[0] = "- [x] 1.1 [HARD] Dominio (test: unit)";
+  await writeFile(wtTasks, renderTasks(afterHard), "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "feat: 1.1"], wt);
+
+  const dRevHard = decide(wt);
+  assert.equal(dRevHard.state, "review-pending");
+  assert.equal(dRevHard.action, "review");
+  assert.equal(dRevHard.reviewScope, "1.1");
+  assert.equal(dRevHard.model, "prov/rev-hard#high");
+
+  // 4. 1.1 aprobada -> lote NORMAL de 3 tareas [1.2, 1.3, 1.4] con implementNormal.
+  const rev11 = "| 1.1 | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:15 |";
+  await writeFile(wtTasks, renderTasks(afterHard, [rev11]), "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "chore: registra revision 1.1"], wt);
+
+  const dNormal = decide(wt);
+  assert.equal(dNormal.state, "task-ready");
+  assert.equal(dNormal.action, "implement");
+  assert.deepEqual(dNormal.tasks, ["1.2", "1.3", "1.4"]);
+  assert.equal(dNormal.level, "NORMAL");
+  assert.equal(dNormal.model, "prov/impl-normal");
+
+  // 5. Lote [FAST] tras aprobar 1.2-1.4 -> [1.5, 1.6] con implementFast.
+  const afterNormal = afterHard.map((l, i) => (i <= 3 ? l.replace("- [ ]", "- [x]") : l));
+  const revNormal = "| 1.2-1.4 | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:30 |";
+  await writeFile(wtTasks, renderTasks(afterNormal, [rev11, revNormal]), "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "feat: 1.2-1.4 aprobadas"], wt);
+
+  const dFast = decide(wt);
+  assert.equal(dFast.state, "task-ready");
+  assert.equal(dFast.action, "implement");
+  assert.deepEqual(dFast.tasks, ["1.5", "1.6"]);
+  assert.equal(dFast.level, "FAST");
+  assert.equal(dFast.model, "prov/impl-fast");
+
+  // 6. Bloque completo y sin revisar 1.5-1.6 -> review-pending cierre de bloque.
+  const allDone = afterNormal.map((l) => l.replace("- [ ]", "- [x]"));
+  await writeFile(wtTasks, renderTasks(allDone, [rev11, revNormal]), "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "feat: 1.5-1.6"], wt);
+
+  const dRevClose = decide(wt);
+  assert.equal(dRevClose.state, "review-pending");
+  assert.equal(dRevClose.action, "review");
+  assert.equal(dRevClose.reviewScope, "1.5-1.6");
+  assert.equal(dRevClose.model, "prov/rev-fast");
+
+  // 7. 1.5-1.6 aprobadas y sin PR -> block-complete con prompt confirm-open-pr (openPr=ask).
+  const revFast = "| 1.5-1.6 | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:45 |";
+  await writeFile(wtTasks, renderTasks(allDone, [rev11, revNormal, revFast]), "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "chore: registra revision 1.5-1.6"], wt);
+
+  const dClose = decide(wt);
+  assert.equal(dClose.state, "block-complete");
+  assert.equal(dClose.action, "close-block");
+  assert.equal(dClose.prompt, "confirm-open-pr");
+});
