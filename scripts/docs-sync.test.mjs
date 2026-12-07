@@ -1583,3 +1583,55 @@ test("--cierre registra ejecución, calcula --siguiente y anota propuesta pendie
   assert.equal(withoutChange.status, 0, withoutChange.stderr);
   assert.match(withoutChange.stdout, /SIGUIENTE: \/coordinar nuevo 1\nMOTIVO:/);
 });
+
+test("--cierre dentro de un worktree limpio no marca árbol sucio por comandos.md y normaliza barra inicial", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  const logPath = path.join(root, "openspec", "changes", "nuevo", "comandos.md");
+  await writeFile(
+    logPath,
+    [
+      "# Comandos",
+      "",
+      "Traza de los comandos del harness de este cambio.",
+      "",
+      "| ID | Fecha y hora | Comando | Estado | Origen | Autor | Nota |",
+      "|---|---|---|---|---|---|---|",
+      "| C1 | 2026-12-07 10:00 | coordinar nuevo 1.1 | pendiente | propuesto | Test | siguiente tarea |",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const runGit = (args) =>
+    spawnSync("git", ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args], {
+      cwd: root,
+      encoding: "utf8",
+    });
+  assert.equal(runGit(["add", "."]).status, 0);
+  assert.equal(runGit(["commit", "-m", "chore: prepara comandos.md"]).status, 0);
+
+  const wt = path.join(root, "paralelo", "nuevo-1");
+  assert.equal(runGit(["worktree", "add", "-b", "feat/nuevo-1", wt]).status, 0);
+
+  const cierre = spawnSync(
+    process.execPath,
+    [
+      path.join(wt, "scripts", "docs-sync.mjs"),
+      "--cierre", "nuevo",
+      "--comando", "coordinar nuevo 1.1",
+      "--autor", "Test",
+      "--nota", "tarea completada",
+    ],
+    { cwd: wt, encoding: "utf8" },
+  );
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.doesNotMatch(cierre.stdout, /MOTIVO: árbol sucio/);
+  assert.match(cierre.stdout, /SIGUIENTE: \/coordinar nuevo 1\nMOTIVO:/);
+
+  const wtLog = await readFile(path.join(wt, "openspec", "changes", "nuevo", "comandos.md"), "utf8");
+  assert.match(
+    wtLog,
+    /^\| C1 \| .* \| coordinar nuevo 1\.1 \| ejecutado \| propuesto \| Test \| tarea completada \|$/m,
+  );
+  assert.doesNotMatch(wtLog, /\| omitido \|/);
+  assert.match(wtLog, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \|/m);
+});

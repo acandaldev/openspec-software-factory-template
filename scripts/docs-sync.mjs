@@ -1168,7 +1168,7 @@ async function registerCommand({ change, id, command, estado, origin, autor, not
   const stamp = nowStamp();
   const explicitAuthor = typeof autor === "string" && autor.trim().length > 0 ? autor.trim() : undefined;
   const author = explicitAuthor ?? gitAuthor();
-  const key = (text) => text.replace(/\s+/g, " ").trim();
+  const key = (text) => text.replace(/\s+/g, " ").trim().replace(/^\/+/, "");
   let row;
 
   if (id) {
@@ -1297,11 +1297,11 @@ if (cierreFlag !== -1) {
     );
     process.exit(2);
   }
+  fetchOriginIfRequested(process.argv.includes("--fetch"));
+  const { rows, command: nextCommand, reason } = await buildEstado(false);
   if (change && command) {
     await registerCommand({ change, command, estado, origin, autor, note });
   }
-  fetchOriginIfRequested(process.argv.includes("--fetch"));
-  const { rows, command: nextCommand, reason } = await buildEstado(false);
   if (nextCommand && nextCommand !== "—") {
     const chosen = rows.find((row) => row.command === nextCommand) ?? null;
     if (chosen) {
