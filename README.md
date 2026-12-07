@@ -73,7 +73,7 @@ Antes de empezar, revisa qué hay que instalar y qué se da por hecho. El harnes
 | Comando | Cuándo | Qué hace |
 |---|---|---|
 | `/opsx-propose` | Antes de código | Crea proposal, spec, design y tasks. |
-| `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija por cambio, secuencia de comandos del usuario y siguiente comando. Solo lectura. |
+| `/estado` | Cuando no sabes qué toca | Ejecuta `docs-sync --estado`: tabla fija, secuencia y siguiente comando (acotado al carril actual dentro de un worktree; `--self`, `--all`, `--lane`, `--json`, `--fetch`, `--historial`). Solo lectura. |
 | `/revisar` | Tarea o bloque | `reviewer` sobre el rango de commits. |
 | `/coordinar` | Bloque o tarea | Abre el carril (retirando el anterior si ya está mergeado), encadena las tareas listas o ejecuta una tarea suelta y para en las paradas. |
 | `/curar` | Cierre de cambio; `--semana` opcional | Propone filas para `docs/harness.md`; no cambia reglas sin aprobación. |
@@ -98,7 +98,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 - `AGENTS.md` con placeholders: contrato de proyecto, comandos, ramas, triaje y memoria.
 - Tres subagentes de OpenCode: `implementer`, `reviewer` y `openspec-reviewer`.
 - Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/curar`, `/openspec-review` y `/estado`.
-- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md`, valida límites duros de tamaño/longitud de línea en `AGENTS.md` y `MEMORY.md`, y calcula `--plan` (incluyendo capa `test:` y bloques), `--estado`/`--siguiente` y `--cierre` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
+- `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md`, valida límites duros de tamaño/longitud de línea en `AGENTS.md` y `MEMORY.md`, y calcula `--plan` (incluyendo capa `test:` y bloques), `--estado`/`--siguiente` (con aislamiento por carril `--self`/`--all`/`--lane` y salida `--json`) y `--cierre` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
 - `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict` y rollback) y el cierre físico (`close`) de carriles de bloque (invocado por `/coordinar`, `/curar` y disponible también en CLI para mantenimiento manual), y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
 - `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.

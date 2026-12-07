@@ -1635,3 +1635,253 @@ test("--cierre dentro de un worktree limpio no marca árbol sucio por comandos.m
   assert.doesNotMatch(wtLog, /\| omitido \|/);
   assert.match(wtLog, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \|/m);
 });
+
+async function makeParallelLanesProject() {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-lanes-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
+  await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
+  await writeFile(
+    path.join(root, "MEMORY.md"),
+    "# Memoria\n\n| Cambio | Hechas/Total | Estado |\n|---|---|---|\n| `cambio-a` | 0/2 | en curso |\n| `cambio-b` | 0/2 | en curso |\n",
+    "utf8",
+  );
+  const approvedTasks = (title) =>
+    [
+      `# Tareas ${title}`,
+      "",
+      "## 1. Núcleo",
+      "> Entrega: base · Dominios: api",
+      "",
+      "- [ ] 1.1 Primera (test: unit)",
+      "- [ ] 1.2 Segunda (test: unit)",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:00 |",
+      "",
+    ].join("\n");
+  for (const name of ["cambio-a", "cambio-b"]) {
+    const dir = path.join(root, "openspec", "changes", name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "tasks.md"), approvedTasks(name), "utf8");
+    await writeFile(
+      path.join(dir, "comandos.md"),
+      "# Comandos\n\n| ID | Fecha y hora | Comando | Estado | Origen | Autor | Nota |\n|---|---|---|---|---|---|---|\n| C1 | 2026-12-07 10:00 | /openspec-review " +
+        name +
+        " | ejecutado | usuario | Test | APROBADO |\n",
+      "utf8",
+    );
+  }
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `git ${args.join(" ")} falló: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  runGit(["init", "-b", "main"]);
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: base con dos cambios"]);
+
+  const wtA = path.join(root, "paralelo", "cambio-a-1");
+  const wtB = path.join(root, "paralelo", "cambio-b-1");
+  runGit(["worktree", "add", "-b", "feat/cambio-a-1", wtA]);
+  runGit(["worktree", "add", "-b", "feat/cambio-b-1", wtB]);
+
+  // Crea cambio-c en main DESPUÉS de abrir ambos worktrees para comprobar que
+  // `--estado` dentro de cambio-a lee el catálogo real desde MAIN_ROOT.
+  const dirC = path.join(root, "openspec", "changes", "cambio-c");
+  await mkdir(dirC, { recursive: true });
+  await writeFile(path.join(dirC, "tasks.md"), approvedTasks("cambio-c"), "utf8");
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "docs(openspec): añade cambio-c en main"]);
+
+  return { root, wtA, wtB, runGit };
+}
+
+test("--estado por defecto acota al carril actual, soporta --all/--lane/--json y --cierre no cruza carriles", async () => {
+  const { root, wtA, wtB } = await makeParallelLanesProject();
+  const runDocs = (cwd, args, scriptPath = path.join(cwd, "scripts", "docs-sync.mjs")) =>
+    spawnSync(process.execPath, [scriptPath, ...args], { cwd, encoding: "utf8" });
+
+  // Desde worktree A: solo ve cambio-a y su COMANDO; cambio-b y cambio-c salen en OTROS CARRILES.
+  const estadoA = runDocs(wtA, ["--estado"]);
+  assert.equal(estadoA.status, 0, estadoA.stderr);
+  assert.match(estadoA.stdout, /^CARRIL: cambio-a 1 \(feat\/cambio-a-1\)/);
+  assert.match(normalizeEstado(estadoA.stdout), /\| `cambio-a` \| 0\/2 \| 1 \| `feat\/cambio-a-1` \|/);
+  assert.doesNotMatch(estadoA.stdout, /\| `cambio-b` \|/);
+  assert.match(estadoA.stdout, /COMANDO: \/coordinar cambio-a 1/);
+  assert.match(estadoA.stdout, /OTROS CARRILES[\s\S]*- cambio-b · bloque 1 · feat\/cambio-b-1 · listo/);
+  assert.match(estadoA.stdout, /OTROS CARRILES[\s\S]*- cambio-c · bloque 1 · sin carril · listo/);
+
+  // Invocar el script de la raíz desde cwd=wtB sigue detectando wtB por process.cwd().
+  const estadoB = runDocs(wtB, ["--estado"], path.join(root, "scripts", "docs-sync.mjs"));
+  assert.equal(estadoB.status, 0, estadoB.stderr);
+  assert.match(estadoB.stdout, /^CARRIL: cambio-b 1 \(feat\/cambio-b-1\)/);
+  assert.match(estadoB.stdout, /COMANDO: \/coordinar cambio-b 1/);
+  assert.match(estadoB.stdout, /OTROS CARRILES[\s\S]*- cambio-a · bloque 1 · feat\/cambio-a-1 · listo/);
+
+  // --all desde worktree A devuelve la vista global con los 3 cambios.
+  const estadoAll = runDocs(wtA, ["--estado", "--all"]);
+  assert.equal(estadoAll.status, 0, estadoAll.stderr);
+  assert.match(estadoAll.stdout, /\| `cambio-a` \|/);
+  assert.match(estadoAll.stdout, /\| `cambio-b` \|/);
+  assert.match(estadoAll.stdout, /\| `cambio-c` \|/);
+
+  // --lane desde main focaliza cambio-b bloque 1.
+  const estadoLane = runDocs(root, ["--estado", "--lane", "cambio-b", "1"]);
+  assert.equal(estadoLane.status, 0, estadoLane.stderr);
+  assert.match(estadoLane.stdout, /^CARRIL: cambio-b 1 \(feat\/cambio-b-1\)/);
+  assert.match(estadoLane.stdout, /COMANDO: \/coordinar cambio-b 1/);
+  assert.doesNotMatch(estadoLane.stdout, /\| `cambio-a` \|/);
+
+  // --json coincide con la vista acotada.
+  const estadoJson = runDocs(wtA, ["--estado", "--json"]);
+  assert.equal(estadoJson.status, 0, estadoJson.stderr);
+  const parsed = JSON.parse(estadoJson.stdout);
+  assert.equal(parsed.scope, "self");
+  assert.equal(parsed.current.change, "cambio-a");
+  assert.equal(parsed.current.block, 1);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].change, "cambio-a");
+  assert.equal(parsed.command, "/coordinar cambio-a 1");
+  assert.deepEqual(
+    parsed.others.map((o) => o.change),
+    ["cambio-b", "cambio-c"],
+  );
+
+  // --cierre cambio-b dentro de wtB recomienda solo cambio-b y no ensucia laneDirty para el siguiente --estado.
+  const cierreB = runDocs(wtB, [
+    "--cierre", "cambio-b",
+    "--comando", "coordinar cambio-b 1",
+    "--autor", "Test",
+    "--nota", "lote completado",
+  ]);
+  assert.equal(cierreB.status, 0, cierreB.stderr);
+  assert.match(cierreB.stdout, /SIGUIENTE: \/coordinar cambio-b 1/);
+  const estadoBAfter = runDocs(wtB, ["--estado"]);
+  assert.equal(estadoBAfter.status, 0, estadoBAfter.stderr);
+  assert.doesNotMatch(estadoBAfter.stdout, /árbol sucio/);
+});
+
+test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en main y bloques duplicados", async () => {
+  const { root, wtA, runGit } = await makeParallelLanesProject();
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+
+  // 1. --self en main sale con código 2 y lista cambios activos.
+  const selfInMain = runDocs(root, ["--estado", "--self"]);
+  assert.equal(selfInMain.status, 2);
+  assert.match(selfInMain.stderr, /--self requiere estar dentro de un carril/);
+  assert.match(selfInMain.stderr, /- cambio-a/);
+
+  // 2. Copia de revisión (.review/cambio-a-rev1) nunca propone comando y falla con --self.
+  const revCopy = path.join(root, ".review", "cambio-a-rev1");
+  runGit(["worktree", "add", "--detach", revCopy, "feat/cambio-a-1"]);
+  const revEstado = runDocs(revCopy, ["--estado"]);
+  assert.equal(revEstado.status, 0, revEstado.stderr);
+  assert.match(revEstado.stdout, /^COPIA DE REVISIÓN: cambio-a bloque 1/);
+  assert.match(revEstado.stdout, /COMANDO: —/);
+  assert.match(revEstado.stdout, /MOTIVO: copia congelada de revisión/);
+  assert.equal(runDocs(revCopy, ["--estado", "--self"]).status, 2);
+
+  // 3. HEAD detached fuera de .review/ no cae a --all ni propone comando.
+  const detachedDir = path.join(root, "paralelo", "detached-tmp");
+  runGit(["worktree", "add", "--detach", detachedDir, "HEAD"]);
+  const detachedEstado = runDocs(detachedDir, ["--estado"]);
+  assert.equal(detachedEstado.status, 0, detachedEstado.stderr);
+  assert.match(detachedEstado.stdout, /HEAD detached/);
+  assert.match(detachedEstado.stdout, /COMANDO: —/);
+  assert.equal(runDocs(detachedDir, ["--estado", "--self"]).status, 2);
+
+  // 4. Rama de urgencia fix/<tema>.
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const fixEstado = runDocs(fixDir, ["--estado"]);
+  assert.equal(fixEstado.status, 0, fixEstado.stderr);
+  assert.match(fixEstado.stdout, /^URGENCIA: fix\/urgencia-login/);
+  assert.match(fixEstado.stdout, /COMANDO: —/);
+  assert.match(fixEstado.stdout, /OTROS CARRILES[\s\S]*- cambio-a/);
+  assert.equal(runDocs(fixDir, ["--estado", "--self"]).status, 2);
+
+  // 5. Dos bloques sin mergear del mismo cambio -> bloqueado.
+  const tasksA = path.join(wtA, "openspec", "changes", "cambio-a", "tasks.md");
+  await writeFile(
+    tasksA,
+    (await readFile(tasksA, "utf8")).replace(
+      "## Revisiones",
+      "## 2. Segundo\n> Entrega: parte 2 · Dominios: ui\n\n- [ ] 2.1 Otra (test: unit)\n\n## Revisiones",
+    ),
+    "utf8",
+  );
+  runGit(["add", "."], wtA);
+  runGit(["commit", "-m", "docs: añade bloque 2"], wtA);
+  runGit(["branch", "feat/cambio-a-2", "feat/cambio-a-1"]);
+  const dupEstado = runDocs(wtA, ["--estado"]);
+  assert.equal(dupEstado.status, 0, dupEstado.stderr);
+  assert.match(dupEstado.stdout, /dos bloques sin mergear del mismo cambio/);
+  assert.match(dupEstado.stdout, /COMANDO: —/);
+});
+
+test("--estado --self omite llamadas gh pr view / run list para otros carriles", async () => {
+  const { root, wtA } = await makeParallelLanesProject();
+  const binDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fake-gh-"));
+  const ghLog = path.join(binDir, "gh-calls.log");
+  const fakeScript = path.join(binDir, "fake-gh.mjs");
+  await writeFile(
+    fakeScript,
+    [
+      'import { appendFileSync } from "node:fs";',
+      `const logFile = ${JSON.stringify(ghLog)};`,
+      'const args = process.argv.slice(2);',
+      'appendFileSync(logFile, args.join(" ") + "\\n", "utf8");',
+      'if (args[0] === "pr" && args[1] === "list") {',
+      '  process.stdout.write(JSON.stringify([{ number: 10, headRefName: "feat/cambio-a-1" }, { number: 20, headRefName: "feat/cambio-b-1" }]));',
+      '} else if (args[0] === "pr" && args[1] === "view") {',
+      '  process.stdout.write(JSON.stringify({ statusCheckRollup: [{ conclusion: "SUCCESS" }] }));',
+      '} else {',
+      '  process.stdout.write("[]");',
+      '}',
+    ].join("\n"),
+    "utf8",
+  );
+  const ghBin = process.platform === "win32" ? path.join(binDir, "gh.cmd") : path.join(binDir, "gh");
+  if (process.platform === "win32") {
+    await writeFile(
+      ghBin,
+      `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    await writeFile(ghBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`, {
+      encoding: "utf8",
+      mode: 0o755,
+    });
+  }
+
+  const res = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado", "--self"],
+    {
+      cwd: wtA,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(normalizeEstado(res.stdout), /\| `cambio-a` \| 0\/2 \| 1 \| `feat\/cambio-a-1` \| #10 \| verde \|/);
+  const calls = await readFile(ghLog, "utf8");
+  assert.match(calls, /pr view 10/);
+  assert.doesNotMatch(calls, /pr view 20/);
+  assert.doesNotMatch(calls, /cambio-b-1/);
+});

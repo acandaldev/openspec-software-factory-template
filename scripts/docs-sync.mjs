@@ -8,8 +8,12 @@
 //   node scripts/docs-sync.mjs --check   solo valida; falla si algo no cuadra
 //   node scripts/docs-sync.mjs --estado  tabla determinista de estado, secuencia de
 //                                        comandos del usuario y siguiente comando;
-//                                        `--estado --historial` añade los archivados;
-//                                        `--fetch` ejecuta `git fetch --prune origin` antes
+//                                        por defecto se acota al carril actual si se
+//                                        ejecuta dentro de un worktree (auto);
+//                                        flags: --self | --all | --lane <cambio> [bloque]
+//                                               --json | --historial | --fetch
+//   node scripts/docs-sync.mjs --siguiente [--self|--all|--lane <cambio> [bloque]] [--fetch]
+//                                        siguiente comando recomendado y motivo
 //   node scripts/docs-sync.mjs --registra <cambio> --comando "<texto>"
 //                            --estado-registro <pendiente|ejecutado|bloqueado|omitido>
 //                            [--origen <usuario|propuesto>] [--autor "<texto>"]
@@ -33,6 +37,7 @@
 //   la rama principal (al cerrar/archivar el cambio con `/curar` o `/opsx-archive`).
 //   En `--check`, su desfase emite aviso pero nunca rompe el CI.
 
+import { realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -48,6 +53,7 @@ const DEFAULT_DOCS_CONFIG = {
   agentsFile: "AGENTS.md",
   changesDir: "openspec/changes",
   mainBranch: "main",
+  reviewCopyDir: ".review",
   excludedDirs: {},
   limits: {
     maxResultChars: 240,
@@ -71,6 +77,7 @@ async function loadDocsConfig() {
   return {
     ...DEFAULT_DOCS_CONFIG,
     ...docs,
+    reviewCopyDir: parsed?.reviewCopyDir ?? docs.reviewCopyDir ?? DEFAULT_DOCS_CONFIG.reviewCopyDir,
     excludedDirs: docs.excludedDirs ?? DEFAULT_DOCS_CONFIG.excludedDirs,
     limits: {
       ...DEFAULT_DOCS_CONFIG.limits,
@@ -355,9 +362,40 @@ function planProblems(plan) {
 // Tabla fija por cambio activo y una única línea `COMANDO:`. No escribe nada.
 // Solo lee tasks.md, MEMORY.md, git y gh; un bloqueo deja el comando en `—`.
 
-function runCommand(command, args, allowStatus = [0]) {
+function safeRealpath(targetPath) {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function samePath(a, b) {
+  const ra = safeRealpath(a);
+  const rb = safeRealpath(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function isInsidePath(childPath, parentPath) {
+  const rc = safeRealpath(childPath);
+  const rp = safeRealpath(parentPath);
+  const normChild = process.platform === "win32" ? rc.toLowerCase() : rc;
+  const normParent = process.platform === "win32" ? rp.toLowerCase() : rp;
+  const prefix = normParent.endsWith(path.sep) ? normParent : normParent + path.sep;
+  return normChild === normParent || normChild.startsWith(prefix);
+}
+
+function asciiCompare(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function runCommandIn(cwd, command, args, allowStatus = [0]) {
   const result = spawnSync(command, args, {
-    cwd: ROOT,
+    cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
   });
@@ -366,12 +404,140 @@ function runCommand(command, args, allowStatus = [0]) {
   return (result.stdout ?? "").trim();
 }
 
+function runCommand(command, args, allowStatus = [0]) {
+  return runCommandIn(ROOT, command, args, allowStatus);
+}
+
 function gitOutput(args) {
   return runCommand("git", args);
 }
 
 function ghOutput(args) {
-  return runCommand("gh", args);
+  const bin = process.env.OPENSPEC_GH_BIN || "gh";
+  const result = spawnSync(bin, args, {
+    cwd: ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(bin),
+  });
+  if (result.error || result.status !== 0) return null;
+  return (result.stdout ?? "").trim();
+}
+
+// Resuelve el worktree actual desde `process.cwd()` (si pertenece al mismo repo
+// que el script) y la raíz del árbol principal vía `--git-common-dir` para leer
+// el catálogo completo de cambios incluso desde un worktree creado antes.
+function resolveGitContext(cwd = process.cwd()) {
+  const rootTop = runCommandIn(ROOT, "git", ["rev-parse", "--show-toplevel"]);
+  if (rootTop === null) {
+    return { inGit: false, currentWorktree: ROOT, mainRoot: ROOT, branch: null, detached: false };
+  }
+  const rootCommonRaw = runCommandIn(rootTop, "git", ["rev-parse", "--git-common-dir"]);
+  const rootCommon = rootCommonRaw ? path.resolve(rootTop, rootCommonRaw) : null;
+
+  let currentWorktree = rootTop;
+  const cwdTop = runCommandIn(cwd, "git", ["rev-parse", "--show-toplevel"]);
+  if (cwdTop && rootCommon) {
+    const cwdCommonRaw = runCommandIn(cwdTop, "git", ["rev-parse", "--git-common-dir"]);
+    const cwdCommon = cwdCommonRaw ? path.resolve(cwdTop, cwdCommonRaw) : null;
+    if (cwdCommon && samePath(cwdCommon, rootCommon)) {
+      currentWorktree = cwdTop;
+    }
+  }
+
+  let mainRoot = rootTop;
+  if (rootCommon && path.basename(rootCommon).toLowerCase() === ".git") {
+    mainRoot = path.dirname(rootCommon);
+  }
+  const symBranch = runCommandIn(currentWorktree, "git", ["symbolic-ref", "--short", "HEAD"]);
+  const branchRaw = symBranch ?? runCommandIn(currentWorktree, "git", ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const detached = symBranch === null && branchRaw === "HEAD";
+  const branch = branchRaw && branchRaw !== "HEAD" ? branchRaw : null;
+  return { inGit: true, currentWorktree, mainRoot, branch, detached };
+}
+
+function detectCurrentContext(gitCtx, changes, reviewCopyDir) {
+  if (!gitCtx.inGit) {
+    return { kind: "main", change: null, block: null, branch: null, worktree: gitCtx.mainRoot };
+  }
+  const changesByLen = [...changes].sort((a, b) => b.length - a.length || asciiCompare(a, b));
+  const wtBase = path.basename(gitCtx.currentWorktree);
+  const resolvedReviewDir = path.resolve(gitCtx.mainRoot, reviewCopyDir);
+
+  if (isInsidePath(gitCtx.currentWorktree, resolvedReviewDir) || /-rev\d+$/i.test(wtBase)) {
+    let change = null;
+    let block = null;
+    for (const candidate of changesByLen) {
+      const m = new RegExp(`^${escapeRegExp(candidate)}-rev(\\d+)$`, "i").exec(wtBase);
+      if (m) {
+        change = candidate;
+        block = Number(m[1]);
+        break;
+      }
+    }
+    return {
+      kind: "review-copy",
+      change,
+      block,
+      branch: gitCtx.branch,
+      worktree: gitCtx.currentWorktree,
+    };
+  }
+
+  if (gitCtx.detached) {
+    return { kind: "detached", change: null, block: null, branch: null, worktree: gitCtx.currentWorktree };
+  }
+
+  if (gitCtx.branch === MAIN_BRANCH && samePath(gitCtx.currentWorktree, gitCtx.mainRoot)) {
+    return { kind: "main", change: null, block: null, branch: MAIN_BRANCH, worktree: gitCtx.currentWorktree };
+  }
+
+  if (gitCtx.branch && gitCtx.branch.startsWith("fix/")) {
+    return { kind: "fix", change: null, block: null, branch: gitCtx.branch, worktree: gitCtx.currentWorktree };
+  }
+
+  for (const candidate of changesByLen) {
+    const escaped = escapeRegExp(candidate);
+    if (gitCtx.branch) {
+      const branchMatch = new RegExp(`^(?:feat|paralelo)/${escaped}-(\\d+)$`).exec(gitCtx.branch);
+      if (branchMatch) {
+        return {
+          kind: "lane",
+          change: candidate,
+          block: Number(branchMatch[1]),
+          branch: gitCtx.branch,
+          worktree: gitCtx.currentWorktree,
+        };
+      }
+      if (gitCtx.branch === `feat/${candidate}` || gitCtx.branch === `paralelo/${candidate}`) {
+        return {
+          kind: "lane",
+          change: candidate,
+          block: null,
+          branch: gitCtx.branch,
+          worktree: gitCtx.currentWorktree,
+        };
+      }
+    }
+    const wtMatch = new RegExp(`^${escaped}-(\\d+)$`).exec(wtBase);
+    if (wtMatch && samePath(gitCtx.currentWorktree, path.join(gitCtx.mainRoot, "paralelo", wtBase))) {
+      return {
+        kind: "lane",
+        change: candidate,
+        block: Number(wtMatch[1]),
+        branch: gitCtx.branch,
+        worktree: gitCtx.currentWorktree,
+      };
+    }
+  }
+
+  return {
+    kind: "other-branch",
+    change: null,
+    block: null,
+    branch: gitCtx.branch,
+    worktree: gitCtx.currentWorktree,
+  };
 }
 
 function memoryOrder(text) {
@@ -387,7 +553,7 @@ function sortChanges(changes, order) {
   return [...changes].sort((a, b) => {
     const ia = order.indexOf(a);
     const ib = order.indexOf(b);
-    if (ia === -1 && ib === -1) return a.localeCompare(b);
+    if (ia === -1 && ib === -1) return asciiCompare(a, b);
     if (ia === -1) return 1;
     if (ib === -1) return -1;
     return ia - ib;
@@ -411,7 +577,7 @@ function laneFor(change, branches, mergedBranches = [], worktrees = new Map()) {
       if (pa !== pb) return pa - pb;
       const na = Number(a.match(/-(\d+)$/)?.[1] ?? 0);
       const nb = Number(b.match(/-(\d+)$/)?.[1] ?? 0);
-      return na - nb || a.localeCompare(b);
+      return na - nb || asciiCompare(a, b);
     });
   return lanes[0] ?? null;
 }
@@ -526,7 +692,16 @@ function laneDirty(lane, worktrees) {
   const dir = lane ? worktrees.get(lane) : null;
   if (!dir) return null;
   const out = gitOutput(["-C", dir, "status", "--porcelain"]);
-  return out === null ? null : out.length > 0;
+  if (out === null) return null;
+  const lines = out
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter(Boolean)
+    .filter((line) => {
+      const filePath = line.slice(3).trim().replace(/^"|"$/g, "").replace(/\\/g, "/");
+      return !/\/comandos\.md$/.test(filePath);
+    });
+  return lines.length > 0;
 }
 
 function planSummary(plan) {
@@ -666,21 +841,21 @@ function userSequence(row, plan) {
   }));
 }
 
-async function archivedChangeNames() {
-  const entries = await readdir(path.join(CHANGES, "archive"), { withFileTypes: true }).catch(() => []);
+async function archivedChangeNames(changesDir = CHANGES) {
+  const entries = await readdir(path.join(changesDir, "archive"), { withFileTypes: true }).catch(() => []);
   return entries
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
-    .sort();
+    .sort(asciiCompare);
 }
 
 // Filas de los cambios ya archivados: solo tareas y bloque, sin carril, PR ni
 // secuencia. Se añaden al final con `--estado --historial`.
-async function archivedRows() {
-  const names = await archivedChangeNames();
+async function archivedRows(changesDir = CHANGES) {
+  const names = await archivedChangeNames(changesDir);
   const rows = [];
   for (const change of names) {
-    const raw = await readFile(path.join(CHANGES, "archive", change, "tasks.md"), "utf8").catch(() => null);
+    const raw = await readFile(path.join(changesDir, "archive", change, "tasks.md"), "utf8").catch(() => null);
     if (raw === null) continue;
     const { done, total, block } = planSummary(parseTaskPlan(raw, change));
     rows.push({
@@ -800,7 +975,16 @@ function archivedHint(names) {
   return `ARCHIVADOS: ${names.length} (último: ${names[names.length - 1]}) — usa --historial para verlos`;
 }
 
-function formatEstado(rows, command, reason = "—", hint = null, curation = null) {
+function formatOtherLane(other) {
+  const blockPart = other.block && other.block !== "—" ? `bloque ${other.block}` : "sin bloque";
+  const lanePart = other.lane ? other.lane : "sin carril";
+  const prPart = other.pr ? ` · #${other.pr}` : "";
+  const statePart = other.remoteOnly ? `${other.estado} (origin)` : other.estado;
+  return `- ${other.change} · ${blockPart} · ${lanePart}${prPart} · ${statePart}`;
+}
+
+function formatEstado(rows, command, reason = "—", hint = null, curation = null, extra = {}) {
+  const { headerLine = null, others = [] } = extra;
   // Tabla con anchos fijos: en Markdown vale igual, pero en la terminal
   // monospaciada deja las columnas alineadas.
   const header = ["CAMBIO", "TAREAS", "BLOQUE", "CARRIL", "PR", "CI", "ESTADO", "MOTIVO"];
@@ -837,22 +1021,81 @@ function formatEstado(rows, command, reason = "—", hint = null, curation = nul
     ...(curation ? [`CURACIÓN: ${curation}`] : []),
     ...(hint ? [hint] : []),
   ];
-  // Línea en blanco para cerrar la tabla GFM y bloque monoespaciado para que
-  // Markdown conserve los saltos de línea y la alineación de `[hecho]`/`[pendiente]`.
-  const footer = sequences.length > 0
-    ? `${summaryLines.join("\n")}\n\n${sequences.join("\n\n")}`
-    : summaryLines.join("\n");
-  return `${table.join("\n")}\n\n\`\`\`text\n${footer}\n\`\`\`\n`;
+  const sections = [summaryLines.join("\n")];
+  if (sequences.length > 0) sections.push(sequences.join("\n\n"));
+  if (others.length > 0) {
+    sections.push(["OTROS CARRILES", ...others.map(formatOtherLane)].join("\n"));
+  }
+  const footer = sections.join("\n\n");
+  const prefix = headerLine ? `${headerLine}\n\n` : "";
+  return `${prefix}${table.join("\n")}\n\n\`\`\`text\n${footer}\n\`\`\`\n`;
 }
 
-async function buildEstado(historico = false) {
-  const entries = await readdir(CHANGES, { withFileTypes: true });
-  const memory = await readFile(MEMORY, "utf8").catch(() => "");
+function formatEstadoJson(state) {
+  const serializeRow = (row) => ({
+    change: row.change,
+    done: row.done,
+    total: row.total,
+    block: row.block,
+    lane: row.lane,
+    pr: row.pr,
+    prUnknown: row.prUnknown,
+    ci: row.ci,
+    estado: row.estado,
+    motivo: row.motivo,
+    command: row.command ?? "—",
+    reason: row.reason ?? "—",
+    sequence: row.sequence ?? [],
+  });
+  return `${JSON.stringify(
+    {
+      scope: state.scope,
+      current: state.current,
+      rows: state.rows.map(serializeRow),
+      others: state.others,
+      command: state.command,
+      reason: state.reason,
+      hint: state.hint,
+      curation: state.curation,
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+async function listActiveChangesFrom(changesDir) {
+  const entries = await readdir(changesDir, { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name !== "archive")
+    .map((entry) => entry.name);
+}
+
+function exitScopeError(message, candidates = []) {
+  console.error(message);
+  if (candidates.length > 0) {
+    console.error("Cambios/carriles activos:");
+    for (const item of candidates) console.error(`- ${item}`);
+  }
+  process.exit(2);
+}
+
+async function buildEstado(historico = false, options = {}) {
+  const requestedScope = options.scope ?? "auto";
+  const requestedChange = options.laneChange ?? null;
+  const requestedBlock = options.laneBlock ?? null;
+  const gitCtx = resolveGitContext(options.cwd ?? process.cwd());
+  const mainChangesDir = path.join(gitCtx.mainRoot, DOCS_CONFIG.changesDir);
+  const currentChangesDir = path.join(gitCtx.currentWorktree, DOCS_CONFIG.changesDir);
+  const mainMemoryPath = path.join(gitCtx.mainRoot, DOCS_CONFIG.memoryFile);
+  const memory =
+    (await readFile(mainMemoryPath, "utf8").catch(() => null)) ??
+    (await readFile(MEMORY, "utf8").catch(() => ""));
   const order = memoryOrder(memory);
-  const changes = sortChanges(
-    entries.filter((entry) => entry.isDirectory() && entry.name !== "archive").map((entry) => entry.name),
-    order,
-  );
+  const discovered = new Set([
+    ...(await listActiveChangesFrom(mainChangesDir)),
+    ...(samePath(currentChangesDir, mainChangesDir) ? [] : await listActiveChangesFrom(currentChangesDir)),
+  ]);
+  const changes = sortChanges([...discovered], order);
   const localBranches = (gitOutput(["branch", "--format=%(refname:short)"]) ?? "")
     .split("\n")
     .filter(Boolean);
@@ -875,13 +1118,74 @@ async function buildEstado(historico = false) {
     ...new Set([...localMergedIntoMain, ...localMergedIntoOriginMain, ...remoteOnlyMerged]),
   ];
   const worktrees = worktreePaths();
+  const ctx = detectCurrentContext(gitCtx, changes, DOCS_CONFIG.reviewCopyDir);
+
+  let effectiveScope = "all";
+  let focusChange = null;
+  let focusBlock = null;
+  if (requestedScope === "all") {
+    effectiveScope = "all";
+  } else if (requestedScope === "lane" || requestedScope === "lane-if-active") {
+    if (!requestedChange || !changes.includes(requestedChange)) {
+      if (requestedScope === "lane-if-active") {
+        effectiveScope = ctx.kind === "lane" ? "self" : ctx.kind === "main" ? "all" : ctx.kind;
+        if (effectiveScope === "self") {
+          focusChange = ctx.change;
+          focusBlock = ctx.block;
+        }
+      } else {
+        exitScopeError(`no existe el cambio activo "${requestedChange ?? ""}"`, changes);
+      }
+    } else {
+      effectiveScope = "lane";
+      focusChange = requestedChange;
+      focusBlock = requestedBlock;
+    }
+  } else if (requestedScope === "self") {
+    if (ctx.kind !== "lane") {
+      const detail =
+        ctx.kind === "review-copy"
+          ? "estás en una copia de revisión, no en un carril de implementación"
+          : ctx.kind === "detached"
+            ? "HEAD está detached; no se puede resolver un carril"
+            : ctx.kind === "fix"
+              ? `la rama ${ctx.branch} es una urgencia fuera de OpenSpec`
+              : ctx.kind === "main"
+                ? `estás en ${MAIN_BRANCH}; usa --all o --lane <cambio> [bloque]`
+                : `la rama ${ctx.branch ?? "actual"} no corresponde a ningún carril OpenSpec`;
+      exitScopeError(`--self requiere estar dentro de un carril: ${detail}`, changes);
+    }
+    effectiveScope = "self";
+    focusChange = ctx.change;
+    focusBlock = ctx.block;
+  } else {
+    // Modo auto: en un carril usa `self`; en la rama principal usa `all`; en
+    // copia de revisión, HEAD detached, fix/<tema> o rama ajena no propone comando.
+    if (ctx.kind === "lane") {
+      effectiveScope = "self";
+      focusChange = ctx.change;
+      focusBlock = ctx.block;
+    } else if (ctx.kind === "main") {
+      effectiveScope = "all";
+    } else {
+      effectiveScope = ctx.kind;
+    }
+  }
+
   const lanes = changes
     .map((change) => laneFor(change, branches, mergedBranches, worktrees))
     .filter(Boolean);
-  const prs = lanes.length > 0 ? openPullRequests() : [];
-  const rows = [];
+  const needPrs = lanes.length > 0 || ctx.kind === "fix";
+  const prs = needPrs ? openPullRequests() : [];
+  const allRows = [];
   for (const change of changes) {
-    const lane = laneFor(change, branches, mergedBranches, worktrees);
+    const isFocused = effectiveScope === "all" || change === focusChange;
+    const lane =
+      (effectiveScope === "self" && change === focusChange && ctx.branch ? ctx.branch : null) ??
+      (effectiveScope === "lane" && change === focusChange && focusBlock !== null
+        ? laneForBlock(change, focusBlock, branches)
+        : null) ??
+      laneFor(change, branches, mergedBranches, worktrees);
     // Si el carril activo del cambio tiene worktree abierto y aún no está
     // mergeado, lee el `tasks.md` del worktree para mostrar el avance real
     // aunque `/estado` se invoque desde la raíz (`main`).
@@ -896,7 +1200,8 @@ async function buildEstado(historico = false) {
     const raw =
       (worktreeTasksPath ? await readFile(worktreeTasksPath, "utf8").catch(() => null) : null) ??
       (remoteTasksSpec ? gitOutput(["show", remoteTasksSpec]) : null) ??
-      (await readFile(path.join(CHANGES, change, "tasks.md"), "utf8").catch(() => null));
+      (await readFile(path.join(mainChangesDir, change, "tasks.md"), "utf8").catch(() => null)) ??
+      (await readFile(path.join(currentChangesDir, change, "tasks.md"), "utf8").catch(() => null));
     if (raw === null) continue;
     const plan = parseTaskPlan(raw, change);
     const review = readArtifactReview(raw);
@@ -908,6 +1213,12 @@ async function buildEstado(historico = false) {
     const allBlocks = [...new Set(plan.tareas.map((task) => task.bloque))]
       .filter(Number.isFinite)
       .sort((a, b) => a - b);
+    if (effectiveScope === "lane" && change === focusChange && focusBlock !== null && !allBlocks.includes(focusBlock)) {
+      exitScopeError(
+        `el cambio "${change}" no tiene bloque ${focusBlock}`,
+        allBlocks.map((b) => `${change} ${b}`),
+      );
+    }
     const openMergedBlocks = [];
     const unmergedBlocks = [];
     const blockPrs = new Map();
@@ -940,12 +1251,29 @@ async function buildEstado(historico = false) {
     }
     const pendingHardReview = pendingHardReviewFor(plan, taskReviews, unmergedBlocks, block, done, total);
     const pr = pullRequestFor(lane, prs);
-    const ci = pr ? ciState(pr.number, lane) : lane && prs === null ? "?" : "—";
+    // En vistas focalizadas (`self` / `lane`), no consulta el CI de los otros carriles.
+    const ci = !isFocused ? "—" : pr ? ciState(pr.number, lane) : lane && prs === null ? "?" : "—";
     const dirty = laneDirty(lane, worktrees);
     let estado = "listo";
     let motivo = "—";
     let mergeBlock = null;
-    if (ci === "rojo" || dirty === true) {
+    const focusedBlockTasks =
+      ctx.block !== null ? plan.tareas.filter((task) => task.bloque === ctx.block) : [];
+    const focusedBlockDone =
+      focusedBlockTasks.length > 0 && focusedBlockTasks.every((task) => task.estado === "hecha");
+    const isCurrentMergedLane =
+      effectiveScope === "self" &&
+      change === focusChange &&
+      ctx.branch &&
+      focusedBlockDone &&
+      mergedBranches.includes(ctx.branch);
+    if (unmergedBlocks.length > 1) {
+      estado = "bloqueado";
+      motivo = "dos bloques sin mergear del mismo cambio";
+    } else if (isCurrentMergedLane) {
+      estado = "mergeado";
+      motivo = `carril ya mergeado (cierra el worktree desde ${MAIN_BRANCH})`;
+    } else if (ci === "rojo" || dirty === true) {
       estado = "bloqueado";
       motivo = ci === "rojo" ? "CI rojo" : "árbol sucio";
     } else if (ci === "en curso") {
@@ -980,7 +1308,7 @@ async function buildEstado(historico = false) {
       change,
       done,
       total,
-      block,
+      block: focusBlock !== null && change === focusChange ? String(focusBlock) : block,
       lane,
       pr: pr?.number ?? null,
       prUnknown: lane !== null && prs === null,
@@ -998,22 +1326,99 @@ async function buildEstado(historico = false) {
       openMergedBlocks,
       unmergedBlocks,
       pendingCloseBlock,
+      remoteOnly: remoteOnlyLane,
     };
-    row.command = rowCommand(row, plan);
-    row.reason = commandReason(row, plan);
+    row.command = row.estado === "mergeado" ? "—" : rowCommand(row, plan);
+    row.reason = row.estado === "mergeado" ? row.motivo : commandReason(row, plan);
     row.sequence = userSequence(row, plan);
-    rows.push(row);
+    allRows.push(row);
   }
+
   const curation = curationPending(memory);
-  const chosen = rows.find((row) => row.command !== "—") ?? rows[0] ?? null;
-  const command = chosen?.command ??
-    (curation ? "/curar" : '/opsx-propose "<descripción>"');
-  const reason = chosen?.reason ??
-    (curation ? "hay una tanda de curación pendiente en MEMORY.md" : "no hay ningún cambio activo");
-  const archivedNames = await archivedChangeNames();
-  const hint = historico ? null : archivedHint(archivedNames);
-  if (historico) rows.push(...await archivedRows());
-  return { rows, command, reason, hint, curation };
+  const toOtherSummary = (row) => ({
+    change: row.change,
+    block: row.block,
+    lane: row.lane,
+    pr: row.pr,
+    estado: row.estado,
+    remoteOnly: Boolean(row.remoteOnly),
+  });
+
+  let rows = allRows;
+  let others = [];
+  let headerLine = null;
+  let command;
+  let reason;
+  let current = {
+    kind: ctx.kind,
+    change: focusChange,
+    block: focusBlock,
+    branch: ctx.branch,
+    worktree: gitCtx.currentWorktree,
+  };
+
+  if (effectiveScope === "all") {
+    const chosen = rows.find((row) => row.command !== "—") ?? rows[0] ?? null;
+    command = chosen?.command ?? (curation ? "/curar" : '/opsx-propose "<descripción>"');
+    reason = chosen?.reason ?? (curation ? "hay una tanda de curación pendiente en MEMORY.md" : "no hay ningún cambio activo");
+  } else if (effectiveScope === "self" || effectiveScope === "lane") {
+    rows = allRows.filter((row) => row.change === focusChange);
+    others = allRows.filter((row) => row.change !== focusChange).map(toOtherSummary);
+    const focused = rows[0] ?? null;
+    const blockLabel = focusBlock ?? focused?.block ?? "—";
+    const branchLabel = focused?.lane ?? ctx.branch ?? "sin rama";
+    headerLine = `CARRIL: ${focusChange} ${blockLabel} (${branchLabel})`;
+    current = {
+      kind: effectiveScope === "self" ? "lane" : "explicit-lane",
+      change: focusChange,
+      block: focusBlock ?? (Number.isFinite(Number(focused?.block)) ? Number(focused.block) : null),
+      branch: focused?.lane ?? ctx.branch,
+      worktree: effectiveScope === "self" ? gitCtx.currentWorktree : (focused?.lane ? worktrees.get(focused.lane) ?? null : null),
+    };
+    command = focused?.command ?? "—";
+    reason = focused?.reason ?? `sin tareas activas para ${focusChange}`;
+  } else {
+    // Contextos especiales: review-copy, detached, fix/<tema>, other-branch.
+    rows = [];
+    others = allRows.map(toOtherSummary);
+    command = "—";
+    if (effectiveScope === "review-copy") {
+      const label = ctx.change ? `${ctx.change} bloque ${ctx.block ?? "?"}` : path.basename(ctx.worktree);
+      headerLine = `COPIA DE REVISIÓN: ${label}`;
+      reason = "copia congelada de revisión (solo lectura)";
+    } else if (effectiveScope === "detached") {
+      headerLine = "CARRIL: — (HEAD detached)";
+      reason = "HEAD detached; resuelve el rebase o vuelve a una rama antes de continuar";
+    } else if (effectiveScope === "fix") {
+      const fixPr = pullRequestFor(ctx.branch, prs);
+      const fixCi = fixPr ? ciState(fixPr.number, ctx.branch) : prs === null ? "?" : "—";
+      const fixDirty = laneDirty(ctx.branch, worktrees);
+      const parts = [ctx.branch];
+      if (fixPr) parts.push(`#${fixPr.number}`);
+      if (fixCi !== "—") parts.push(`CI ${fixCi}`);
+      if (fixDirty === true) parts.push("árbol sucio");
+      headerLine = `URGENCIA: ${parts.join(" · ")}`;
+      reason = "urgencia fuera de OpenSpec (sin secuencia de cambio; registra revisión con trailers Review-*)";
+    } else {
+      headerLine = `CARRIL: — (${ctx.branch ?? "sin rama"})`;
+      reason = `la rama ${ctx.branch ?? "actual"} no corresponde a ningún carril OpenSpec`;
+    }
+  }
+
+  const archivedNames = await archivedChangeNames(mainChangesDir);
+  const hint = historico || effectiveScope !== "all" ? null : archivedHint(archivedNames);
+  if (historico && effectiveScope === "all") rows.push(...(await archivedRows(mainChangesDir)));
+  return {
+    scope: effectiveScope,
+    current,
+    headerLine,
+    rows,
+    others,
+    command,
+    reason,
+    hint,
+    curation: effectiveScope === "all" ? curation : null,
+  };
 }
 
 // ---------------------------------------------------------------- comandos.md (traza por cambio)
@@ -1235,7 +1640,44 @@ const COMMAND_CLI_FLAGS = new Set([
   "--nota",
   "--id",
   "--fetch",
+  "--self",
+  "--all",
+  "--lane",
+  "--json",
+  "--historial",
 ]);
+
+function parseScopeOptions(argv) {
+  const hasSelf = argv.includes("--self");
+  const hasAll = argv.includes("--all");
+  const laneIdx = argv.indexOf("--lane");
+  const hasLane = laneIdx !== -1;
+  const count = Number(hasSelf) + Number(hasAll) + Number(hasLane);
+  if (count > 1) {
+    console.error("usa solo uno de --self, --all o --lane <cambio> [bloque]");
+    process.exit(2);
+  }
+  if (hasSelf) return { scope: "self", laneChange: null, laneBlock: null };
+  if (hasAll) return { scope: "all", laneChange: null, laneBlock: null };
+  if (hasLane) {
+    const laneChange = argv[laneIdx + 1];
+    if (!laneChange || laneChange.startsWith("--")) {
+      console.error("uso: --lane <cambio> [bloque]");
+      process.exit(2);
+    }
+    const maybeBlock = argv[laneIdx + 2];
+    let laneBlock = null;
+    if (maybeBlock !== undefined && !maybeBlock.startsWith("--")) {
+      if (!/^\d+$/.test(maybeBlock) || Number(maybeBlock) < 1) {
+        console.error(`número de bloque inválido para --lane: "${maybeBlock}"`);
+        process.exit(2);
+      }
+      laneBlock = Number(maybeBlock);
+    }
+    return { scope: "lane", laneChange, laneBlock };
+  }
+  return { scope: "auto", laneChange: null, laneBlock: null };
+}
 
 function readCliFlagValue(argv, flag) {
   const index = argv.indexOf(flag);
@@ -1298,7 +1740,10 @@ if (cierreFlag !== -1) {
     process.exit(2);
   }
   fetchOriginIfRequested(process.argv.includes("--fetch"));
-  const { rows, command: nextCommand, reason } = await buildEstado(false);
+  const cierreScope = change
+    ? { scope: "lane-if-active", laneChange: change, laneBlock: null }
+    : parseScopeOptions(process.argv);
+  const { rows, command: nextCommand, reason } = await buildEstado(false, cierreScope);
   if (change && command) {
     await registerCommand({ change, command, estado, origin, autor, note });
   }
@@ -1323,16 +1768,25 @@ MOTIVO: ${reason}
 const estadoFlag = process.argv.indexOf("--estado");
 const historicoFlag = process.argv.includes("--historial");
 const fetchFlag = process.argv.includes("--fetch");
+const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
+  const scopeOptions = parseScopeOptions(process.argv);
   fetchOriginIfRequested(fetchFlag);
-  const { rows, command, reason, hint, curation } = await buildEstado(historicoFlag);
-  process.stdout.write(formatEstado(rows, command, reason, hint, curation), () => process.exit(0));
+  const state = await buildEstado(historicoFlag, scopeOptions);
+  const output = jsonFlag
+    ? formatEstadoJson(state)
+    : formatEstado(state.rows, state.command, state.reason, state.hint, state.curation, {
+        headerLine: state.headerLine,
+        others: state.others,
+      });
+  process.stdout.write(output, () => process.exit(0));
 }
 
 const siguienteFlag = process.argv.indexOf("--siguiente");
 if (siguienteFlag !== -1) {
+  const scopeOptions = parseScopeOptions(process.argv);
   fetchOriginIfRequested(fetchFlag);
-  const { command, reason } = await buildEstado(false);
+  const { command, reason } = await buildEstado(false, scopeOptions);
   process.stdout.write(`SIGUIENTE: ${command}
 MOTIVO: ${reason}
 `, () => process.exit(0));
@@ -1626,7 +2080,7 @@ function renderHistoryFile(changeName, entries, reviewNotes) {
 
 async function syncAndValidateTasks() {
   for (const entry of (await readdir(CHANGES, { withFileTypes: true })).sort((a, b) =>
-    a.name.localeCompare(b.name),
+    asciiCompare(a.name, b.name),
   )) {
     if (!entry.isDirectory()) continue;
     const changeName = entry.name;
