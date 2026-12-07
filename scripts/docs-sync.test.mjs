@@ -1885,3 +1885,89 @@ test("--estado --self omite llamadas gh pr view / run list para otros carriles",
   assert.doesNotMatch(calls, /pr view 20/);
   assert.doesNotMatch(calls, /cambio-b-1/);
 });
+
+test("--estado bloquea ante 2 rondas seguidas con la misma Review-Causa o 3 rondas y expone automation en --json", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  await writeFile(
+    path.join(root, "harness.config.json"),
+    JSON.stringify({
+      automation: {
+        openPr: "auto",
+        merge: "ask",
+        pauseAfterHard: false,
+        ambiguity: "fail",
+        domainCollision: "stop",
+      },
+    }),
+    "utf8",
+  );
+  // 2 rondas consecutivas con causa: test sobre el mismo alcance -> bloqueado temprano.
+  await writeFile(
+    tasksPath,
+    [
+      "# Tareas",
+      "",
+      "## 1. A",
+      "",
+      "- [x] 1.1 [HARD] Hecha (test: unit)",
+      "- [ ] 1.2 Pendiente (test: unit)",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:00 |",
+      "| 1.1 | CAMBIOS NECESARIOS · causa: test · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:10 |",
+      "| 1.1 (delta) | CAMBIOS NECESARIOS · causa: test · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:20 |",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const res = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado", "--json"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.automation.openPr, "auto");
+  assert.equal(parsed.automation.pauseAfterHard, false);
+  assert.equal(parsed.rows[0].estado, "bloqueado");
+  assert.match(parsed.rows[0].motivo, /misma Review-Causa \(test\) en 2 rondas de 1\.1/);
+  assert.equal(parsed.command, "—");
+
+  // 3 rondas con causas distintas también bloquea por tope de 3 rondas.
+  await writeFile(
+    tasksPath,
+    [
+      "# Tareas",
+      "",
+      "## 1. A",
+      "",
+      "- [x] 1.1 [HARD] Hecha (test: unit)",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:00 |",
+      "| 1.1 | CAMBIOS NECESARIOS · causa: brief · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:10 |",
+      "| 1.1 (delta) | CAMBIOS NECESARIOS · causa: test · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:20 |",
+      "| 1.1 (delta) | CAMBIOS NECESARIOS · causa: alcance · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-07 10:30 |",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const res3 = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado", "--json"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(res3.status, 0, res3.stderr);
+  const parsed3 = JSON.parse(res3.stdout);
+  assert.equal(parsed3.rows[0].estado, "bloqueado");
+  assert.match(parsed3.rows[0].motivo, /tope de 3 rondas en revisión de 1\.1/);
+  assert.equal(parsed3.command, "—");
+});

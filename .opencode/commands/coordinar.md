@@ -38,16 +38,16 @@ Pasa siempre estas claves exactas (el implementer las copia literales como trail
 - `Brief-Ronda`: solo en un delta de revisión.
 
 ## Paradas y cierre de bloque
-6. **Paradas**: informa con una línea de motivo y termina el bucle.
-   - Tarea `[HARD]` recién revisada (no encadenes la siguiente sin que el usuario la vea).
-   - Tercera ronda de `CAMBIOS NECESARIOS` en la misma tarea (tope obligatorio de `revisar`: no se lanza una cuarta sin autorización del usuario).
+6. **Paradas**: informa con una línea de motivo y termina el bucle. **No preguntes al usuario fuera de la lista cerrada**: solo en puertas en `"ask"` de `automation` (`openPr`, `merge`), triaje de hallazgos que cambien alcance/contrato, bloqueos reales de esta lista o edición de contratos (`AGENTS.md`, `.opencode/**`, `harness.config.json`).
+   - Tarea `[HARD]` recién revisada **solo si `automation.pauseAfterHard` es `true`** (por defecto); con `false`, continúa automáticamente con la siguiente tarea del bloque tras `APROBADO`.
+   - Tercera ronda de `CAMBIOS NECESARIOS` o **dos rondas seguidas con la misma `Review-Causa`** en el mismo alcance (tope obligatorio de `revisar`: no se lanza otra sin autorización del usuario).
    - `permission.rejected` o permiso que necesita al usuario.
    - Hallazgo que no está en el plan (triaje: `Ahora`, `Bloque`, `Después`, `Fuera`).
-   - Fichero de un dominio en colisión con otro carril.
+   - Fichero o `> Dominios:` en colisión con otro carril (detectado por `worktree-deps open` según `automation.domainCollision`).
    - CI en rojo que el reintento no arregla.
    - Fin del bloque o de la tarea suelta.
    - Umbral de contexto: checkpoint en `MEMORY.md` al 75–80 %, parar al 85–87 %.
-7. **Al cerrar el bloque**: revisión pendiente del bloque para NORMAL/`[FAST]`, suite completa, `node scripts/docs-sync.mjs --check` en el carril (valida sin escribir `docs/index.md` ni `MEMORY.md`), push, pregunta si abrir el PR y, si se abre, espera su CI. No hace falta sincronizar índices tras cada bloque: `docs/index.md` y `MEMORY.md` se sincronizan automáticamente en `{{mainBranch}}` al cerrar/archivar el cambio (`/curar` y `/opsx-archive`). **No lances deploy por bloque**: los merges no despliegan. Al cerrar el carril, si el proyecto tiene deploy, lánzalo y espera. No edites `MEMORY.md` a mano; las cifras las ajusta `docs-sync` en `{{mainBranch}}`.
+7. **Al cerrar el bloque**: revisión pendiente del bloque para NORMAL/`[FAST]`, suite completa, `node scripts/docs-sync.mjs --check` en el carril (valida sin escribir `docs/index.md` ni `MEMORY.md`), push, y según `automation.openPr`: si es `"auto"`, abre la PR y espera su CI sin preguntar; si es `"ask"`, pregunta si abrir la PR y, si se abre, espera su CI. No hace falta sincronizar índices tras cada bloque: `docs/index.md` y `MEMORY.md` se sincronizan automáticamente en `{{mainBranch}}` al cerrar/archivar el cambio (`/curar` y `/opsx-archive`). **No lances deploy por bloque**: los merges no despliegan. Al cerrar el carril, si el proyecto tiene deploy, lánzalo y espera. No edites `MEMORY.md` a mano; las cifras las ajusta `docs-sync` en `{{mainBranch}}`.
 8. **Curación**: `/curar <cambio>` se ejecuta al cerrar el cambio, no al cerrar cada bloque.
 9. **Salida**: una línea por tarea (id, nivel, modelo, resultado, coste) y, al final, qué tareas quedan pendientes del bloque o de la tarea y por qué se paró.
 

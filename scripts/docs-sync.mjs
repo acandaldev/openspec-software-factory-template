@@ -46,6 +46,14 @@ import path from "node:path";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CONFIG_PATH = path.join(ROOT, "harness.config.json");
 
+const DEFAULT_AUTOMATION = {
+  openPr: "ask",
+  merge: "ask",
+  pauseAfterHard: true,
+  ambiguity: "fail",
+  domainCollision: "stop",
+};
+
 const DEFAULT_DOCS_CONFIG = {
   dir: "docs",
   indexFile: "docs/index.md",
@@ -54,6 +62,7 @@ const DEFAULT_DOCS_CONFIG = {
   changesDir: "openspec/changes",
   mainBranch: "main",
   reviewCopyDir: ".review",
+  automation: { ...DEFAULT_AUTOMATION },
   excludedDirs: {},
   limits: {
     maxResultChars: 240,
@@ -78,6 +87,10 @@ async function loadDocsConfig() {
     ...DEFAULT_DOCS_CONFIG,
     ...docs,
     reviewCopyDir: parsed?.reviewCopyDir ?? docs.reviewCopyDir ?? DEFAULT_DOCS_CONFIG.reviewCopyDir,
+    automation: {
+      ...DEFAULT_AUTOMATION,
+      ...(parsed?.automation ?? {}),
+    },
     excludedDirs: docs.excludedDirs ?? DEFAULT_DOCS_CONFIG.excludedDirs,
     limits: {
       ...DEFAULT_DOCS_CONFIG.limits,
@@ -955,6 +968,55 @@ function readTaskReviews(tasksText, plan) {
   return verdicts;
 }
 
+// Detecta bloqueo de revisión en `## Revisiones`: 3 rondas consecutivas de
+// `CAMBIOS NECESARIOS` sobre el mismo alcance, o 2 rondas consecutivas con la
+// misma `causa: <brief|regla|test|alcance>` (corta antes de quemar una 3.ª).
+function readReviewBlock(tasksText) {
+  const lines = tasksText.replace(/\r\n/g, "\n").split("\n");
+  const historyByScope = new Map();
+  let inRevisiones = false;
+  for (const line of lines) {
+    if (/^##\s+Revisiones\b/.test(line)) {
+      inRevisiones = true;
+      continue;
+    }
+    if (inRevisiones && /^##\s+/.test(line)) break;
+    if (!inRevisiones || !line.startsWith("|")) continue;
+    const match = /^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|/.exec(line);
+    if (!match) continue;
+    const rawScope = match[1].trim();
+    const rawVerdict = match[2].trim();
+    if (/^alcance$/i.test(rawScope) || /^-+$/.test(rawScope) || /^artefactos$/i.test(rawScope)) {
+      continue;
+    }
+    const scopeKey = rawScope.replace(/\s*\(delta\)\s*/gi, "").replace(/\s+/g, " ").trim();
+    if (!historyByScope.has(scopeKey)) historyByScope.set(scopeKey, []);
+    const approved = /^aprobado\b/i.test(rawVerdict);
+    const causeMatch = /\bcausa:\s*([a-z0-9_-]+)/i.exec(rawVerdict);
+    historyByScope.get(scopeKey).push({
+      approved,
+      cause: causeMatch ? causeMatch[1].toLowerCase() : null,
+    });
+  }
+
+  for (const [scope, rounds] of historyByScope) {
+    let trailingChanges = 0;
+    const trailingCauses = [];
+    for (let i = rounds.length - 1; i >= 0; i -= 1) {
+      if (rounds[i].approved) break;
+      trailingChanges += 1;
+      trailingCauses.push(rounds[i].cause);
+    }
+    if (trailingChanges >= 3) {
+      return { scope, rounds: trailingChanges, cause: trailingCauses[0] };
+    }
+    if (trailingChanges >= 2 && trailingCauses[0] && trailingCauses[0] === trailingCauses[1]) {
+      return { scope, rounds: trailingChanges, cause: trailingCauses[0] };
+    }
+  }
+  return null;
+}
+
 function pendingHardReviewFor(plan, taskReviews, unmergedBlocks, currentBlock, done, total) {
   const activeBlock = Number(currentBlock);
   for (const task of plan.tareas) {
@@ -1051,6 +1113,7 @@ function formatEstadoJson(state) {
     {
       scope: state.scope,
       current: state.current,
+      automation: DOCS_CONFIG.automation,
       rows: state.rows.map(serializeRow),
       others: state.others,
       command: state.command,
@@ -1250,6 +1313,7 @@ async function buildEstado(historico = false, options = {}) {
       blockUnmerged = completeLane !== null && !mergedBranches.includes(completeLane);
     }
     const pendingHardReview = pendingHardReviewFor(plan, taskReviews, unmergedBlocks, block, done, total);
+    const reviewBlock = readReviewBlock(raw);
     const pr = pullRequestFor(lane, prs);
     // En vistas focalizadas (`self` / `lane`), no consulta el CI de los otros carriles.
     const ci = !isFocused ? "—" : pr ? ciState(pr.number, lane) : lane && prs === null ? "?" : "—";
@@ -1273,6 +1337,12 @@ async function buildEstado(historico = false, options = {}) {
     } else if (isCurrentMergedLane) {
       estado = "mergeado";
       motivo = `carril ya mergeado (cierra el worktree desde ${MAIN_BRANCH})`;
+    } else if (reviewBlock) {
+      estado = "bloqueado";
+      motivo =
+        reviewBlock.rounds >= 3
+          ? `tope de 3 rondas en revisión de ${reviewBlock.scope}`
+          : `misma Review-Causa (${reviewBlock.cause}) en 2 rondas de ${reviewBlock.scope}`;
     } else if (ci === "rojo" || dirty === true) {
       estado = "bloqueado";
       motivo = ci === "rojo" ? "CI rojo" : "árbol sucio";

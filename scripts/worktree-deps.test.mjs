@@ -472,3 +472,100 @@ test("unlink limpia .codegraph del worktree antes de retirarlo", async (t) => {
   assert.match(res.stdout, /(UNINIT|CLEAN) \.codegraph/);
   assert.equal(fs.existsSync(path.join(wt, ".codegraph")), false);
 });
+
+test("open empuja main automáticamente si solo lleva commits de openspec/changes/<cambio>/ y rechaza otros", async (t) => {
+  const { root } = await setupLaneFixture(t);
+  const remote = path.join(path.dirname(root), "origin.git");
+  assert.equal(git(path.dirname(root), ["init", "--bare", remote]).status, 0);
+  assert.equal(git(root, ["remote", "add", "origin", remote]).status, 0);
+  assert.equal(git(root, ["push", "-u", "origin", "main"]).status, 0);
+
+  // Commit local en main SOLO dentro de openspec/changes/demo/ -> open empuja automáticamente.
+  await writeFile(path.join(root, "openspec", "changes", "demo", "nota.md"), "aprobado\n", "utf8");
+  assert.equal(git(root, ["add", "."]).status, 0);
+  assert.equal(commit(root, "docs(openspec): aprueba demo").status, 0);
+
+  const okOpen = runScript(["open", "demo", "1", "--root", root, "--no-codegraph"]);
+  assert.equal(okOpen.status, 0, okOpen.stderr || okOpen.stdout);
+  assert.match(okOpen.stdout, /PUSH main \(solo openspec\/changes\/demo\/\)/);
+  assert.match(okOpen.stdout, /OPEN feat\/demo-1/);
+
+  // Si main tiene un commit fuera de openspec/changes/demo/, open sigue rechazando.
+  await writeFile(path.join(root, "fuera.txt"), "x\n", "utf8");
+  assert.equal(git(root, ["add", "fuera.txt"]).status, 0);
+  assert.equal(commit(root, "chore: cambio fuera").status, 0);
+  const badOpen = runScript(["open", "demo", "1", "--root", root, "--no-codegraph"]);
+  assert.notEqual(badOpen.status, 0);
+  assert.match(badOpen.stderr, /main no está en 0 0 respecto a origin\/main/);
+});
+
+test("open detecta colisiones de Dominios contra otro carril abierto (stop y warn)", async (t) => {
+  const { root } = await setupLaneFixture(t, {
+    tasks: [
+      "# Tareas demo",
+      "",
+      "## 1. Base",
+      "> Entrega: esquema · Dominios: migraciones, Program.cs",
+      "",
+      "- [ ] 1.1 Esquema",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-12-07 10:00 |",
+      "",
+    ].join("\n"),
+  });
+  // Segundo cambio que comparte el dominio `migraciones`.
+  await mkdir(path.join(root, "openspec", "changes", "otro"), { recursive: true });
+  await writeFile(
+    path.join(root, "openspec", "changes", "otro", "tasks.md"),
+    [
+      "# Tareas otro",
+      "",
+      "## 1. Otro",
+      "> Entrega: catálogo · Dominios: Migraciones, front-ui",
+      "",
+      "- [ ] 1.1 Catálogo",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-12-07 10:00 |",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  assert.equal(git(root, ["add", "."]).status, 0);
+  assert.equal(commit(root, "docs: añade cambio otro").status, 0);
+
+  // Abre demo 1 y crea un commit para que no sea ancestro de main.
+  assert.equal(
+    runScript(["open", "demo", "1", "--root", root, "--no-fetch", "--no-codegraph"]).status,
+    0,
+  );
+  const demoLane = path.join(root, "paralelo", "demo-1");
+  await writeFile(path.join(demoLane, "mig.txt"), "1\n", "utf8");
+  assert.equal(git(demoLane, ["add", "mig.txt"]).status, 0);
+  assert.equal(commit(demoLane, "feat: migracion").status, 0);
+
+  // Por defecto (`domainCollision: "stop"`), abrir `otro 1` falla por colisión en `Migraciones`.
+  const blocked = runScript(["open", "otro", "1", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /Colisión de dominios con demo bloque 1 .*Migraciones/i);
+
+  // Con `domainCollision: "warn"`, avisa y abre el carril.
+  const cfgPath = path.join(root, "harness.config.json");
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  cfg.automation = { domainCollision: "warn" };
+  await writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+  assert.equal(git(root, ["add", "harness.config.json"]).status, 0);
+  assert.equal(commit(root, "chore: domainCollision warn").status, 0);
+
+  const warned = runScript(["open", "otro", "1", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.equal(warned.status, 0, warned.stderr || warned.stdout);
+  assert.match(warned.stdout, /WARN colisión de dominios con demo bloque 1/i);
+  assert.match(warned.stdout, /OPEN feat\/otro-1/);
+});

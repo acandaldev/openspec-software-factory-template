@@ -64,10 +64,23 @@ function parseArgs(argv) {
   throw new Error(USAGE);
 }
 
+const DEFAULT_AUTOMATION = {
+  openPr: "ask",
+  merge: "ask",
+  pauseAfterHard: true,
+  ambiguity: "fail",
+  domainCollision: "stop",
+};
+
 function loadHarnessConfig(root) {
   const configPath = path.join(root, "harness.config.json");
   if (!fs.existsSync(configPath)) {
-    return { sharedDirs: [], mainBranch: "main", changesDir: "openspec/changes" };
+    return {
+      sharedDirs: [],
+      mainBranch: "main",
+      changesDir: "openspec/changes",
+      automation: { ...DEFAULT_AUTOMATION },
+    };
   }
   const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
   const entries = Array.isArray(parsed?.worktree?.sharedDirs) ? parsed.worktree.sharedDirs : [];
@@ -76,7 +89,11 @@ function loadHarnessConfig(root) {
   );
   const mainBranch = parsed?.docs?.mainBranch || "main";
   const changesDir = parsed?.docs?.changesDir || "openspec/changes";
-  return { sharedDirs, mainBranch, changesDir };
+  const automation = {
+    ...DEFAULT_AUTOMATION,
+    ...(parsed?.automation ?? {}),
+  };
+  return { sharedDirs, mainBranch, changesDir, automation };
 }
 
 function normalizedFileHash(filePath) {
@@ -409,10 +426,115 @@ function readArtifactReviewApproved(tasksPath) {
   return verdict !== null && /^aprobado\b/i.test(verdict);
 }
 
+function parseBlockDomains(tasksText, blockNum) {
+  if (!tasksText) return [];
+  const lines = tasksText.replace(/\r\n/g, "\n").split("\n");
+  let inTarget = false;
+  const domains = [];
+  for (const rawLine of lines) {
+    const b = /^##\s+(\d+)\.\s*(.+)$/.exec(rawLine);
+    if (b) {
+      inTarget = Number(b[1]) === blockNum;
+      continue;
+    }
+    if (/^##\s+/.test(rawLine)) {
+      if (inTarget) break;
+      continue;
+    }
+    if (!inTarget || !rawLine.trim().startsWith(">")) continue;
+    const content = rawLine.trim().replace(/^>\s*/, "");
+    for (const segment of content.split(/\s*(?:·|\||;)\s*/)) {
+      const m = /^dominios?:\s*(.+)$/i.exec(segment);
+      if (!m) continue;
+      for (const item of m[1].split(",").map((s) => s.trim()).filter(Boolean)) {
+        domains.push(item);
+      }
+    }
+  }
+  return domains;
+}
+
+function listActiveRemoteLaneRefs(root, mainBranch) {
+  const res = git(root, ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]);
+  if (res.status !== 0) return [];
+  return (res.stdout ?? "")
+    .split("\n")
+    .map((s) => s.trim())
+    .filter((ref) => ref.startsWith("origin/") && ref !== "origin/HEAD" && ref !== `origin/${mainBranch}`);
+}
+
+function findDomainCollisions({ root, change, blockNum, plan, branches, byBranch, targetBase, mainBranch, changesDir }) {
+  const currentBlock = (plan.bloques ?? []).find((b) => b.numero === blockNum);
+  const currentDomains = new Map();
+  for (const d of currentBlock?.dominios ?? []) {
+    const key = d.trim().toLowerCase();
+    if (key) currentDomains.set(key, d.trim());
+  }
+  if (currentDomains.size === 0) return [];
+
+  // Recoge carriles abiertos de OTROS cambios (locales y remotos sin copia local).
+  const candidates = [];
+  const seenBranch = new Set();
+  const addCandidate = (branchShort, ref) => {
+    const m = /^(?:feat|paralelo)\/([a-z0-9][a-z0-9-]*)-(\d+)$/i.exec(branchShort);
+    if (!m) return;
+    const otherChange = m[1];
+    const otherBlock = Number(m[2]);
+    if (otherChange === change) return;
+    if (seenBranch.has(branchShort)) return;
+    seenBranch.add(branchShort);
+    // Solo carriles sin mergear en targetBase.
+    const anc = git(root, ["merge-base", "--is-ancestor", ref, targetBase]);
+    if (anc.status === 0) return;
+    candidates.push({ otherChange, otherBlock, branchShort, ref });
+  };
+
+  for (const b of branches) addCandidate(b, b);
+  for (const ref of listActiveRemoteLaneRefs(root, mainBranch)) {
+    addCandidate(ref.slice("origin/".length), ref);
+  }
+
+  const normalizedChangesDir = changesDir.replace(/\\/g, "/");
+  const collisions = [];
+  for (const cand of candidates) {
+    const wt = byBranch.get(cand.branchShort);
+    let raw = null;
+    if (wt) {
+      const wtTasks = path.join(wt, changesDir, cand.otherChange, "tasks.md");
+      if (fs.existsSync(wtTasks)) raw = fs.readFileSync(wtTasks, "utf8");
+    }
+    if (raw === null) {
+      const show = git(root, ["show", `${cand.ref}:${normalizedChangesDir}/${cand.otherChange}/tasks.md`]);
+      if (show.status === 0) raw = show.stdout;
+    }
+    if (raw === null) {
+      const localTasks = path.join(root, changesDir, cand.otherChange, "tasks.md");
+      if (fs.existsSync(localTasks)) raw = fs.readFileSync(localTasks, "utf8");
+    }
+    const otherDomains = parseBlockDomains(raw, cand.otherBlock);
+    const shared = [];
+    for (const d of otherDomains) {
+      const key = d.trim().toLowerCase();
+      if (currentDomains.has(key) && !shared.includes(currentDomains.get(key))) {
+        shared.push(currentDomains.get(key));
+      }
+    }
+    if (shared.length > 0) {
+      collisions.push({
+        change: cand.otherChange,
+        block: cand.otherBlock,
+        ref: cand.ref,
+        domains: shared,
+      });
+    }
+  }
+  return collisions;
+}
+
 function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
   const blockNum = validateLaneArgs(change, block);
   assertMainRepositoryRoot(root);
-  const { sharedDirs, mainBranch, changesDir } = loadHarnessConfig(root);
+  const { sharedDirs, mainBranch, changesDir, automation } = loadHarnessConfig(root);
 
   if (!refExists(root, `refs/heads/${mainBranch}`)) {
     throw new Error(`La rama principal configurada ("${mainBranch}") no existe en el repositorio.`);
@@ -435,9 +557,29 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
     );
     const [behind, ahead] = counts.split(/\s+/).map(Number);
     if (ahead !== 0) {
-      throw new Error(
-        `${mainBranch} no está en 0 0 respecto a origin/${mainBranch} (${behind} detrás, ${ahead} delante).`,
-      );
+      const allowedPrefix = `${changesDir.replace(/\\/g, "/")}/${change}/`;
+      const changedFiles =
+        behind === 0
+          ? gitMust(root, ["diff", "--name-only", `origin/${mainBranch}..${mainBranch}`], "diff con origin")
+              .split("\n")
+              .map((s) => s.trim().replace(/\\/g, "/"))
+              .filter(Boolean)
+          : [];
+      const onlyApprovedChangeDocs =
+        behind === 0 &&
+        changedFiles.length > 0 &&
+        changedFiles.every((file) => file.startsWith(allowedPrefix));
+      if (!onlyApprovedChangeDocs) {
+        throw new Error(
+          `${mainBranch} no está en 0 0 respecto a origin/${mainBranch} (${behind} detrás, ${ahead} delante).`,
+        );
+      }
+      if (dryRun) {
+        console.log(`DRY-RUN push ${mainBranch} (solo ${allowedPrefix})`);
+      } else {
+        gitMust(root, ["push", "origin", mainBranch], `git push origin ${mainBranch}`);
+        console.log(`PUSH ${mainBranch} (solo ${allowedPrefix})`);
+      }
     }
     if (behind !== 0) {
       const currentBranch = git(root, ["symbolic-ref", "--short", "HEAD"]);
@@ -564,6 +706,30 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
           if (err instanceof Error && err.message.startsWith("Ya hay una PR")) throw err;
         }
       }
+    }
+  }
+
+  const collisions = findDomainCollisions({
+    root,
+    change,
+    blockNum,
+    plan,
+    branches,
+    byBranch,
+    targetBase,
+    mainBranch,
+    changesDir,
+  });
+  if (collisions.length > 0) {
+    const summary = collisions
+      .map((c) => `${c.change} bloque ${c.block} (${c.ref}): ${c.domains.join(", ")}`)
+      .join("; ");
+    if (automation.domainCollision === "warn") {
+      console.log(`WARN colisión de dominios con ${summary}`);
+    } else {
+      throw new Error(
+        `Colisión de dominios con ${summary}. Espera al merge de ese carril o cambia automation.domainCollision a "warn".`,
+      );
     }
   }
 

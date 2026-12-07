@@ -6,7 +6,7 @@ Usa el subagente `openspec-reviewer` para revisar el cambio OpenSpec indicado.
 
 Cambio: `$ARGUMENTS`
 
-Si no se indica ningún cambio, usa el único cambio activo o pregunta cuál de los disponibles.
+Si no se indica ningún cambio, usa el único cambio activo; si hay varios, sigue `automation.ambiguity` (`"fail"` por defecto: lista y para sin preguntar; `"ask"`: pregunta una vez). No preguntes al usuario fuera de la lista cerrada (solo triaje de alcance/contrato en el paso 3 del cierre).
 
 Es la **puerta de entrada** del cambio. No la repitas al cerrar si los artefactos no cambiaron: `--estado` ya exige `APROBADO` para recomendar el archivo. `/opsx-verify` es opcional y advisory; no forma parte de la secuencia estándar.
 

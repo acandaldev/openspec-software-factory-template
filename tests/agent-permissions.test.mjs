@@ -115,3 +115,14 @@ test("implementer deniega editar contratos del harness y opencode.jsonc exige co
   const reviewer = await readAgent("reviewer");
   assert.match(reviewer, /AGENTS\.md.*Brief-Ficheros.*CRITICAL/);
 });
+
+test("opencode.jsonc exige confirmación en puertas de PR y merge por defecto", async () => {
+  const config = JSON.parse(await readFile(path.join(ROOT, "opencode.jsonc"), "utf8"));
+  const perms = config.permissions ?? [];
+  for (const resource of ["gh pr create*", "gh pr merge*"]) {
+    assert.ok(
+      perms.some((p) => p.action === "shell" && p.resource === resource && p.effect === "ask"),
+      `opencode.jsonc no exige ask sobre ${resource}`,
+    );
+  }
+});

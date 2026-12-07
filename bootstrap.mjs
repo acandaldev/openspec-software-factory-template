@@ -466,6 +466,13 @@ async function main() {
       reviewFast: values.reviewFast,
     },
     reviewCopyDir: values.reviewCopyDir,
+    automation: {
+      openPr: "ask",
+      merge: "ask",
+      pauseAfterHard: true,
+      ambiguity: "fail",
+      domainCollision: "stop",
+    },
     docs: {
       dir: "docs",
       indexFile: "docs/index.md",
