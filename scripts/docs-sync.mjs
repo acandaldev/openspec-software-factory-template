@@ -384,9 +384,12 @@ function planProblems(plan) {
         problems.push(
           `dependencia invertida entre bloques: ${t.id} (bloque ${t.bloque}) depende de ${d} (bloque ${target.bloque})`,
         );
-      } else if (!t.externa && target.externa && (t.depsExplicitas ?? []).includes(d)) {
+      } else if (!t.externa && target.externa) {
+        const explicita = (t.depsExplicitas ?? []).includes(d);
         problems.push(
-          `tarea ${t.id}: no puede depender explícitamente de la verificación externa ${d}; se verifica tras desplegar y no bloquea tareas implementables`,
+          explicita
+            ? `tarea ${t.id}: no puede depender explícitamente de la verificación externa ${d}; se verifica tras desplegar y no bloquea tareas implementables`
+            : `tarea ${t.id}: hereda la dependencia implícita de la verificación externa ${d} (mismo bloque); la verificación externa va al final del bloque`,
         );
       }
     }
@@ -878,7 +881,7 @@ function userSequence(row, plan) {
     // verificación externa se ejecuta tras desplegar y no la cierra el implementer.
     const done =
       !pendingReviewInBlock &&
-      tasks.length > 0 &&
+      implementationTasks.length > 0 &&
       implementationTasks.every((task) => task.estado === "hecha");
     const merged = done && !unmergedBlocks.includes(block);
     // El tramo del bloque en curso usa el comando real (`/coordinar` con tarea

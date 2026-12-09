@@ -2187,7 +2187,7 @@ test("--plan falla si (externa) no declara (test: none)", async () => {
   assert.match(unit.stderr, /\(externa\) exige \(test: none\)/);
 });
 
-test("--plan falla si una tarea no externa depende explícitamente de una (externa)", async () => {
+test("--plan falla si una tarea no externa depende de una (externa), explícita o implícitamente", async () => {
   const project = await makeProject(CANONICAL_HISTORY);
   await writeFile(
     project.tasks,
@@ -2201,14 +2201,29 @@ test("--plan falla si una tarea no externa depende explícitamente de una (exter
     /no puede depender explícitamente de la verificación externa 1\.1/,
   );
 
-  // La dependencia implícita dentro del bloque no cuenta para la regla.
+  // Con la (externa) antes en el mismo bloque, la implementable hereda la
+  // dependencia implícita y el mensaje lo distingue de la explícita.
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Verificar (test: none) (externa)\n- [ ] 1.2 Implementar (test: unit)\n",
+    "utf8",
+  );
+  const implicit = runPlan(project.root);
+  assert.equal(implicit.status, 1);
+  assert.match(
+    implicit.stderr,
+    /tarea 1\.2: hereda la dependencia implícita de la verificación externa 1\.1 \(mismo bloque\)/,
+  );
+  assert.doesNotMatch(implicit.stderr, /explícitamente/);
+
+  // La externa al final del bloque no bloquea a la implementable anterior.
   await writeFile(
     project.tasks,
     "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Implementar (test: unit)\n- [ ] 1.2 Verificar (test: none) (externa)\n",
     "utf8",
   );
-  const implicit = runPlan(project.root);
-  assert.equal(implicit.status, 0, implicit.stderr);
+  const last = runPlan(project.root);
+  assert.equal(last.status, 0, last.stderr);
 });
 
 async function makeEstadoProjectExterna() {
@@ -2341,4 +2356,48 @@ test("--estado marca mergear bloque N hecho y el carril mergeado con la verifica
   assert.match(laneOut, /^\[siguiente\] verificación externa \(1\.2\)$/m);
   assert.match(laneOut, /^\[pendiente\] \/opsx-archive nuevo$/m);
   assert.doesNotMatch(laneOut, /^COMANDO: \/coordinar/m);
+});
+
+async function makeEstadoProjectSoloExterna() {
+  const root = await makeEstadoProjectNuevo();
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [ ] 1.1 Verificar en pre (test: none) (externa)",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |",
+    "",
+  ].join("\n");
+  await writeFile(path.join(root, "openspec", "changes", "nuevo", "tasks.md"), tasks, "utf8");
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "externa"],
+    { cwd: root, encoding: "utf8" },
+  );
+  return root;
+}
+
+test("--estado no da por hecho un bloque con solo tareas (externa) y muestra su verificación", async () => {
+  const root = await makeEstadoProjectSoloExterna();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+
+  // Sin tarea implementable no hay bloque implementado: el conjunto vacío de
+  // implementables no puede marcar `[hecho]` el paso de /coordinar.
+  assert.match(out, /^\[pendiente\] \/coordinar nuevo 1$/m);
+  assert.doesNotMatch(out, /^\[hecho\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] verificación externa \(1\.1\)$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
 });
