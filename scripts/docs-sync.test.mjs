@@ -2127,3 +2127,218 @@ test("--decide devuelve acción, lote por nivel, modelo, revisión del primer lo
   assert.equal(dClose.action, "close-block");
   assert.equal(dClose.prompt, "confirm-open-pr");
 });
+
+// --------------------------------------------------------------- (externa)
+// Una tarea `(externa)` se verifica tras desplegar: no la puede cerrar el
+// implementer y `docs-sync` no debe proponerla a `/coordinar` ni archivar el
+// cambio mientras siga pendiente.
+const EXTERNAL_PLAN_TASKS = `# Tareas
+
+## 1. Implementación
+> Entrega: código · Dominios: backend
+
+- [x] 1.1 Base
+- [ ] 1.2 Siguiente
+- [ ] 1.3 Verificar en pre (cubre escenario: despliegue). \`(test: none)\` \`(externa)\`
+`;
+
+test("--plan marca (externa), la excluye de siguientes y la expone en externas", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  await writeFile(project.tasks, EXTERNAL_PLAN_TASKS, "utf8");
+
+  const result = runPlan(project.root);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  const byId = new Map(plan.tareas.map((t) => [t.id, t]));
+  assert.equal(byId.get("1.3").externa, true);
+  assert.equal(byId.get("1.2").externa, false);
+  assert.ok(!byId.get("1.3").texto.includes("(externa)"), byId.get("1.3").texto);
+  assert.ok(!byId.get("1.3").texto.includes("test: none"), byId.get("1.3").texto);
+  assert.deepEqual(plan.externas, ["1.3"]);
+  assert.deepEqual(plan.siguientes.map((t) => t.id), ["1.2"]);
+
+  // Con la última implementable hecha, la externa pendiente no se propone.
+  await writeFile(project.tasks, EXTERNAL_PLAN_TASKS.replace("- [ ] 1.2", "- [x] 1.2"), "utf8");
+  const done = runPlan(project.root);
+  assert.equal(done.status, 0, done.stderr);
+  const donePlan = JSON.parse(done.stdout);
+  assert.deepEqual(donePlan.siguientes, []);
+  assert.deepEqual(donePlan.externas, ["1.3"]);
+});
+
+test("--plan falla si (externa) no declara (test: none)", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Verificar (externa)\n",
+    "utf8",
+  );
+  const missing = runPlan(project.root);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /\(externa\) exige \(test: none\)/);
+
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Verificar (test: unit) (externa)\n",
+    "utf8",
+  );
+  const unit = runPlan(project.root);
+  assert.equal(unit.status, 1);
+  assert.match(unit.stderr, /\(externa\) exige \(test: none\)/);
+});
+
+test("--plan falla si una tarea no externa depende explícitamente de una (externa)", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Verificar (test: none) (externa)\n- [ ] 1.2 Implementar (test: unit) (dep: 1.1)\n",
+    "utf8",
+  );
+  const explicit = runPlan(project.root);
+  assert.equal(explicit.status, 1);
+  assert.match(
+    explicit.stderr,
+    /no puede depender explícitamente de la verificación externa 1\.1/,
+  );
+
+  // La dependencia implícita dentro del bloque no cuenta para la regla.
+  await writeFile(
+    project.tasks,
+    "# Tareas\n\n## 1. A\n\n- [ ] 1.1 Implementar (test: unit)\n- [ ] 1.2 Verificar (test: none) (externa)\n",
+    "utf8",
+  );
+  const implicit = runPlan(project.root);
+  assert.equal(implicit.status, 0, implicit.stderr);
+});
+
+async function makeEstadoProjectExterna() {
+  const root = await makeEstadoProjectNuevo();
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "- [x] 1.1 Implementada",
+    "- [ ] 1.2 Verificar en pre (test: none) (externa)",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 12:00 |",
+    "| 1.1 (bloque 1) | APROBADO | Test/Modelo | ~1k tok | 2026-11-30 13:00 |",
+    "",
+  ].join("\n");
+  await writeFile(path.join(root, "openspec", "changes", "nuevo", "tasks.md"), tasks, "utf8");
+  spawnSync("git", ["add", "-A"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "externa"],
+    { cwd: root, encoding: "utf8" },
+  );
+  return root;
+}
+
+async function makeEstadoProjectExternaMerged() {
+  const root = await makeEstadoProjectExterna();
+  spawnSync("git", ["switch", "-c", "feat/nuevo-1"], { cwd: root, encoding: "utf8" });
+  await writeFile(path.join(root, "rama.txt"), "x\n", "utf8");
+  spawnSync("git", ["add", "rama.txt"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-m", "rama"],
+    { cwd: root, encoding: "utf8" },
+  );
+  spawnSync("git", ["switch", "main"], { cwd: root, encoding: "utf8" });
+  spawnSync(
+    "git",
+    ["-c", "user.email=test@example.test", "-c", "user.name=Test", "merge", "--no-ff", "feat/nuevo-1", "-m", "merge"],
+    { cwd: root, encoding: "utf8" },
+  );
+  return root;
+}
+
+test("--decide devuelve external-pending/noop cuando solo queda una verificación externa", async () => {
+  const root = await makeEstadoProjectExterna();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--decide"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const decision = JSON.parse(result.stdout);
+
+  assert.equal(decision.state, "external-pending");
+  assert.equal(decision.action, "noop");
+  assert.deepEqual(decision.tasks, ["1.2"]);
+  assert.equal(decision.reason, "verificación externa pendiente (1.2)");
+  assert.equal(decision.command, "—");
+});
+
+test("--estado no propone /coordinar ni archiva con una verificación externa pendiente", async () => {
+  const root = await makeEstadoProjectExterna();
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+
+  assert.match(out, /^COMANDO: —$/m);
+  assert.match(out, /^MOTIVO: verificación externa pendiente \(1\.2\)$/m);
+  assert.match(out, /\| externo \| verificación externa pendiente \(1\.2\) \|/);
+  assert.match(out, /^SECUENCIA nuevo · 1\/2$/m);
+  assert.match(out, /^\[hecho\] \/coordinar nuevo 1$/m);
+  assert.match(out, /^\[siguiente\] verificación externa \(1\.2\)$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+  assert.doesNotMatch(out, /^COMANDO: \/coordinar/m);
+
+  // El paso de verificación externa va antes del archivo.
+  const externalStep = out.indexOf("verificación externa (1.2)");
+  const archiveStep = out.indexOf("[pendiente] /opsx-archive nuevo");
+  assert.ok(externalStep !== -1 && externalStep < archiveStep);
+});
+
+test("--estado marca mergear bloque N hecho y el carril mergeado con la verificación externa pendiente", async () => {
+  const root = await makeEstadoProjectExternaMerged();
+  const fromMain = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(fromMain.status, 0, fromMain.stderr);
+  const mainOut = normalizeEstado(fromMain.stdout);
+  assert.match(mainOut, /^COMANDO: —$/m);
+  assert.match(mainOut, /^MOTIVO: verificación externa pendiente \(1\.2\)$/m);
+  assert.match(mainOut, /^\[hecho\] mergear bloque 1$/m);
+  assert.match(mainOut, /^\[siguiente\] verificación externa \(1\.2\)$/m);
+  assert.match(mainOut, /^\[pendiente\] \/opsx-archive nuevo$/m);
+
+  // Dentro del worktree del bloque mergeado, el carril se muestra mergeado.
+  const lane = path.join(root, "paralelo", "nuevo-1");
+  assert.equal(
+    spawnSync("git", ["worktree", "add", lane, "feat/nuevo-1"], {
+      cwd: root,
+      encoding: "utf8",
+    }).status,
+    0,
+  );
+  const inLane = spawnSync(
+    process.execPath,
+    [path.join(lane, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: lane, encoding: "utf8" },
+  );
+  assert.equal(inLane.status, 0, inLane.stderr);
+  const laneOut = normalizeEstado(inLane.stdout);
+
+  assert.match(laneOut, /^CARRIL: nuevo 1 \(feat\/nuevo-1\)$/m);
+  assert.match(
+    laneOut,
+    /\| mergeado \| carril ya mergeado \(cierra el worktree desde main\); verificación externa pendiente \(1\.2\) \|/,
+  );
+  assert.match(laneOut, /^\[hecho\] mergear bloque 1$/m);
+  assert.match(laneOut, /^\[siguiente\] verificación externa \(1\.2\)$/m);
+  assert.match(laneOut, /^\[pendiente\] \/opsx-archive nuevo$/m);
+  assert.doesNotMatch(laneOut, /^COMANDO: \/coordinar/m);
+});

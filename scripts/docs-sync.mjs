@@ -168,6 +168,7 @@ const BLOCK_RE = /^##\s+(\d+)\.\s*(.+)$/;
 const TASK_DEP_RE = /\bdep:\s*([0-9A-Za-z.\s,;]+)/i;
 const TASK_LEVEL_RE = /\[(HARD|FAST)\]/;
 const TASK_TEST_RE = /(?<!\bsin\s)(?:\(\s*test:\s*([^)]+?)\s*\)|\btest:\s*([a-z0-9_+,-]+))/i;
+const TASK_EXTERNAL_RE = /\(\s*externa\s*\)/i;
 const VALID_TEST_LAYERS = new Set(["unit", "integration", "e2e", "none"]);
 
 function parseTaskTestLayers(head) {
@@ -277,9 +278,11 @@ function parseTaskPlan(text, change) {
       .map((s) => s.trim())
       .filter((s) => /^[0-9]+(\.[0-9]+)*[a-z]?$/.test(s));
     const parsedTest = parseTaskTestLayers(head);
+    const externa = TASK_EXTERNAL_RE.test(head);
     const body = head
       .replace(TASK_DEP_RE, "")
       .replace(TASK_TEST_RE, "")
+      .replace(TASK_EXTERNAL_RE, "")
       .replace(/\s+/g, " ")
       .trim();
     const task = {
@@ -287,8 +290,10 @@ function parseTaskPlan(text, change) {
       bloque: block ? block.numero : null,
       nivel: TASK_LEVEL_RE.exec(head)?.[1] ?? "NORMAL",
       test: parsedTest.layers,
+      externa,
       estado: mark.trim() === "" ? "pendiente" : "hecha",
       deps: explicit,
+      depsExplicitas: [...explicit],
       texto: body.slice(0, 160),
     };
     if (parsedTest.invalid !== null) task.testInvalido = parsedTest.invalid;
@@ -319,8 +324,14 @@ function parseTaskPlan(text, change) {
     blk.dependeDeBloques = [...depBlocks].sort((a, b) => a - b);
   }
   const siguientes = tasks
-    .filter((t) => t.estado === "pendiente" && t.deps.every((d) => byId.get(d)?.estado === "hecha"))
+    .filter(
+      (t) =>
+        !t.externa &&
+        t.estado === "pendiente" &&
+        t.deps.every((d) => byId.get(d)?.estado === "hecha"),
+    )
     .map((t) => ({ id: t.id, bloque: t.bloque, nivel: t.nivel, test: t.test }));
+  const externas = tasks.filter((t) => t.externa && t.estado === "pendiente").map((t) => t.id);
   const avisos = buildBlockWarnings(blocks, tasks);
   return {
     cambio: change,
@@ -329,6 +340,7 @@ function parseTaskPlan(text, change) {
     bloques: blocks,
     tareas: tasks,
     siguientes,
+    externas,
     avisos,
   };
 }
@@ -355,6 +367,12 @@ function planProblems(plan) {
         `tarea ${t.id}: etiqueta test inválida "${t.testInvalido}" (usa unit, integration, e2e o none; combinables con +, sin mezclar none)`,
       );
     }
+    const onlyNone = Array.isArray(t.test) && t.test.length === 1 && t.test[0] === "none";
+    if (t.externa && !onlyNone) {
+      problems.push(
+        `tarea ${t.id}: la etiqueta (externa) exige (test: none); una verificación externa no se prueba en local`,
+      );
+    }
   }
   const byId = new Map(plan.tareas.map((t) => [t.id, t]));
   for (const t of plan.tareas) {
@@ -365,6 +383,10 @@ function planProblems(plan) {
       } else if (t.bloque !== null && target.bloque !== null && target.bloque > t.bloque) {
         problems.push(
           `dependencia invertida entre bloques: ${t.id} (bloque ${t.bloque}) depende de ${d} (bloque ${target.bloque})`,
+        );
+      } else if (!t.externa && target.externa && (t.depsExplicitas ?? []).includes(d)) {
+        problems.push(
+          `tarea ${t.id}: no puede depender explícitamente de la verificación externa ${d}; se verifica tras desplegar y no bloquea tareas implementables`,
         );
       }
     }
@@ -741,7 +763,21 @@ function planSummary(plan) {
   const block = pending.length > 0
     ? Math.min(...pending.map((task) => task.bloque).filter(Number.isFinite))
     : Math.max(...plan.bloques.map((b) => b.numero).filter(Number.isFinite));
-  return { done, total, block: Number.isFinite(block) ? String(block) : "—" };
+  // Una tarea `(externa)` no la ejecuta el implementer: no cuenta para dar un
+  // bloque por hecho ni para decidir el merge/archivo.
+  const implementables = plan.tareas.filter((task) => !task.externa);
+  return {
+    done,
+    total,
+    block: Number.isFinite(block) ? String(block) : "—",
+    implementablesDone: implementables.filter((task) => task.estado === "hecha").length,
+    implementablesTotal: implementables.length,
+    externas: plan.externas ?? [],
+  };
+}
+
+function externalPendingReason(ids) {
+  return `verificación externa pendiente (${ids.join(", ")})`;
 }
 
 function nextTaskCommand(row, plan) {
@@ -766,6 +802,7 @@ function rowCommand(row, plan) {
     return "—";
   }
   if (row.pendingHardReview) return `/revisar ${row.change} ${row.pendingHardReview.id}`;
+  if (row.estado === "externo") return "—";
   if (row.estado === "completo") return `/opsx-archive ${row.change}`;
   return nextTaskCommand(row, plan) ?? "—";
 }
@@ -790,6 +827,7 @@ function commandReason(row, plan) {
       ? `todas las tareas están hechas (al archivar se retira el carril mergeado del bloque ${row.pendingCloseBlock})`
       : "todas las tareas están hechas";
   }
+  if (row.estado === "externo") return externalPendingReason(row.externas ?? []);
   const next = plan.siguientes[0];
   if (!next) return "—";
   if (row.pendingCloseBlock !== null && row.needsLane) {
@@ -810,7 +848,9 @@ function commandReason(row, plan) {
 // bloques ya cerrados siguen visibles (`[hecho]`) en vez de desaparecer al
 // avanzar. `[siguiente]` marca el `COMANDO` recomendado o el `mergear bloque N`
 // cuando `ESTADO === "mergear"`; en estado `bloqueado`, `esperando` o `aparcado`
-// no se marca ninguno. La verificación (`/opsx-verify`) es advisory y la cubren
+// no se marca ninguno. Las tareas `(externa)` no cuentan para dar el bloque por
+// hecho y añaden un paso `verificación externa (<ids>)` antes del archivo.
+// La verificación (`/opsx-verify`) es advisory y la cubren
 // la revisión y los gates del cierre de bloque más el CI de la PR; la curación
 // se registra en el commit de archivo. Los comandos de git, carril, gates y PR
 // los ejecuta el coordinador y no aparecen aquí. `comandos.md` es auditoría y
@@ -832,8 +872,14 @@ function userSequence(row, plan) {
   ];
   for (const block of blocks) {
     const tasks = plan.tareas.filter((task) => task.bloque === block);
+    const implementationTasks = tasks.filter((task) => !task.externa);
     const pendingReviewInBlock = row.pendingHardReview?.bloque === block;
-    const done = !pendingReviewInBlock && tasks.length > 0 && tasks.every((task) => task.estado === "hecha");
+    // Un bloque está hecho cuando lo están todas sus tareas implementables: la
+    // verificación externa se ejecuta tras desplegar y no la cierra el implementer.
+    const done =
+      !pendingReviewInBlock &&
+      tasks.length > 0 &&
+      implementationTasks.every((task) => task.estado === "hecha");
     const merged = done && !unmergedBlocks.includes(block);
     // El tramo del bloque en curso usa el comando real (`/coordinar` con tarea
     // `[HARD]` o con bloque, o `/revisar` si queda pendiente revisar una `[HARD]`);
@@ -854,6 +900,25 @@ function userSequence(row, plan) {
       command: mergeLabel,
       done: merged,
       isNext: !merged && row.estado === "mergear" && row.mergeBlock === block,
+    });
+  }
+  // La verificación externa va antes del archivo: mientras quede alguna tarea
+  // `(externa)` pendiente no se propone `/opsx-archive`.
+  const externalBlocks = [
+    ...new Set(plan.tareas.filter((task) => task.externa).map((task) => task.bloque)),
+  ]
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const externalsNext =
+    plan.siguientes.length === 0 && !["bloqueado", "esperando", "aparcado"].includes(row.estado);
+  for (const block of externalBlocks) {
+    const externalTasks = plan.tareas.filter((task) => task.externa && task.bloque === block);
+    const pendingTasks = externalTasks.filter((task) => task.estado === "pendiente");
+    const ids = (pendingTasks.length > 0 ? pendingTasks : externalTasks).map((task) => task.id);
+    steps.push({
+      command: `verificación externa (${ids.join(", ")})`,
+      done: pendingTasks.length === 0,
+      isNext: pendingTasks.length > 0 && externalsNext,
     });
   }
   const archiveCmd = `/opsx-archive ${row.change}`;
@@ -1037,6 +1102,7 @@ function readReviewBlock(tasksText) {
 function pendingHardReviewFor(plan, taskReviews, unmergedBlocks, currentBlock, done, total) {
   const activeBlock = Number(currentBlock);
   for (const task of plan.tareas) {
+    if (task.externa) continue;
     if (task.nivel !== "HARD" || task.estado !== "hecha") continue;
     const inUnmergedBlock = unmergedBlocks.includes(task.bloque);
     const inActiveIncompleteBlock = done < total && Number.isFinite(activeBlock) && task.bloque === activeBlock;
@@ -1286,7 +1352,16 @@ async function buildEstado(historico = false, options = {}) {
     const plan = parseTaskPlan(raw, change);
     const review = readArtifactReview(raw);
     const taskReviews = readTaskReviews(raw, plan);
-    const { done, total, block } = planSummary(plan);
+    const {
+      done,
+      total,
+      block,
+      implementablesDone,
+      implementablesTotal,
+      externas,
+    } = planSummary(plan);
+    const implementationComplete =
+      implementablesTotal > 0 && implementablesDone === implementablesTotal;
     const next = plan.siguientes[0];
     const blockLane = next ? laneForBlock(change, next.bloque, branches) : null;
     const needsLane = Boolean(next) && !blockLane;
@@ -1325,7 +1400,7 @@ async function buildEstado(historico = false, options = {}) {
     // está en la rama principal: la PR y el merge son decisión humana y el
     // estado entra en `mergear` hasta que la rama llega a `mainBranch`.
     let blockUnmerged = false;
-    if (total > 0 && done === total) {
+    if (implementationComplete) {
       const completeLane = laneForBlock(change, block, branches);
       blockUnmerged = completeLane !== null && !mergedBranches.includes(completeLane);
     }
@@ -1341,7 +1416,8 @@ async function buildEstado(historico = false, options = {}) {
     const focusedBlockTasks =
       ctx.block !== null ? plan.tareas.filter((task) => task.bloque === ctx.block) : [];
     const focusedBlockDone =
-      focusedBlockTasks.length > 0 && focusedBlockTasks.every((task) => task.estado === "hecha");
+      focusedBlockTasks.length > 0 &&
+      focusedBlockTasks.filter((task) => !task.externa).every((task) => task.estado === "hecha");
     const isCurrentMergedLane =
       effectiveScope === "self" &&
       change === focusChange &&
@@ -1354,6 +1430,7 @@ async function buildEstado(historico = false, options = {}) {
     } else if (isCurrentMergedLane) {
       estado = "mergeado";
       motivo = `carril ya mergeado (cierra el worktree desde ${MAIN_BRANCH})`;
+      if (externas.length > 0) motivo = `${motivo}; ${externalPendingReason(externas)}`;
     } else if (reviewBlock) {
       estado = "bloqueado";
       motivo =
@@ -1366,17 +1443,23 @@ async function buildEstado(historico = false, options = {}) {
     } else if (ci === "en curso") {
       estado = "esperando";
       motivo = "CI en curso";
-    } else if (remoteOnlyLane && !(total > 0 && done === total && blockUnmerged)) {
+    } else if (remoteOnlyLane && !(implementationComplete && blockUnmerged)) {
       estado = "esperando";
       motivo = "carril remoto en origin (otro clon)";
     } else if (pendingHardReview) {
       estado = "listo";
-    } else if (total > 0 && done === total) {
-      if (blockUnmerged) {
+    } else if (implementationComplete) {
+      const openMergeBlock = unmergedBlocks[0] ?? null;
+      if (openMergeBlock !== null) {
         estado = "mergear";
-        mergeBlock = Number(block);
+        mergeBlock = openMergeBlock;
         const mergePr = blockPrs.get(mergeBlock);
-        motivo = mergePr ? `mergea el bloque ${block} (#${mergePr})` : `mergea el bloque ${block}`;
+        motivo = mergePr
+          ? `mergea el bloque ${openMergeBlock} (#${mergePr})`
+          : `mergea el bloque ${openMergeBlock}`;
+      } else if (externas.length > 0) {
+        estado = "externo";
+        motivo = externalPendingReason(externas);
       } else {
         estado = "completo";
       }
@@ -1388,8 +1471,13 @@ async function buildEstado(historico = false, options = {}) {
         ? `mergea el bloque ${previousBlock} (#${mergePr})`
         : `mergea el bloque ${previousBlock}`;
     } else if (plan.siguientes.length === 0) {
-      estado = "aparcado";
-      motivo = "sin tarea lista";
+      if (externas.length > 0) {
+        estado = "externo";
+        motivo = externalPendingReason(externas);
+      } else {
+        estado = "aparcado";
+        motivo = "sin tarea lista";
+      }
     }
     const row = {
       change,
@@ -1413,6 +1501,7 @@ async function buildEstado(historico = false, options = {}) {
       openMergedBlocks,
       unmergedBlocks,
       pendingCloseBlock,
+      externas,
       remoteOnly: remoteOnlyLane,
       _plan: plan,
       _taskReviews: taskReviews,
@@ -1888,7 +1977,7 @@ function selectBatch(plan, blockNum) {
   const blockTasks = plan.tareas.filter((t) => t.bloque === blockNum);
   const doneIds = new Set(plan.tareas.filter((t) => t.estado === "hecha").map((t) => t.id));
   const first = blockTasks.find(
-    (t) => t.estado === "pendiente" && t.deps.every((d) => doneIds.has(d)),
+    (t) => !t.externa && t.estado === "pendiente" && t.deps.every((d) => doneIds.has(d)),
   );
   if (!first) return null;
 
@@ -1898,7 +1987,7 @@ function selectBatch(plan, blockNum) {
   const simulatedDone = new Set(doneIds);
   for (const task of blockTasks) {
     if (batch.length >= limit) break;
-    if (task.estado !== "pendiente" || task.nivel !== level) continue;
+    if (task.externa || task.estado !== "pendiente" || task.nivel !== level) continue;
     if (!task.deps.every((d) => simulatedDone.has(d))) continue;
     batch.push(task);
     simulatedDone.add(task.id);
@@ -1924,6 +2013,7 @@ function pendingBlockReview(plan, taskReviews, blockNum) {
 
   // 1. Toda tarea [HARD] hecha exige revisión inmediata antes de seguir.
   for (const task of blockTasks) {
+    if (task.externa) continue;
     if (task.nivel === "HARD" && task.estado === "hecha" && taskReviews.get(task.id) !== "approved") {
       return {
         scope: task.id,
@@ -1933,12 +2023,14 @@ function pendingBlockReview(plan, taskReviews, blockNum) {
     }
   }
 
-  const doneNonHard = blockTasks.filter((t) => t.estado === "hecha" && t.nivel !== "HARD");
+  const doneNonHard = blockTasks.filter(
+    (t) => !t.externa && t.estado === "hecha" && t.nivel !== "HARD",
+  );
   const unreviewed = doneNonHard.filter((t) => taskReviews.get(t.id) !== "approved");
   if (unreviewed.length === 0) return null;
 
   const level = unreviewed.some((t) => t.nivel === "NORMAL") ? "NORMAL" : "FAST";
-  const allBlockDone = blockTasks.every((t) => t.estado === "hecha");
+  const allBlockDone = blockTasks.filter((t) => !t.externa).every((t) => t.estado === "hecha");
   if (allBlockDone) {
     return {
       scope: formatScopeRange(unreviewed.map((t) => t.id)),
@@ -2080,6 +2172,19 @@ function buildDecision(state) {
       });
     }
     return withRow({ state: "ci-pending", action: "wait-ci", reason: row.motivo, command: "—" });
+  }
+
+  // Sin tareas implementables listas, una `(externa)` pendiente es el único
+  // trabajo restante: se verifica tras desplegar y no se delega al implementer.
+  if (row._plan.siguientes.length === 0 && (row._plan.externas ?? []).length > 0) {
+    const ids = row._plan.externas;
+    return withRow({
+      state: "external-pending",
+      action: "noop",
+      tasks: ids,
+      reason: externalPendingReason(ids),
+      command: "—",
+    });
   }
 
   if (row.needsLane) {
