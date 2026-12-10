@@ -86,9 +86,13 @@ async function makeProject(history) {
 }
 
 function runSync(root) {
+  // Los proyectos temporales no son repositorios Git: el motor debe tratarlos
+  // como un main aislado. Se neutraliza GITHUB_REF_NAME para que el CI de una PR
+  // (rama feat/...) no los degrade a rama secundaria y omita docs/index.md.
   return spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs")], {
     cwd: root,
     encoding: "utf8",
+    env: { ...process.env, GITHUB_REF_NAME: "" },
   });
 }
 
