@@ -1706,6 +1706,23 @@ async function makeParallelLanesProject() {
   return { root, wtA, wtB, runGit };
 }
 
+// Binario `gh` falso para los tests: sin red y con respuestas controladas.
+async function makeFakeGh(bodyLines) {
+  const binDir = await mkdtemp(path.join(tmpdir(), "docs-sync-gh-"));
+  const fakeScript = path.join(binDir, "fake-gh.mjs");
+  await writeFile(fakeScript, bodyLines.join("\n"), "utf8");
+  const ghBin = process.platform === "win32" ? path.join(binDir, "gh.cmd") : path.join(binDir, "gh");
+  if (process.platform === "win32") {
+    await writeFile(ghBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`, "utf8");
+  } else {
+    await writeFile(ghBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`, {
+      encoding: "utf8",
+      mode: 0o755,
+    });
+  }
+  return ghBin;
+}
+
 test("--estado por defecto acota al carril actual, soporta --all/--lane/--json y --cierre no cruza carriles", async () => {
   const { root, wtA, wtB } = await makeParallelLanesProject();
   const runDocs = (cwd, args, scriptPath = path.join(cwd, "scripts", "docs-sync.mjs")) =>
@@ -1773,10 +1790,12 @@ test("--estado por defecto acota al carril actual, soporta --all/--lane/--json y
 
 test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en main y bloques duplicados", async () => {
   const { root, wtA, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFakeGh(['process.stdout.write("[]");']);
   const runDocs = (cwd, args) =>
     spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
       cwd,
       encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
     });
 
   // 1. --self en main sale con código 2 y lista cambios activos.
@@ -1809,7 +1828,9 @@ test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en m
   runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
   const fixEstado = runDocs(fixDir, ["--estado"]);
   assert.equal(fixEstado.status, 0, fixEstado.stderr);
-  assert.match(fixEstado.stdout, /^URGENCIA: fix\/urgencia-login/);
+  assert.match(fixEstado.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  assert.match(fixEstado.stdout, /integrada en main/);
+  assert.doesNotMatch(fixEstado.stdout, /URGENCIA/);
   assert.match(fixEstado.stdout, /COMANDO: —/);
   assert.match(fixEstado.stdout, /OTROS CARRILES[\s\S]*- cambio-a/);
   assert.equal(runDocs(fixDir, ["--estado", "--self"]).status, 2);
@@ -1831,6 +1852,207 @@ test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en m
   assert.equal(dupEstado.status, 0, dupEstado.stderr);
   assert.match(dupEstado.stdout, /dos bloques sin mergear del mismo cambio/);
   assert.match(dupEstado.stdout, /COMANDO: —/);
+});
+
+test("--estado distingue integración, trabajo local y estado desconocido en una corrección", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFakeGh(['process.stdout.write("[]");']);
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const estadoJson = () => JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+
+  // F01: el tip de la corrección está integrado en la principal local y la
+  // carpeta está limpia.
+  assert.deepEqual(estadoJson().contextStatus, {
+    integration: "merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const f01 = runDocs(fixDir, ["--estado"]);
+  assert.equal(f01.status, 0, f01.stderr);
+  assert.match(f01.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  assert.match(f01.stdout, /integrada en main/);
+  assert.match(f01.stdout, /sin trabajo local pendiente/);
+  assert.match(f01.stdout, /COMANDO: —/);
+  assert.doesNotMatch(f01.stdout, /URGENCIA/);
+  assert.doesNotMatch(f01.stdout, /registra revisión/);
+
+  // F02: la evidencia negativa sin remoto configurado demuestra integración
+  // pendiente sin presentar el trabajo como terminado.
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: cambia"], fixDir);
+  const f02Status = estadoJson().contextStatus;
+  assert.equal(f02Status.integration, "not-merged");
+  assert.equal(f02Status.source, "main");
+  assert.equal(f02Status.workspace, "clean");
+  assert.equal(f02Status.additionalCommits, null);
+  const f02 = runDocs(fixDir, ["--estado"]);
+  assert.equal(f02.status, 0, f02.stderr);
+  assert.match(f02.stdout, /integración pendiente en main/);
+  assert.doesNotMatch(f02.stdout, /integrada en main/);
+  assert.doesNotMatch(f02.stdout, /URGENCIA/);
+
+  // F03: los commits se integran, pero el worktree conserva trabajo local
+  // (versionado, sin seguimiento y solo comandos.md) y no es seguro retirarlo.
+  runGit(["merge", "--no-ff", "fix/urgencia-login", "-m", "merge: fix"], root);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio local\n", "utf8");
+  const f03a = estadoJson().contextStatus;
+  assert.equal(f03a.integration, "merged");
+  assert.equal(f03a.workspace, "dirty");
+  const f03aHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(f03aHuman.status, 0, f03aHuman.stderr);
+  assert.match(f03aHuman.stdout, /commits integrados en main/);
+  assert.match(f03aHuman.stdout, /trabajo local pendiente/);
+  assert.doesNotMatch(f03aHuman.stdout, /sin trabajo local pendiente/);
+  assert.doesNotMatch(f03aHuman.stdout, /lista para retirar/);
+  assert.doesNotMatch(f03aHuman.stdout, /URGENCIA/);
+
+  runGit(["checkout", "--", "nota-fix.md"], fixDir);
+  await writeFile(path.join(fixDir, "suelto.txt"), "sin seguimiento\n", "utf8");
+  assert.equal(estadoJson().contextStatus.workspace, "dirty");
+  await rm(path.join(fixDir, "suelto.txt"));
+
+  // Solo `comandos.md`: `laneDirty` lo excluye, el estado completo del fix no.
+  const comandosFix = path.join(fixDir, "openspec", "changes", "cambio-a", "comandos.md");
+  await writeFile(comandosFix, `${await readFile(comandosFix, "utf8")}\n`, "utf8");
+  const f03c = estadoJson().contextStatus;
+  assert.equal(f03c.integration, "merged");
+  assert.equal(f03c.workspace, "dirty");
+  const f03cHuman = runDocs(fixDir, ["--estado"]);
+  assert.match(f03cHuman.stdout, /trabajo local pendiente/);
+  assert.doesNotMatch(f03cHuman.stdout, /lista para retirar/);
+
+  // F04: con el índice corrupto `git status` falla; el estado local es
+  // desconocido y no se afirma que sea seguro trasladar o retirar.
+  runGit(["checkout", "--", "openspec/changes/cambio-a/comandos.md"], fixDir);
+  const indexPath = runGit(["rev-parse", "--git-path", "index"], fixDir);
+  const absoluteIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(fixDir, indexPath);
+  await writeFile(absoluteIndex, "basura", "utf8");
+  const f04Status = estadoJson().contextStatus;
+  assert.equal(f04Status.integration, "merged");
+  assert.equal(f04Status.workspace, "unknown");
+  const f04 = runDocs(fixDir, ["--estado"]);
+  assert.equal(f04.status, 0, f04.stderr);
+  assert.match(f04.stdout, /estado local desconocido/);
+  assert.match(f04.stdout, /no hay garantía de que sea seguro trasladar o retirar/);
+  assert.doesNotMatch(f04.stdout, /URGENCIA/);
+});
+
+test("--estado usa origin/main como evidencia y no inventa integración con remoto sin referencia", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFakeGh(['process.stdout.write("[]");']);
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: cambia"], fixDir);
+
+  // Remoto bare temporal (sin red): configurado pero todavía sin `origin/main`.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-remote-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+
+  // Ni confirma ni niega: sin `origin/main`, la negativa local no es evidencia remota.
+  const sinReferencia = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  assert.deepEqual(sinReferencia.contextStatus, {
+    integration: "unknown",
+    source: "none",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const sinReferenciaHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(sinReferenciaHuman.status, 0, sinReferenciaHuman.stderr);
+  assert.match(sinReferenciaHuman.stdout, /integración sin confirmar/);
+  assert.doesNotMatch(sinReferenciaHuman.stdout, /integración pendiente en/);
+
+  // F01 real: un commit propio del fix integrado en la principal local, worktree limpio.
+  const baseSha = runGit(["rev-parse", "HEAD"]);
+  runGit(["merge", "--no-ff", "fix/urgencia-login", "-m", "merge: fix"]);
+  const integradaLocal = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(integradaLocal.integration, "merged");
+  assert.equal(integradaLocal.source, "main");
+  assert.equal(integradaLocal.workspace, "clean");
+  const integradaLocalHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(integradaLocalHuman.status, 0, integradaLocalHuman.stderr);
+  assert.match(integradaLocalHuman.stdout, /integrada en main/);
+  assert.match(integradaLocalHuman.stdout, /sin trabajo local pendiente/);
+
+  // `origin/main` contiene el tip y la principal local retrocede: evidencia remota positiva.
+  runGit(["push", "origin", "main"]);
+  runGit(["fetch", "origin"]);
+  runGit(["reset", "--hard", baseSha]);
+  const integradaRemota = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(integradaRemota.integration, "merged");
+  assert.equal(integradaRemota.source, "origin-main");
+  assert.equal(integradaRemota.workspace, "clean");
+  const integradaRemotaHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(integradaRemotaHuman.status, 0, integradaRemotaHuman.stderr);
+  assert.match(integradaRemotaHuman.stdout, /integrada en origin\/main/);
+
+  // `origin/main` no contiene el tip nuevo: evidencia remota negativa utilizable.
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio posterior\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: posterior"], fixDir);
+  const pendienteRemota = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(pendienteRemota.integration, "not-merged");
+  assert.equal(pendienteRemota.source, "origin-main");
+  assert.equal(pendienteRemota.workspace, "clean");
+  const pendienteRemotaHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(pendienteRemotaHuman.status, 0, pendienteRemotaHuman.stderr);
+  assert.match(pendienteRemotaHuman.stdout, /integración pendiente en origin\/main/);
+});
+
+test("--estado deja contextStatus null fuera del fix y --decide conserva fix/stop", async () => {
+  const { root, wtA, runGit } = await makeParallelLanesProject();
+  const okGh = await makeFakeGh(['process.stdout.write("[]");']);
+  const runDocs = (cwd, args, env = {}) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: okGh, ...env },
+    });
+
+  assert.equal(JSON.parse(runDocs(wtA, ["--estado", "--json"]).stdout).contextStatus, null);
+  assert.equal(JSON.parse(runDocs(root, ["--estado", "--all", "--json"]).stdout).contextStatus, null);
+
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const failingGh = await makeFakeGh(["process.exit(1);"]);
+  const res = runDocs(fixDir, ["--estado", "--json"], { OPENSPEC_GH_BIN: failingGh });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.scope, "fix");
+  assert.equal(parsed.contextStatus.prLookup, "unavailable");
+  assert.equal(parsed.contextStatus.pullRequest, null);
+  assert.equal(parsed.contextStatus.integration, "merged");
+  assert.equal(parsed.contextStatus.workspace, "clean");
+  assert.equal(parsed.contextStatus.additionalCommits, false);
+
+  const decide = runDocs(fixDir, ["--decide"], { OPENSPEC_GH_BIN: failingGh });
+  assert.equal(decide.status, 0, decide.stderr);
+  const decision = JSON.parse(decide.stdout);
+  assert.equal(decision.state, "fix");
+  assert.equal(decision.action, "stop");
+  assert.equal(decision.command, "—");
 });
 
 test("--estado --self omite llamadas gh pr view / run list para otros carriles", async () => {

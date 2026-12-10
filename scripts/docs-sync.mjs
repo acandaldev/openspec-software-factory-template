@@ -759,6 +759,128 @@ function laneDirty(lane, worktrees) {
   return lines.length > 0;
 }
 
+// Estado completo del worktree del fix: a diferencia de `laneDirty`, no excluye
+// `comandos.md`; cualquier cambio versionado o archivo sin seguimiento cuenta.
+// Un fallo de `git status` no se convierte en carpeta limpia.
+function workspaceState(dir) {
+  if (!dir) return "unknown";
+  const out = runCommandIn(dir, "git", ["status", "--porcelain"]);
+  if (out === null) return "unknown";
+  return out.length > 0 ? "dirty" : "clean";
+}
+
+// `merge-base --is-ancestor` devuelve 1 para "no es ancestro": es evidencia
+// negativa, no un fallo. Cualquier otro código o error es consulta desconocida.
+function gitExitCode(args) {
+  const result = spawnSync("git", args, {
+    cwd: ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.error || result.status === null) return null;
+  return result.status;
+}
+
+// Evidencia del contexto de una corrección: integración del tip actual frente a
+// la principal local y su referencia remota conocida, estado completo del
+// worktree y PR abierta ya consultada. Sin referencia utilizable no se confirma
+// ni se niega la integración: queda `unknown`.
+function fixContextStatus(branch, worktree, prs) {
+  const tip = branch ? gitOutput(["rev-parse", "--verify", `refs/heads/${branch}`]) : null;
+  const localRef = gitOutput(["rev-parse", "--verify", `refs/heads/${MAIN_BRANCH}`])
+    ? MAIN_BRANCH
+    : null;
+  const remoteRef = gitOutput(["rev-parse", "--verify", `refs/remotes/origin/${MAIN_BRANCH}`])
+    ? `origin/${MAIN_BRANCH}`
+    : null;
+  const remoteQuery = gitOutput(["remote"]);
+  // Un fallo de `git remote` no demuestra que no haya remoto: solo una consulta
+  // correcta y vacía habilita la negativa de la principal local como evidencia.
+  // Ese fallo aislado no se puede simular en los tests sin doblar el binario de
+  // git; con él la integración queda `unknown` salvo evidencia de `origin/main`.
+  const remoteKnown = remoteQuery !== null;
+  const hasRemote = remoteKnown && remoteQuery.length > 0;
+  const ancestorOf = (ref) => (ref ? gitExitCode(["merge-base", "--is-ancestor", tip, ref]) : null);
+
+  let integration = "unknown";
+  let source = "none";
+  if (tip) {
+    const localStatus = ancestorOf(localRef);
+    if (localStatus === 0) {
+      integration = "merged";
+      source = "main";
+    } else if (localStatus === 1) {
+      const remoteStatus = ancestorOf(remoteRef);
+      if (remoteStatus === 0) {
+        integration = "merged";
+        source = "origin-main";
+      } else if (remoteStatus === 1) {
+        integration = "not-merged";
+        source = "origin-main";
+      } else if (remoteKnown && !hasRemote) {
+        // Sin remoto configurado (consulta correcta y vacía), la principal local
+        // es la única referencia y su respuesta negativa es evidencia utilizable.
+        integration = "not-merged";
+        source = "main";
+      }
+    } else {
+      const remoteStatus = ancestorOf(remoteRef);
+      if (remoteStatus === 0) {
+        integration = "merged";
+        source = "origin-main";
+      } else if (remoteStatus === 1) {
+        integration = "not-merged";
+        source = "origin-main";
+      }
+    }
+  }
+
+  const fixPr = pullRequestFor(branch, prs);
+  return {
+    integration,
+    source,
+    workspace: workspaceState(worktree),
+    pullRequest: fixPr ? { number: fixPr.number, state: "open" } : null,
+    prLookup: prs === null ? "unavailable" : "available",
+    // La consulta histórica de PR se amplía en una tarea posterior; aquí solo se
+    // sabe que el tip entero está integrado (sin commits adicionales) o no se
+    // puede determinar.
+    additionalCommits: integration === "merged" ? false : null,
+  };
+}
+
+// Motivo humano de la corrección: solo confirma la integración de los commits
+// cuando hay evidencia y separa el trabajo local pendiente de la integración.
+function fixReason(contextStatus, sourceLabel) {
+  const integrated = contextStatus.integration === "merged";
+  const pending = contextStatus.integration === "not-merged";
+  if (integrated && contextStatus.workspace === "clean") {
+    return `corrección integrada en ${sourceLabel}; no hay trabajo local pendiente en esta corrección`;
+  }
+  if (integrated && contextStatus.workspace === "dirty") {
+    return `commits integrados en ${sourceLabel}, pero queda trabajo local sin guardar; no retires la carpeta ni des por terminada la sesión`;
+  }
+  if (integrated && contextStatus.workspace === "unknown") {
+    return `commits integrados en ${sourceLabel}, pero no se pudo consultar el estado local; no hay garantía de que sea seguro trasladar o retirar la carpeta`;
+  }
+  if (pending && contextStatus.workspace === "clean") {
+    return `los commits de la corrección no están integrados en ${sourceLabel}; integración pendiente`;
+  }
+  if (pending && contextStatus.workspace === "dirty") {
+    return `los commits no están integrados en ${sourceLabel} y además hay trabajo local sin guardar`;
+  }
+  if (pending && contextStatus.workspace === "unknown") {
+    return `los commits no están integrados en ${sourceLabel} y el estado local no se pudo consultar`;
+  }
+  if (contextStatus.workspace === "dirty") {
+    return "no se pudo demostrar la integración de los commits y hay trabajo local sin guardar";
+  }
+  if (contextStatus.workspace === "unknown") {
+    return "no se pudo confirmar la integración ni consultar el estado local";
+  }
+  return "no se pudo demostrar la integración de los commits; carpeta limpia";
+}
+
 function planSummary(plan) {
   const done = plan.tareas.filter((task) => task.estado === "hecha").length;
   const total = plan.tareas.length;
@@ -1199,6 +1321,7 @@ function formatEstadoJson(state) {
     {
       scope: state.scope,
       current: state.current,
+      contextStatus: state.contextStatus ?? null,
       automation: DOCS_CONFIG.automation,
       rows: state.rows.map(serializeRow),
       others: state.others,
@@ -1528,6 +1651,7 @@ async function buildEstado(historico = false, options = {}) {
   let rows = allRows;
   let others = [];
   let headerLine = null;
+  let contextStatus = null;
   let command;
   let reason;
   let current = {
@@ -1571,15 +1695,38 @@ async function buildEstado(historico = false, options = {}) {
       headerLine = "CARRIL: — (HEAD detached)";
       reason = "HEAD detached; resuelve el rebase o vuelve a una rama antes de continuar";
     } else if (effectiveScope === "fix") {
-      const fixPr = pullRequestFor(ctx.branch, prs);
-      const fixCi = fixPr ? ciState(fixPr.number, ctx.branch) : prs === null ? "?" : "—";
-      const fixDirty = laneDirty(ctx.branch, worktrees);
+      contextStatus = fixContextStatus(
+        ctx.branch,
+        worktrees.get(ctx.branch) ?? ctx.worktree,
+        prs,
+      );
+      const sourceLabel =
+        contextStatus.source === "origin-main" ? `origin/${MAIN_BRANCH}` : MAIN_BRANCH;
       const parts = [ctx.branch];
-      if (fixPr) parts.push(`#${fixPr.number}`);
-      if (fixCi !== "—") parts.push(`CI ${fixCi}`);
-      if (fixDirty === true) parts.push("árbol sucio");
-      headerLine = `URGENCIA: ${parts.join(" · ")}`;
-      reason = "urgencia fuera de OpenSpec (sin secuencia de cambio; registra revisión con trailers Review-*)";
+      if (contextStatus.pullRequest) {
+        parts.push(`#${contextStatus.pullRequest.number}`);
+        const fixCi = ciState(contextStatus.pullRequest.number, ctx.branch);
+        if (fixCi !== "—") parts.push(`CI ${fixCi}`);
+      }
+      if (contextStatus.prLookup === "unavailable") parts.push("PR no consultable");
+      if (contextStatus.integration === "merged") {
+        parts.push(`integrada en ${sourceLabel}`);
+      } else if (contextStatus.integration === "not-merged") {
+        parts.push(`integración pendiente en ${sourceLabel}`);
+      } else {
+        parts.push("integración sin confirmar");
+      }
+      if (contextStatus.workspace === "dirty") {
+        parts.push("trabajo local pendiente");
+      } else if (contextStatus.workspace === "unknown") {
+        parts.push("estado local desconocido");
+      } else if (contextStatus.integration === "merged") {
+        parts.push("sin trabajo local pendiente");
+      } else {
+        parts.push("carpeta limpia");
+      }
+      headerLine = `CORRECCIÓN: ${parts.join(" · ")}`;
+      reason = fixReason(contextStatus, sourceLabel);
     } else {
       headerLine = `CARRIL: — (${ctx.branch ?? "sin rama"})`;
       reason = `la rama ${ctx.branch ?? "actual"} no corresponde a ningún carril OpenSpec`;
@@ -1592,6 +1739,7 @@ async function buildEstado(historico = false, options = {}) {
   return {
     scope: effectiveScope,
     current,
+    contextStatus,
     headerLine,
     rows,
     others,
