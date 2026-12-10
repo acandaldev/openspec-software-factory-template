@@ -3258,7 +3258,17 @@ test("--estado resume otros carriles con su motivo, sin comandos ni CI ajenos", 
   runGit(["add", "."], wtB);
   runGit(["commit", "-m", "feat: cambio-b hecho"], wtB);
 
-  const ghBin = await makeFixGh({ prs: [] });
+  // Dos PR abiertas (enfocada cambio-a #10 y ajena cambio-b #20) con registro
+  // de llamadas a `gh`: el carril enfocado puede consultar su CI, el ajeno no.
+  const binDir = await mkdtemp(path.join(tmpdir(), "docs-sync-gh-log-"));
+  const ghLog = path.join(binDir, "gh-calls.log");
+  const ghBin = await makeFixGh({
+    prs: [
+      { number: 10, headRefName: "feat/cambio-a-1" },
+      { number: 20, headRefName: "feat/cambio-b-1" },
+    ],
+    logFile: ghLog,
+  });
   const runDocs = (args) =>
     spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
       cwd: wtA,
@@ -3270,15 +3280,22 @@ test("--estado resume otros carriles con su motivo, sin comandos ni CI ajenos", 
   assert.equal(human.status, 0, human.stderr);
   assert.match(
     human.stdout,
-    /OTROS CARRILES[\s\S]*- cambio-b · bloque 1 · feat\/cambio-b-1 · mergear · mergea el bloque 1/,
+    /OTROS CARRILES[\s\S]*- cambio-b · bloque 1 · feat\/cambio-b-1 · #20 · mergear · mergea el bloque 1/,
   );
   assert.doesNotMatch(human.stdout, /OTROS CARRILES[\s\S]*\/coordinar cambio-b/);
+  const humanCalls = await readFile(ghLog, "utf8");
+  assert.match(humanCalls, /pr view 10/, "el carril enfocado sí consulta su propio CI");
+  assert.doesNotMatch(humanCalls, /pr view 20/, "el carril ajeno no consulta su CI");
 
-  const json = JSON.parse(runDocs(["--estado", "--json"]).stdout);
+  const jsonRun = runDocs(["--estado", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const json = JSON.parse(jsonRun.stdout);
   const other = json.others.find((entry) => entry.change === "cambio-b");
-  assert.equal(other.motivo, "mergea el bloque 1");
+  assert.equal(other.motivo, "mergea el bloque 1 (#20)");
   assert.equal("command" in other, false, "otros carriles no exponen un comando a ejecutar");
-  assert.equal("ci" in other, false, "otros carriles no consultan su CI solo por aparecer");
+  assert.equal("ci" in other, false, "otros carriles no exponen el CI ajeno en el JSON");
+  const jsonCalls = await readFile(ghLog, "utf8");
+  assert.doesNotMatch(jsonCalls, /pr view 20/, "--estado --json tampoco consulta el CI ajeno");
 });
 
 test("--estado --json añade engine local y warnings con paridad humana y no escribe", async () => {
@@ -3410,6 +3427,8 @@ test("--estado muestra los merges hechos y la verificación externa siguiente si
   assert.match(out, /^COMANDO: —$/m);
   assert.doesNotMatch(out, /^COMANDO: \/coordinar/m);
   assert.doesNotMatch(out, /^COMANDO: \/opsx-archive/m);
+  assert.match(out, /^MOTIVO: verificación externa pendiente \(1\.2\)$/m);
+  assert.doesNotMatch(out, /^MOTIVO: .*\/(coordinar|opsx-archive)\b/m);
   assert.match(out, /^\[hecho\] mergear bloque 1$/m);
   assert.match(out, /^\[siguiente\] verificación externa \(1\.2\)$/m);
   assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
