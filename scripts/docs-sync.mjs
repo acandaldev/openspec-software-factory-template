@@ -1010,6 +1010,30 @@ function fixReason(contextStatus, sourceLabel) {
   return "no se pudo demostrar la integración de los commits; carpeta limpia";
 }
 
+// Procedencia de las refs Git: `null` cuando un fetch correcto permite
+// afirmar frescura; en cualquier otro caso se explicita el motivo.
+function fetchWarning(fetchState) {
+  if (fetchState === "failed") return "no se pudo actualizar origin";
+  if (fetchState === "no-remote") return "sin remoto configurado";
+  if (fetchState !== "ok") return "referencia local sin actualizar (sin --fetch)";
+  return null;
+}
+
+// Advertencias legibles del contexto de corrección: reutiliza las mismas frases
+// que la ficha humana para que el JSON y el texto no diverjan.
+function fixContextWarnings(contextStatus, fetchState) {
+  const warnings = [];
+  if (contextStatus.workspace === "dirty") warnings.push("trabajo local pendiente");
+  if (contextStatus.workspace === "unknown") warnings.push("estado local desconocido");
+  if (contextStatus.prLookup === "unavailable") warnings.push("información remota no disponible");
+  if (contextStatus.additionalCommits === true) {
+    warnings.push("commits posteriores pendientes de integración");
+  }
+  const fetchPhrase = fetchWarning(fetchState);
+  if (fetchPhrase) warnings.push(fetchPhrase);
+  return warnings;
+}
+
 function planSummary(plan) {
   const done = plan.tareas.filter((task) => task.estado === "hecha").length;
   const total = plan.tareas.length;
@@ -1379,27 +1403,11 @@ function formatOtherLane(other) {
   const lanePart = other.lane ? other.lane : "sin carril";
   const prPart = other.pr ? ` · #${other.pr}` : "";
   const statePart = other.remoteOnly ? `${other.estado} (origin)` : other.estado;
-  return `- ${other.change} · ${blockPart} · ${lanePart}${prPart} · ${statePart}`;
+  return `- ${other.change} · ${blockPart} · ${lanePart}${prPart} · ${statePart} · ${other.motivo ?? "—"}`;
 }
 
 function formatEstado(rows, command, reason = "—", hint = null, curation = null, extra = {}) {
   const { headerLine = null, others = [] } = extra;
-  // Tabla con anchos fijos: en Markdown vale igual, pero en la terminal
-  // monospaciada deja las columnas alineadas.
-  const header = ["CAMBIO", "TAREAS", "BLOQUE", "CARRIL", "PR", "CI", "ESTADO", "MOTIVO"];
-  const body = rows.length > 0
-    ? rows.map((row) => {
-        const tasks = row.total === 0 ? "—" : `${row.done}/${row.total}`;
-        const lane = row.lane ? `\`${row.lane}\`` : "—";
-        const pr = row.pr ? `#${row.pr}` : row.prUnknown ? "?" : "—";
-        return [`\`${row.change}\``, tasks, row.block, lane, pr, row.ci, row.estado, row.motivo];
-      })
-    : [header.map(() => "—")];
-  const widths = header.map((title, index) =>
-    Math.max(title.length, ...body.map((cells) => cells[index].length)),
-  );
-  const renderRow = (cells) => `| ${cells.map((cell, i) => cell.padEnd(widths[i])).join(" | ")} |`;
-  const table = [renderRow(header), `|${widths.map((w) => "-".repeat(w + 2)).join("|")}|`, ...body.map(renderRow)];
   // Las etiquetas de estado se alinean a la más larga (`[pendiente]`).
   const statusWidth = Math.max(
     ...rows.flatMap((row) => (row.sequence ?? []).map((step) => step.status.length + 2)),
@@ -1427,6 +1435,26 @@ function formatEstado(rows, command, reason = "—", hint = null, curation = nul
   }
   const footer = sections.join("\n\n");
   const prefix = headerLine ? `${headerLine}\n\n` : "";
+  // Sin filas no se dibuja tabla: la cabecera (ficha de corrección o explicación
+  // del contexto) y el pie describen el estado. Una fila de guiones simularía
+  // tareas inexistentes; solo se pinta tabla cuando hay datos reales.
+  if (rows.length === 0) {
+    return `${prefix}\`\`\`text\n${footer}\n\`\`\`\n`;
+  }
+  // Tabla con anchos fijos: en Markdown vale igual, pero en la terminal
+  // monospaciada deja las columnas alineadas.
+  const header = ["CAMBIO", "TAREAS", "BLOQUE", "CARRIL", "PR", "CI", "ESTADO", "MOTIVO"];
+  const body = rows.map((row) => {
+    const tasks = row.total === 0 ? "—" : `${row.done}/${row.total}`;
+    const lane = row.lane ? `\`${row.lane}\`` : "—";
+    const pr = row.pr ? `#${row.pr}` : row.prUnknown ? "?" : "—";
+    return [`\`${row.change}\``, tasks, row.block, lane, pr, row.ci, row.estado, row.motivo];
+  });
+  const widths = header.map((title, index) =>
+    Math.max(title.length, ...body.map((cells) => cells[index].length)),
+  );
+  const renderRow = (cells) => `| ${cells.map((cell, i) => cell.padEnd(widths[i])).join(" | ")} |`;
+  const table = [renderRow(header), `|${widths.map((w) => "-".repeat(w + 2)).join("|")}|`, ...body.map(renderRow)];
   return `${prefix}${table.join("\n")}\n\n\`\`\`text\n${footer}\n\`\`\`\n`;
 }
 
@@ -1450,7 +1478,9 @@ function formatEstadoJson(state) {
     {
       scope: state.scope,
       current: state.current,
+      engine: state.engine,
       contextStatus: state.contextStatus ?? null,
+      warnings: state.warnings ?? [],
       automation: DOCS_CONFIG.automation,
       rows: state.rows.map(serializeRow),
       others: state.others,
@@ -1484,6 +1514,8 @@ async function buildEstado(historico = false, options = {}) {
   const requestedScope = options.scope ?? "auto";
   const requestedChange = options.laneChange ?? null;
   const requestedBlock = options.laneBlock ?? null;
+  // Procedencia de las refs Git compartida por la ficha humana y `warnings`.
+  const fetchState = options.fetchState ?? "not-requested";
   const gitCtx = resolveGitContext(options.cwd ?? process.cwd());
   const mainChangesDir = path.join(gitCtx.mainRoot, DOCS_CONFIG.changesDir);
   const currentChangesDir = path.join(gitCtx.currentWorktree, DOCS_CONFIG.changesDir);
@@ -1774,6 +1806,7 @@ async function buildEstado(historico = false, options = {}) {
     lane: row.lane,
     pr: row.pr,
     estado: row.estado,
+    motivo: row.motivo,
     remoteOnly: Boolean(row.remoteOnly),
   });
 
@@ -1822,7 +1855,8 @@ async function buildEstado(historico = false, options = {}) {
       reason = "copia congelada de revisión (solo lectura)";
     } else if (effectiveScope === "detached") {
       headerLine = "CARRIL: — (HEAD detached)";
-      reason = "HEAD detached; resuelve el rebase o vuelve a una rama antes de continuar";
+      // Un HEAD desacoplado no demuestra que haya un rebase en curso.
+      reason = "HEAD está desacoplado (detached); no implica un rebase en curso. Vuelve a una rama para continuar";
     } else if (effectiveScope === "fix") {
       const fixContext = fixContextStatus(
         ctx.branch,
@@ -1873,14 +1907,8 @@ async function buildEstado(historico = false, options = {}) {
       // F09: la procedencia de las refs Git es local; sin `--fetch` no se
       // afirma que estén actualizadas y no se hace un fetch implícito. Solo un
       // fetch correcto retira la etiqueta; sin remoto o con fallo se explicita.
-      const fetchState = options.fetchState ?? "not-requested";
-      if (fetchState === "failed") {
-        parts.push("no se pudo actualizar origin");
-      } else if (fetchState === "no-remote") {
-        parts.push("sin remoto configurado");
-      } else if (fetchState !== "ok") {
-        parts.push("referencia local sin actualizar (sin --fetch)");
-      }
+      const fetchPhrase = fetchWarning(fetchState);
+      if (fetchPhrase) parts.push(fetchPhrase);
       headerLine = `CORRECCIÓN: ${parts.join(" · ")}`;
       reason = fixReason(contextStatus, sourceLabel);
     } else {
@@ -1892,10 +1920,23 @@ async function buildEstado(historico = false, options = {}) {
   const archivedNames = await archivedChangeNames(mainChangesDir);
   const hint = historico || effectiveScope !== "all" ? null : archivedHint(archivedNames);
   if (historico && effectiveScope === "all") rows.push(...(await archivedRows(mainChangesDir)));
+  // El motor se identifica por su ruta real. En este bloque solo existe el modo
+  // `local`: el motor es la copia del worktree en ejecución. Las advertencias
+  // reutilizan las mismas frases que la ficha humana para que ambas
+  // representaciones coincidan.
+  let engineRoot = ROOT;
+  try {
+    engineRoot = realpathSync(ROOT);
+  } catch {
+    engineRoot = ROOT;
+  }
+  const warnings = contextStatus ? fixContextWarnings(contextStatus, fetchState) : [];
   return {
     scope: effectiveScope,
     current,
+    engine: { mode: "local", root: engineRoot },
     contextStatus,
+    warnings,
     headerLine,
     rows,
     others,
