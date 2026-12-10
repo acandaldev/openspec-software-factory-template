@@ -3674,6 +3674,36 @@ test("E04 el marcador solo se acepta con --estado y no redirige plan, siguiente,
     assert.match(res.stderr, /--canonical-status solo es válido junto con --estado/);
     assert.equal(res.stdout, "", `${args.join(" ")} no debe producir éxito ni JSON`);
   }
+  // `--estado` no legitima un modo conflictivo: cada combinación se rechaza antes
+  // de despachar, nombra el modo recibido y no emite estado ni JSON de éxito.
+  const conflictingWithEstado = [
+    ["--estado", "--plan", "cambio-a", "--canonical-status"],
+    ["--estado", "--siguiente", "--canonical-status"],
+    ["--estado", "--decide", "--canonical-status"],
+    ["--estado", "--cierre", "cambio-a", "--comando", "x", "--canonical-status"],
+    [
+      "--estado",
+      "--registra",
+      "cambio-a",
+      "--comando",
+      "y",
+      "--estado-registro",
+      "ejecutado",
+      "--canonical-status",
+    ],
+  ];
+  for (const args of conflictingWithEstado) {
+    const mode = args.find((arg) => ["--plan", "--siguiente", "--decide", "--cierre", "--registra"].includes(arg));
+    const res = runDocs(root, args);
+    assert.equal(res.status, 2, `${args.join(" ")}: ${res.stderr}`);
+    assert.match(
+      res.stderr,
+      new RegExp(`--canonical-status solo es válido junto con --estado \\(recibido con ${mode}\\)`),
+      args.join(" "),
+    );
+    assert.doesNotMatch(res.stdout, /^[\[{]/m, `${args.join(" ")} no debe producir JSON de éxito`);
+    assert.doesNotMatch(res.stdout, /^(COMANDO|CARRIL|SIGUIENTE|OTROS CARRILES):/m, `${args.join(" ")} no debe emitir estado`);
+  }
   // Ninguna acción ni escritura: árbol y comandos.md permanecen intactos.
   assert.equal(runGit(["status", "--porcelain"]), statusBefore);
   assert.equal(await readFile(logPath, "utf8").catch(() => null), logBefore);
