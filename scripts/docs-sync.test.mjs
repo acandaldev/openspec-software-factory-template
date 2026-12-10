@@ -3387,3 +3387,59 @@ test("--estado --json añade engine local y warnings con paridad humana y no esc
     "referencia local sin actualizar (sin --fetch)",
   ]);
 });
+
+// ----------------------------------------------- 2.4 externas y decisor
+test("--estado muestra los merges hechos y la verificación externa siguiente sin recomendar implementación ni archivo", async () => {
+  const root = await makeEstadoProjectExternaMerged();
+  const ghBin = await makeFixGh({ prs: [] });
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8", env: { ...process.env, OPENSPEC_GH_BIN: ghBin } },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+
+  assert.match(out, /^COMANDO: —$/m);
+  assert.doesNotMatch(out, /^COMANDO: \/coordinar/m);
+  assert.doesNotMatch(out, /^COMANDO: \/opsx-archive/m);
+  assert.match(out, /^\[hecho\] mergear bloque 1$/m);
+  assert.match(out, /^\[siguiente\] verificación externa \(1\.2\)$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+  const mergeStep = out.indexOf("[hecho] mergear bloque 1");
+  const externalStep = out.indexOf("[siguiente] verificación externa (1.2)");
+  const archiveStep = out.indexOf("[pendiente] /opsx-archive nuevo");
+  assert.ok(mergeStep !== -1 && mergeStep < externalStep, "el merge hecho va antes de la externa");
+  assert.ok(externalStep !== -1 && externalStep < archiveStep, "la externa va antes del archivo");
+  assert.doesNotMatch(out, /ya se desplegó|despliegue completado/i);
+});
+
+test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", async () => {
+  const externaRoot = await makeEstadoProjectExterna();
+  const ext = spawnSync(
+    process.execPath,
+    [path.join(externaRoot, "scripts", "docs-sync.mjs"), "--decide"],
+    { cwd: externaRoot, encoding: "utf8" },
+  );
+  assert.equal(ext.status, 0, ext.stderr);
+  const extDec = JSON.parse(ext.stdout);
+  assert.equal(extDec.state, "external-pending");
+  assert.equal(extDec.action, "noop");
+  assert.equal(extDec.command, "—");
+  assert.deepEqual(extDec.tasks, ["1.2"]);
+
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const failingGh = await makeFakeGh(["process.exit(1);"]);
+  const fix = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--decide"],
+    { cwd: fixDir, encoding: "utf8", env: { ...process.env, OPENSPEC_GH_BIN: failingGh } },
+  );
+  assert.equal(fix.status, 0, fix.stderr);
+  const fixDec = JSON.parse(fix.stdout);
+  assert.equal(fixDec.state, "fix");
+  assert.equal(fixDec.action, "stop");
+  assert.equal(fixDec.command, "—");
+});
