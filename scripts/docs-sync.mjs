@@ -1920,10 +1920,11 @@ async function buildEstado(historico = false, options = {}) {
   const archivedNames = await archivedChangeNames(mainChangesDir);
   const hint = historico || effectiveScope !== "all" ? null : archivedHint(archivedNames);
   if (historico && effectiveScope === "all") rows.push(...(await archivedRows(mainChangesDir)));
-  // El motor se identifica por su ruta real. En este bloque solo existe el modo
-  // `local`: el motor es la copia del worktree en ejecución. Las advertencias
-  // reutilizan las mismas frases que la ficha humana para que ambas
-  // representaciones coincidan.
+  // El motor se identifica por su ruta real y por el modo de entrada: `local`
+  // cuando se ejecuta la copia del propio worktree, `canonical` cuando el
+  // adaptador invocó el motor del árbol principal con `--canonical-status`.
+  // Las advertencias reutilizan las mismas frases que la ficha humana para que
+  // ambas representaciones coincidan.
   let engineRoot = ROOT;
   try {
     engineRoot = realpathSync(ROOT);
@@ -1934,7 +1935,7 @@ async function buildEstado(historico = false, options = {}) {
   return {
     scope: effectiveScope,
     current,
-    engine: { mode: "local", root: engineRoot },
+    engine: { mode: options.engineMode === "canonical" ? "canonical" : "local", root: engineRoot },
     contextStatus,
     warnings,
     headerLine,
@@ -2216,6 +2217,24 @@ function readCliFlagValue(argv, flag) {
   return next;
 }
 
+// `--canonical-status` es el marcador técnico del adaptador `/estado`: solo
+// acompaña a una consulta de estado y nunca activa ni redirige acciones de
+// escritura o decisión. Se valida antes de despachar para no ejecutar nada.
+const canonicalStatusFlag = process.argv.includes("--canonical-status");
+if (canonicalStatusFlag) {
+  const conflictingModes = ["--registra", "--cierre", "--plan", "--siguiente", "--decide"].filter(
+    (flag) => process.argv.includes(flag),
+  );
+  if (!process.argv.includes("--estado") || conflictingModes.length > 0) {
+    const detail =
+      conflictingModes.length > 0
+        ? `recibido con ${conflictingModes.join(", ")}`
+        : "falta --estado";
+    console.error(`--canonical-status solo es válido junto con --estado (${detail})`);
+    process.exit(2);
+  }
+}
+
 const registraFlag = process.argv.indexOf("--registra");
 if (registraFlag !== -1) {
   const change = process.argv[registraFlag + 1];
@@ -2298,6 +2317,11 @@ const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
   const scopeOptions = {
     ...parseScopeOptions(process.argv),
+    // La consulta conserva el directorio desde el que se invocó el motor, no la
+    // raíz del script: el adaptador canónico llama al motor principal desde el
+    // worktree original y el foco/avance deben seguir siendo los del worktree.
+    cwd: process.cwd(),
+    engineMode: canonicalStatusFlag ? "canonical" : "local",
     fetchState: fetchOriginIfRequested(fetchFlag),
   };
   const state = await buildEstado(historicoFlag, scopeOptions);

@@ -1637,11 +1637,18 @@ test("--cierre dentro de un worktree limpio no marca árbol sucio por comandos.m
   assert.match(wtLog, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \|/m);
 });
 
-async function makeParallelLanesProject() {
+async function makeParallelLanesProject({ mainBranch = "main" } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-lanes-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  if (mainBranch !== "main") {
+    await writeFile(
+      path.join(root, "harness.config.json"),
+      `${JSON.stringify({ docs: { mainBranch } }, null, 2)}\n`,
+      "utf8",
+    );
+  }
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   await writeFile(
@@ -1687,7 +1694,7 @@ async function makeParallelLanesProject() {
     assert.equal(res.status, 0, `git ${args.join(" ")} falló: ${res.stderr}`);
     return res.stdout.trim();
   };
-  runGit(["init", "-b", "main"]);
+  runGit(["init", "-b", mainBranch]);
   runGit(["add", "."]);
   runGit(["commit", "-m", "chore: base con dos cambios"]);
 
@@ -3442,4 +3449,305 @@ test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", a
   assert.equal(fixDec.state, "fix");
   assert.equal(fixDec.action, "stop");
   assert.equal(fixDec.command, "—");
+});
+
+// ------------------------------------------------------- 2.5 motor canónico
+// Proyecto mínimo con rama principal configurable (`docs.mainBranch`), un carril
+// en una ruta con espacios, dos cambios activos y un archivado para
+// `--historial`. El motor del árbol principal es la copia real del script.
+async function makeCanonicalProject({ mainBranch = "trunk" } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
+  await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
+  await writeFile(
+    path.join(root, "harness.config.json"),
+    `${JSON.stringify({ docs: { mainBranch } }, null, 2)}\n`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(root, "MEMORY.md"),
+    "# Memoria\n\n| Cambio | Hechas/Total | Estado |\n|---|---|---|\n| `cambio-a` | 0/2 | en curso |\n| `cambio-b` | 0/2 | en curso |\n",
+    "utf8",
+  );
+  const tasks = (done) =>
+    [
+      "# Tareas",
+      "",
+      "## 1. Núcleo",
+      "> Entrega: base · Dominios: api",
+      "",
+      `- [${done}] 1.1 Primera (test: unit)`,
+      "- [ ] 1.2 Segunda (test: unit)",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-10 10:00 |",
+      "",
+    ].join("\n");
+  for (const name of ["cambio-a", "cambio-b"]) {
+    const dir = path.join(root, "openspec", "changes", name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "tasks.md"), tasks(" "), "utf8");
+  }
+  const archiveDir = path.join(root, "openspec", "changes", "archive", "2026-11-01-viejo");
+  await mkdir(archiveDir, { recursive: true });
+  await writeFile(
+    path.join(archiveDir, "tasks.md"),
+    "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n",
+    "utf8",
+  );
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `git ${args.join(" ")} falló: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  runGit(["init", "-b", mainBranch]);
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: base canónica"]);
+  const laneDir = path.join(root, "paralelo con espacios", "cambio-a-1");
+  runGit(["worktree", "add", "-b", "feat/cambio-a-1", laneDir]);
+  return { root, laneDir, subDir: path.join(laneDir, "docs"), runGit };
+}
+
+const normalizeRealPath = (target) => {
+  const real = realpathSync(target);
+  return process.platform === "win32" ? real.toLowerCase() : real;
+};
+
+test("E01 ejecuta el motor principal desde un worktree con copia antigua y conserva foco y avance", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const sentinel = path.join(root, "motor-antiguo-ejecutado.txt");
+  // Copia anterior del motor en el carril: si se ejecutara, escribiría el
+  // centinela y saldría con código 9 (no tiene contrato `engine`).
+  await writeFile(
+    path.join(laneDir, "scripts", "docs-sync.mjs"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(sentinel)}, "x", "utf8");\nprocess.exit(9);\n`,
+    "utf8",
+  );
+  const tasksPath = path.join(laneDir, "openspec", "changes", "cambio-a", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace(
+      "- [ ] 1.1 Primera (test: unit)",
+      "- [x] 1.1 Primera (test: unit)",
+    ),
+    "utf8",
+  );
+  runGit(["add", "."], laneDir);
+  runGit(["commit", "-m", "test: copia antigua y avance 1/2"], laneDir);
+
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+  const jsonRun = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(root));
+  assert.equal(state.scope, "self");
+  assert.equal(state.current.kind, "lane");
+  assert.equal(state.current.change, "cambio-a");
+  assert.equal(state.current.block, 1);
+  assert.equal(normalizeRealPath(state.current.worktree), normalizeRealPath(laneDir));
+  const row = state.rows.find((entry) => entry.change === "cambio-a");
+  assert.equal(row.done, 1);
+  assert.equal(row.total, 2);
+  assert.equal(
+    await readFile(sentinel, "utf8").catch(() => null),
+    null,
+    "no se ejecutó la copia antigua del motor",
+  );
+
+  const human = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^CARRIL: cambio-a 1 \(feat\/cambio-a-1\)/m);
+});
+
+test("E02 conserva flags, historial, lane y --self desde subdirectorios y rutas con espacios", async () => {
+  const { root, laneDir, subDir, runGit } = await makeCanonicalProject();
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+
+  // `--json` desde un subdirectorio del carril: foco, cwd y motor canónico;
+  // stdout es JSON puro, sin texto humano mezclado.
+  const jsonRun = runDocs(subDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(root));
+  assert.equal(state.scope, "self");
+  assert.equal(state.current.change, "cambio-a");
+  assert.equal(normalizeRealPath(state.current.worktree), normalizeRealPath(laneDir));
+
+  // `--historial` desde el subdirectorio incluye los archivados del principal.
+  const historial = runDocs(subDir, ["--estado", "--canonical-status", "--historial", "--all"]);
+  assert.equal(historial.status, 0, historial.stderr);
+  assert.match(historial.stdout, /2026-11-01-viejo/);
+  assert.match(historial.stdout, /archivado/);
+
+  // `--lane` selecciona el cambio explícito también desde el subdirectorio.
+  const lane = runDocs(subDir, [
+    "--estado",
+    "--canonical-status",
+    "--lane",
+    "cambio-b",
+    "1",
+    "--json",
+  ]);
+  assert.equal(lane.status, 0, lane.stderr);
+  const laneState = JSON.parse(lane.stdout);
+  assert.equal(laneState.scope, "lane");
+  assert.equal(laneState.current.kind, "explicit-lane");
+  assert.equal(laneState.current.change, "cambio-b");
+  assert.equal(laneState.engine.mode, "canonical");
+
+  // `--fetch` sin remoto configurado no falla ni inventa actualización.
+  const fetched = runDocs(subDir, ["--estado", "--canonical-status", "--fetch", "--json"]);
+  assert.equal(fetched.status, 0, fetched.stderr);
+  assert.equal(JSON.parse(fetched.stdout).engine.mode, "canonical");
+
+  // `--self` fuera de carril sigue rechazándose con código 2 y diagnóstico.
+  const suelto = path.join(root, "paralelo con espacios", "suelto");
+  runGit(["worktree", "add", "-b", "trabajo/suelto", suelto]);
+  const outside = runDocs(suelto, ["--estado", "--canonical-status", "--self"]);
+  assert.equal(outside.status, 2);
+  assert.match(outside.stderr, /--self requiere estar dentro de un carril/);
+  assert.doesNotMatch(outside.stdout, /^COMANDO:/m);
+});
+
+test("E03 la ejecución directa identifica engine local sin redirección canónica", async () => {
+  const { root, laneDir } = await makeCanonicalProject();
+  // El motor del árbol principal se sustituye por una copia que falla: si la
+  // ejecución directa redirigiera, el proceso no podría terminar en verde.
+  const sentinel = path.join(root, "motor-principal-ejecutado.txt");
+  await writeFile(
+    path.join(root, "scripts", "docs-sync.mjs"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(sentinel)}, "x", "utf8");\nprocess.exit(9);\n`,
+    "utf8",
+  );
+  const jsonRun = spawnSync(
+    process.execPath,
+    [path.join(laneDir, "scripts", "docs-sync.mjs"), "--estado", "--json"],
+    {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: await makeFixGh({ prs: [] }) },
+    },
+  );
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal(state.engine.mode, "local");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(laneDir));
+  assert.equal(state.current.kind, "lane");
+  assert.equal(state.current.change, "cambio-a");
+  assert.equal(
+    await readFile(sentinel, "utf8").catch(() => null),
+    null,
+    "la ejecución directa no invocó el motor principal",
+  );
+});
+
+test("E04 el marcador solo se acepta con --estado y no redirige plan, siguiente, decide ni cierre", async () => {
+  const { root, runGit } = await makeCanonicalProject();
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+  const logPath = path.join(root, "openspec", "changes", "cambio-a", "comandos.md");
+  const statusBefore = runGit(["status", "--porcelain"]);
+  const logBefore = await readFile(logPath, "utf8").catch(() => null);
+
+  const rejected = [
+    ["--plan", "cambio-a", "--canonical-status"],
+    ["--siguiente", "--canonical-status"],
+    ["--decide", "--canonical-status"],
+    ["--cierre", "cambio-a", "--comando", "x", "--canonical-status"],
+    ["--registra", "cambio-a", "--comando", "y", "--estado-registro", "ejecutado", "--canonical-status"],
+    ["--canonical-status"],
+  ];
+  for (const args of rejected) {
+    const res = runDocs(root, args);
+    assert.equal(res.status, 2, `${args.join(" ")}: ${res.stderr}`);
+    assert.match(res.stderr, /--canonical-status solo es válido junto con --estado/);
+    assert.equal(res.stdout, "", `${args.join(" ")} no debe producir éxito ni JSON`);
+  }
+  // Ninguna acción ni escritura: árbol y comandos.md permanecen intactos.
+  assert.equal(runGit(["status", "--porcelain"]), statusBefore);
+  assert.equal(await readFile(logPath, "utf8").catch(() => null), logBefore);
+
+  // Sin el marcador, los otros modos siguen funcionando y sin redirección.
+  const plan = runDocs(root, ["--plan", "cambio-a"]);
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.doesNotThrow(() => JSON.parse(plan.stdout));
+  const siguiente = runDocs(root, ["--siguiente"]);
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.match(siguiente.stdout, /^SIGUIENTE: /m);
+  const decide = runDocs(root, ["--decide"]);
+  assert.equal(decide.status, 0, decide.stderr);
+  assert.doesNotThrow(() => JSON.parse(decide.stdout));
+});
+
+test("A01 la consulta canónica no escribe y solo --fetch actualiza refs con fallo declarado", async () => {
+  const { root, runGit } = await makeParallelLanesProject({ mainBranch: "trunk" });
+  const fixDir = await makeFixWorktree(root, runGit);
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+  const snapshot = () => ({
+    root: runGit(["status", "--porcelain"], root),
+    lane: runGit(["status", "--porcelain"], path.join(root, "paralelo", "cambio-a-1")),
+    fix: runGit(["status", "--porcelain"], fixDir),
+    branches: runGit(["branch", "--format=%(refname:short)"]),
+    worktrees: runGit(["worktree", "list", "--porcelain"]),
+  });
+  const before = snapshot();
+
+  const human = runDocs(fixDir, ["--estado", "--canonical-status"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  const json = runDocs(fixDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).engine.mode, "canonical");
+  // Consulta de solo lectura: árboles, ramas y worktrees intactos.
+  assert.deepEqual(snapshot(), before);
+
+  // Refresco fallido: se declara y no se finge una referencia actualizada.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-remote-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+  runGit(["push", "origin", "trunk"]);
+  const refBefore = runGit(["rev-parse", "refs/remotes/origin/trunk"]);
+  runGit(["remote", "set-url", "origin", path.join(remoteUrl, "no-existe.git")]);
+  const failed = runDocs(fixDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(failed.status, 0, failed.stderr);
+  assert.match(failed.stderr, /aviso: no se pudo actualizar origin con --fetch/);
+  assert.match(failed.stdout, /no se pudo actualizar origin/);
+  assert.doesNotMatch(failed.stdout, /referencia local sin actualizar/);
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), refBefore);
+  assert.deepEqual(snapshot(), before);
+
+  // Sin `--fetch` no se refresca implícitamente una referencia atrasada: se
+  // declara local y la ref se queda donde estaba.
+  runGit(["remote", "set-url", "origin", remoteUrl]);
+  await writeFile(path.join(root, "nota-main.md"), "main avanza\n", "utf8");
+  runGit(["add", "."], root);
+  runGit(["commit", "-m", "docs: la principal avanza"]);
+  const mainSha = runGit(["rev-parse", "trunk"]);
+  runGit(["push", "origin", "trunk"]);
+  // Simula la referencia local atrasada: solo un fetch correcto la actualiza.
+  runGit(["update-ref", "refs/remotes/origin/trunk", refBefore]);
+  const noFetch = runDocs(fixDir, ["--estado", "--canonical-status"]);
+  assert.equal(noFetch.status, 0, noFetch.stderr);
+  assert.match(noFetch.stdout, /referencia local sin actualizar \(sin --fetch\)/);
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), refBefore);
+
+  // Refresco correcto: mueve la referencia remota y nada del árbol.
+  const fetchedOk = runDocs(fixDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(fetchedOk.status, 0, fetchedOk.stderr);
+  assert.equal(fetchedOk.stderr, "");
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), mainSha);
+  assert.equal(runGit(["status", "--porcelain"], root), "");
+  assert.equal(runGit(["status", "--porcelain"], fixDir), "");
 });

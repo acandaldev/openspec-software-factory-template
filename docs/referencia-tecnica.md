@@ -51,13 +51,20 @@ Motor determinista de lectura, índices y decisión (cero tokens, Node.js 22+ si
 | `--estado --self` | Igual que `--estado` pero falla con código `2` si se ejecuta fuera de un carril de bloque. |
 | `--estado --all` | Muestra la vista global completa aunque estés dentro de un worktree. |
 | `--estado --lane <cambio> [bloque]` | Enfoca la vista en un carril concreto. |
-| `--estado --json` | Devuelve la vista estructurada en JSON, incluyendo la sección `automation`. |
+| `--estado --json` | Devuelve la vista estructurada en JSON, incluyendo la sección `automation` y `engine` (`{ mode: "local" \| "canonical", root }`). |
 | `--estado --fetch` | Ejecuta `git fetch` antes de leer ramas remotas (`origin/*`). |
 | `--estado --historial` | Incluye el historial completo de `comandos.md`. |
+| `--estado --canonical-status` | Marcador técnico del adaptador `/estado`: solo es válido junto con `--estado`; con `--plan`, `--siguiente`, `--decide`, `--cierre` o `--registra` falla con código `2` sin ejecutar la acción ni escribir. Conserva `cwd`, flags y la selección de datos del worktree consultado, y el JSON identifica `engine.mode: "canonical"`. |
 | `--decide` | Modo de solo lectura sobre `--estado` (acepta `--self`, `--all`, `--lane`, `--fetch`). Devuelve JSON con `{ scope, change, block, state, action, tasks, reviewScope, level, model, prompt, candidates, reason, command, automation }`. Prioriza `review-pending` sobre `task-ready`, agrupa lotes por nivel (`1` en `[HARD]`, `1–3` en NORMAL, `3–5` en `[FAST]`), aplica la regla de revisar el primer lote del carril y resuelve el modelo exacto desde `harness.config.json`. |
 | `--siguiente` | Imprime solo el siguiente comando recomendado. |
 | `--registra <comando>` | Registra una entrada con autor y marca temporal en `comandos.md`. |
 | `--cierre <comando>` | Combina `--registra`, `--siguiente` y anota la propuesta de siguiente paso en una sola llamada (usado al cerrar `/openspec-review`, `/coordinar`, `/revisar` y `/curar`). |
+
+### Invocación canónica y modo local
+
+La ejecución directa `node scripts/docs-sync.mjs --estado` usa explícitamente la copia del motor del propio árbol o worktree (`engine.mode: "local"`) y no redirige a otra ubicación. El adaptador `/estado`, cuando se active en el comando, invoca el motor del árbol principal del mismo repositorio desde el directorio de trabajo original: `node "<árbol-principal>/scripts/docs-sync.mjs" --estado --canonical-status <flags>`. Esa selección conserva `cwd`, flags y foco/avance del worktree consultado, y el resultado identifica `engine.mode: "canonical"` con `engine.root` apuntando al motor ejecutado.
+
+La opción A se limita a `/estado`: `--plan`, `--siguiente`, `--decide` y `--cierre` mantienen su motor y sus acciones. La consulta es de solo lectura; solo `--fetch` puede actualizar referencias remotas y un fallo de refresco se declara en stderr y en la ficha sin simular información actualizada ni hacer un fetch implícito. La rama principal se toma de `docs.mainBranch` (por defecto `main`), por lo que un valor distinto como `trunk` también resuelve el árbol principal y la selección de datos.
 
 ### Detección de bloqueos en `--estado` / `--decide`
 
