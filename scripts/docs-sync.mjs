@@ -661,12 +661,14 @@ function remoteBranchNames(merged = false) {
 }
 
 function fetchOriginIfRequested(shouldFetch) {
-  if (!shouldFetch) return;
-  if (gitOutput(["remote", "get-url", "origin"]) === null) return;
+  if (!shouldFetch) return "not-requested";
+  if (gitOutput(["remote", "get-url", "origin"]) === null) return "no-remote";
   const out = gitOutput(["fetch", "--prune", "origin"]);
   if (out === null) {
     console.error("aviso: no se pudo actualizar origin con --fetch; se usa el estado local");
+    return "failed";
   }
+  return "ok";
 }
 
 function worktreePaths() {
@@ -781,11 +783,75 @@ function gitExitCode(args) {
   return result.status;
 }
 
+const PR_STATE_LABEL = { open: "abierta", merged: "integrada", closed: "cerrada sin integrar" };
+const FIX_PR_STATE_RANK = { open: 0, merged: 1, closed: 2 };
+
+// PRs de la corrección enfocada: consulta acotada por rama y base concretas.
+// No descarga el historial completo ni consulta carriles ajenos; un fallo del
+// proveedor o un JSON inválido es `unavailable`, nunca "sin PR".
+function queryFixPullRequests(branch) {
+  if (!branch) return { lookup: "unavailable", prs: [] };
+  const out = ghOutput([
+    "pr",
+    "list",
+    "--state",
+    "all",
+    "--head",
+    branch,
+    "--base",
+    MAIN_BRANCH,
+    "--limit",
+    "20",
+    "--json",
+    "number,state,headRefName,headRefOid,baseRefName,mergedAt,mergeCommit",
+  ]);
+  if (out === null) return { lookup: "unavailable", prs: [] };
+  let data;
+  try {
+    data = JSON.parse(out);
+  } catch {
+    return { lookup: "unavailable", prs: [] };
+  }
+  if (!Array.isArray(data)) return { lookup: "unavailable", prs: [] };
+  const prs = data
+    .filter((pr) => pr && Number.isInteger(pr.number) && typeof pr.state === "string")
+    .filter((pr) => !pr.headRefName || pr.headRefName === branch)
+    .filter((pr) => !pr.baseRefName || pr.baseRefName === MAIN_BRANCH)
+    .map((pr) => ({ ...pr, state: pr.state.toLowerCase() }))
+    .filter((pr) => ["open", "merged", "closed"].includes(pr.state));
+  return { lookup: "available", prs };
+}
+
+// Asocia la PR a la rama, la base y los commits consultados: prioriza la que
+// apunta exactamente al tip y, si no hay ninguna, la más reciente cuyo commit
+// de cabeza está contenido en la rama. Una PR histórica no oculta el trabajo
+// posterior ni se elige solo por el nombre de rama.
+function pickFixPullRequest(prs, tip) {
+  if (prs.length === 0) return null;
+  const exact = tip ? prs.filter((pr) => pr.headRefOid === tip) : [];
+  const covered = prs.filter(
+    (pr) =>
+      !tip ||
+      !pr.headRefOid ||
+      gitExitCode(["merge-base", "--is-ancestor", pr.headRefOid, tip]) === 0,
+  );
+  const candidates = exact.length > 0 ? exact : covered.length > 0 ? covered : prs;
+  return [...candidates].sort((a, b) => {
+    if (a.headRefOid && b.headRefOid && a.headRefOid !== b.headRefOid) {
+      if (gitExitCode(["merge-base", "--is-ancestor", a.headRefOid, b.headRefOid]) === 0) return 1;
+      if (gitExitCode(["merge-base", "--is-ancestor", b.headRefOid, a.headRefOid]) === 0) return -1;
+    }
+    const rank = (FIX_PR_STATE_RANK[a.state] ?? 9) - (FIX_PR_STATE_RANK[b.state] ?? 9);
+    if (rank !== 0) return rank;
+    return b.number - a.number;
+  })[0];
+}
+
 // Evidencia del contexto de una corrección: integración del tip actual frente a
 // la principal local y su referencia remota conocida, estado completo del
-// worktree y PR abierta ya consultada. Sin referencia utilizable no se confirma
-// ni se niega la integración: queda `unknown`.
-function fixContextStatus(branch, worktree, prs) {
+// worktree y PR del fix por rama/base/commits. Sin referencia utilizable no se
+// confirma ni se niega la integración: queda `unknown`.
+function fixContextStatus(branch, worktree) {
   const tip = branch ? gitOutput(["rev-parse", "--verify", `refs/heads/${branch}`]) : null;
   const localRef = gitOutput(["rev-parse", "--verify", `refs/heads/${MAIN_BRANCH}`])
     ? MAIN_BRANCH
@@ -835,25 +901,88 @@ function fixContextStatus(branch, worktree, prs) {
     }
   }
 
-  const fixPr = pullRequestFor(branch, prs);
+  const prLookup = queryFixPullRequests(branch);
+  const selected = pickFixPullRequest(prLookup.prs, tip);
+  const headMatchesTip = Boolean(selected && tip && selected.headRefOid === tip);
+  let headCovered = null;
+  if (selected && tip) {
+    headCovered = headMatchesTip
+      ? 0
+      : selected.headRefOid
+        ? gitExitCode(["merge-base", "--is-ancestor", selected.headRefOid, tip])
+        : null;
+  }
+  // Una PR integrada que apunta al tip confirma la integración aunque las
+  // referencias locales aún no la reflejen; una PR que solo cubre un ancestro
+  // no confirma los commits posteriores.
+  if (selected && selected.state === "merged" && headMatchesTip && integration !== "merged") {
+    integration = "merged";
+    source = "pull-request";
+  }
+  let additionalCommits = integration === "merged" ? false : null;
+  if (selected) {
+    if (headMatchesTip) additionalCommits = false;
+    else if (
+      headCovered === 0 &&
+      (selected.state === "merged" || selected.state === "open") &&
+      integration !== "merged"
+    ) {
+      additionalCommits = true;
+    }
+  }
   return {
-    integration,
-    source,
-    workspace: workspaceState(worktree),
-    pullRequest: fixPr ? { number: fixPr.number, state: "open" } : null,
-    prLookup: prs === null ? "unavailable" : "available",
-    // La consulta histórica de PR se amplía en una tarea posterior; aquí solo se
-    // sabe que el tip entero está integrado (sin commits adicionales) o no se
-    // puede determinar.
-    additionalCommits: integration === "merged" ? false : null,
+    status: {
+      integration,
+      source,
+      workspace: workspaceState(worktree),
+      pullRequest: selected ? { number: selected.number, state: selected.state } : null,
+      prLookup: prLookup.lookup,
+      additionalCommits,
+    },
+    prHeadMatchesTip: headMatchesTip,
   };
 }
 
 // Motivo humano de la corrección: solo confirma la integración de los commits
-// cuando hay evidencia y separa el trabajo local pendiente de la integración.
+// cuando hay evidencia, distingue PR abierta/integrada/cerrada, avisa de los
+// commits posteriores a una PR integrada y separa el trabajo local pendiente.
 function fixReason(contextStatus, sourceLabel) {
-  const integrated = contextStatus.integration === "merged";
-  const pending = contextStatus.integration === "not-merged";
+  const { integration, workspace, pullRequest, additionalCommits } = contextStatus;
+  const workspaceTail =
+    workspace === "dirty"
+      ? "; hay trabajo local sin guardar"
+      : workspace === "unknown"
+        ? "; el estado local no se pudo consultar"
+        : "";
+  if (additionalCommits === true && pullRequest) {
+    if (pullRequest.state === "merged") {
+      return `la PR #${pullRequest.number} está integrada, pero hay commits posteriores en la rama que no constan integrados${workspaceTail}; no des la rama por terminada`;
+    }
+    return `la PR #${pullRequest.number} está abierta y la rama contiene commits posteriores a su cabeza que no constan integrados${workspaceTail}; no des la rama por terminada`;
+  }
+  if (pullRequest && pullRequest.state === "merged" && additionalCommits === null && integration !== "merged") {
+    return `la PR #${pullRequest.number} está integrada, pero no se pudo comprobar si su cabeza corresponde al tip consultado; la integración del tip no está confirmada${workspaceTail}`;
+  }
+  if (pullRequest && pullRequest.state === "open" && integration !== "merged") {
+    return `la PR #${pullRequest.number} está abierta; la integración de la corrección aún no está confirmada${workspaceTail}`;
+  }
+  if (pullRequest && pullRequest.state === "closed" && integration === "not-merged") {
+    return `la PR #${pullRequest.number} se cerró sin integrar; los commits de la corrección siguen pendientes${workspaceTail}`;
+  }
+  if (pullRequest && pullRequest.state === "closed" && integration === "unknown") {
+    return `la PR #${pullRequest.number} se cerró sin integrar; los commits de la corrección no constan integrados y la integración no está confirmada${workspaceTail}`;
+  }
+  const integrated = integration === "merged";
+  const pending = integration === "not-merged";
+  if (integrated && contextStatus.source === "pull-request" && pullRequest) {
+    if (workspace === "clean") {
+      return `la PR #${pullRequest.number} confirma la integración del tip de la corrección; no hay trabajo local pendiente en esta corrección`;
+    }
+    if (workspace === "dirty") {
+      return `la PR #${pullRequest.number} confirma la integración del tip, pero queda trabajo local sin guardar; no retires la carpeta ni des por terminada la sesión`;
+    }
+    return `la PR #${pullRequest.number} confirma la integración del tip, pero no se pudo consultar el estado local; no hay garantía de que sea seguro trasladar o retirar la carpeta`;
+  }
   if (integrated && contextStatus.workspace === "clean") {
     return `corrección integrada en ${sourceLabel}; no hay trabajo local pendiente en esta corrección`;
   }
@@ -1695,26 +1824,42 @@ async function buildEstado(historico = false, options = {}) {
       headerLine = "CARRIL: — (HEAD detached)";
       reason = "HEAD detached; resuelve el rebase o vuelve a una rama antes de continuar";
     } else if (effectiveScope === "fix") {
-      contextStatus = fixContextStatus(
+      const fixContext = fixContextStatus(
         ctx.branch,
         worktrees.get(ctx.branch) ?? ctx.worktree,
-        prs,
       );
+      contextStatus = fixContext.status;
       const sourceLabel =
-        contextStatus.source === "origin-main" ? `origin/${MAIN_BRANCH}` : MAIN_BRANCH;
+        contextStatus.source === "pull-request"
+          ? `la PR #${contextStatus.pullRequest.number}`
+          : contextStatus.source === "origin-main"
+            ? `origin/${MAIN_BRANCH}`
+            : MAIN_BRANCH;
       const parts = [ctx.branch];
       if (contextStatus.pullRequest) {
-        parts.push(`#${contextStatus.pullRequest.number}`);
-        const fixCi = ciState(contextStatus.pullRequest.number, ctx.branch);
-        if (fixCi !== "—") parts.push(`CI ${fixCi}`);
+        const pr = contextStatus.pullRequest;
+        parts.push(`PR #${pr.number} ${PR_STATE_LABEL[pr.state]}`);
+        // CI solo de esta PR y solo si su commit de cabeza es el tip consultado.
+        if (fixContext.prHeadMatchesTip) {
+          const fixCi = ciState(pr.number, ctx.branch);
+          if (fixCi !== "—") parts.push(`CI ${fixCi}`);
+        }
+      } else if (contextStatus.prLookup === "unavailable") {
+        parts.push("información remota no disponible");
       }
-      if (contextStatus.prLookup === "unavailable") parts.push("PR no consultable");
       if (contextStatus.integration === "merged") {
-        parts.push(`integrada en ${sourceLabel}`);
+        parts.push(
+          contextStatus.source === "pull-request"
+            ? `integrada por la PR #${contextStatus.pullRequest.number}`
+            : `integrada en ${sourceLabel}`,
+        );
       } else if (contextStatus.integration === "not-merged") {
         parts.push(`integración pendiente en ${sourceLabel}`);
       } else {
         parts.push("integración sin confirmar");
+      }
+      if (contextStatus.additionalCommits === true) {
+        parts.push("commits posteriores pendientes de integración");
       }
       if (contextStatus.workspace === "dirty") {
         parts.push("trabajo local pendiente");
@@ -1724,6 +1869,17 @@ async function buildEstado(historico = false, options = {}) {
         parts.push("sin trabajo local pendiente");
       } else {
         parts.push("carpeta limpia");
+      }
+      // F09: la procedencia de las refs Git es local; sin `--fetch` no se
+      // afirma que estén actualizadas y no se hace un fetch implícito. Solo un
+      // fetch correcto retira la etiqueta; sin remoto o con fallo se explicita.
+      const fetchState = options.fetchState ?? "not-requested";
+      if (fetchState === "failed") {
+        parts.push("no se pudo actualizar origin");
+      } else if (fetchState === "no-remote") {
+        parts.push("sin remoto configurado");
+      } else if (fetchState !== "ok") {
+        parts.push("referencia local sin actualizar (sin --fetch)");
       }
       headerLine = `CORRECCIÓN: ${parts.join(" · ")}`;
       reason = fixReason(contextStatus, sourceLabel);
@@ -2099,8 +2255,10 @@ const historicoFlag = process.argv.includes("--historial");
 const fetchFlag = process.argv.includes("--fetch");
 const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
-  const scopeOptions = parseScopeOptions(process.argv);
-  fetchOriginIfRequested(fetchFlag);
+  const scopeOptions = {
+    ...parseScopeOptions(process.argv),
+    fetchState: fetchOriginIfRequested(fetchFlag),
+  };
   const state = await buildEstado(historicoFlag, scopeOptions);
   const output = jsonFlag
     ? formatEstadoJson(state)
@@ -2374,8 +2532,10 @@ MOTIVO: ${reason}
 
 const decideFlag = process.argv.indexOf("--decide");
 if (decideFlag !== -1) {
-  const scopeOptions = parseScopeOptions(process.argv);
-  fetchOriginIfRequested(fetchFlag);
+  const scopeOptions = {
+    ...parseScopeOptions(process.argv),
+    fetchState: fetchOriginIfRequested(fetchFlag),
+  };
   const state = await buildEstado(false, scopeOptions);
   const decision = buildDecision(state);
   process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`, () => process.exit(0));

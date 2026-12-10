@@ -1723,6 +1723,50 @@ async function makeFakeGh(bodyLines) {
   return ghBin;
 }
 
+// `gh` falso guionizado para la PR del fix: responde a `pr list` con las PRs
+// indicadas y a `pr view` con el rollup; puede fallar como proveedor caído y
+// registra cada llamada para comprobar que no se consulta CI ajena.
+async function makeFixGh({ prs = [], rollup = [{ conclusion: "SUCCESS" }], fail = false, logFile = null } = {}) {
+  const body = [];
+  if (fail) {
+    body.push("process.exit(1);");
+  } else {
+    if (logFile) body.push('import { appendFileSync } from "node:fs";');
+    body.push('const args = process.argv.slice(2);');
+    if (logFile) {
+      body.push(`appendFileSync(${JSON.stringify(logFile)}, args.join(" ") + "\\n", "utf8");`);
+    }
+    body.push('if (args[0] === "pr" && args[1] === "list") {');
+    body.push(`  process.stdout.write(${JSON.stringify(JSON.stringify(prs))});`);
+    body.push('} else if (args[0] === "pr" && args[1] === "view") {');
+    body.push(
+      `  process.stdout.write(${JSON.stringify(JSON.stringify({ statusCheckRollup: rollup }))});`,
+    );
+    body.push("} else {");
+    body.push('  process.stdout.write("[]");');
+    body.push("}");
+  }
+  return makeFakeGh(body);
+}
+
+function makeFixDocsRunner(root, ghBin) {
+  return (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+}
+
+async function makeFixWorktree(root, runGit, name = "fix-login", branch = "fix/urgencia-login") {
+  const fixDir = path.join(root, "paralelo", name);
+  runGit(["worktree", "add", "-b", branch, fixDir]);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: cambia"], fixDir);
+  return fixDir;
+}
+
 test("--estado por defecto acota al carril actual, soporta --all/--lane/--json y --cierre no cruza carriles", async () => {
   const { root, wtA, wtB } = await makeParallelLanesProject();
   const runDocs = (cwd, args, scriptPath = path.join(cwd, "scripts", "docs-sync.mjs")) =>
@@ -2053,6 +2097,429 @@ test("--estado deja contextStatus null fuera del fix y --decide conserva fix/sto
   assert.equal(decision.state, "fix");
   assert.equal(decision.action, "stop");
   assert.equal(decision.command, "—");
+});
+
+test("F05 --estado muestra la PR abierta del fix, consulta solo su CI y no la equipara a integración", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const logDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-gh-log-"));
+  const logFile = path.join(logDir, "calls.log");
+  const ghBin = await makeFixGh({
+    logFile,
+    prs: [
+      {
+        number: 7,
+        state: "OPEN",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  assert.deepEqual(parsed.contextStatus, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 7, state: "open" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #7 abierta/);
+  assert.match(human.stdout, /CI verde/);
+  assert.match(human.stdout, /integración pendiente en main/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  assert.doesNotMatch(human.stdout, /integrada por la PR/);
+
+  const calls = await readFile(logFile, "utf8");
+  assert.match(calls, /pr list --state all --head fix\/urgencia-login --base main --limit 20/);
+  const viewed = [...calls.matchAll(/pr view (\d+)/g)].map((match) => match[1]);
+  assert.ok(viewed.length > 0);
+  assert.ok(viewed.every((number) => number === "7"));
+  assert.doesNotMatch(calls, /pr checks/);
+  assert.doesNotMatch(calls, /run list/);
+});
+
+test("F06 --estado confirma la integración por una PR integrada que apunta al tip y descarta una histórica", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const oldHead = runGit(["rev-parse", "HEAD~1"], fixDir);
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 4,
+        state: "CLOSED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: oldHead,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+      {
+        number: 8,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: "2026-12-09T10:00:00Z",
+        mergeCommit: { oid: tip },
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "merged",
+    source: "pull-request",
+    workspace: "clean",
+    pullRequest: { number: 8, state: "merged" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #8 integrada/);
+  assert.match(human.stdout, /integrada por la PR #8/);
+  assert.match(human.stdout, /confirma la integración del tip/);
+  assert.match(human.stdout, /sin trabajo local pendiente/);
+  assert.doesNotMatch(human.stdout, /PR #4/);
+  assert.doesNotMatch(human.stdout, /commits posteriores/);
+});
+
+test("F07 --estado informa de una PR cerrada sin integrar sin anunciar éxito", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 10,
+        state: "CLOSED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 10, state: "closed" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #10 cerrada sin integrar/);
+  assert.match(human.stdout, /se cerró sin integrar/);
+  assert.match(human.stdout, /siguen pendientes/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  assert.doesNotMatch(human.stdout, /integrada por la PR/);
+  assert.doesNotMatch(human.stdout, /no hay trabajo local pendiente/);
+
+  // Integración local desconocida: no se afirma que los commits sigan pendientes.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-remote-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", remoteDir.replace(/\\/g, "/")]);
+  const unknown = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(unknown, {
+    integration: "unknown",
+    source: "none",
+    workspace: "clean",
+    pullRequest: { number: 10, state: "closed" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const unknownHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(unknownHuman.status, 0, unknownHuman.stderr);
+  assert.match(unknownHuman.stdout, /integración sin confirmar/);
+  assert.match(unknownHuman.stdout, /no constan integrados/);
+  assert.doesNotMatch(unknownHuman.stdout, /siguen pendientes/);
+  assert.doesNotMatch(unknownHuman.stdout, /integrada en main/);
+});
+
+test("F08 --estado declara información remota no disponible sin inventar verde ni integración", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const failingGh = await makeFixGh({ fail: true });
+  const runDocs = makeFixDocsRunner(root, failingGh);
+
+  // Remoto configurado sin `origin/main`: la negativa local no es evidencia
+  // remota y, sin proveedor, la integración queda desconocida.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-remote-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", remoteDir.replace(/\\/g, "/")]);
+  const withoutProvider = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(withoutProvider, {
+    integration: "unknown",
+    source: "none",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "unavailable",
+    additionalCommits: null,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /información remota no disponible/);
+  assert.match(human.stdout, /integración sin confirmar/);
+  assert.doesNotMatch(human.stdout, /PR #/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+
+  // JSON inválido del proveedor: no es «sin PR», es consulta no disponible.
+  const invalidGh = await makeFakeGh(['process.stdout.write("no es json");']);
+  const invalid = JSON.parse(makeFixDocsRunner(root, invalidGh)(fixDir, ["--estado", "--json"]).stdout)
+    .contextStatus;
+  assert.equal(invalid.prLookup, "unavailable");
+  assert.equal(invalid.pullRequest, null);
+
+  // Binario ausente: tampoco se interpreta como «sin PR».
+  const missing = JSON.parse(
+    makeFixDocsRunner(root, path.join(root, "no-existe-gh"))(fixDir, ["--estado", "--json"]).stdout,
+  ).contextStatus;
+  assert.equal(missing.prLookup, "unavailable");
+  assert.equal(missing.pullRequest, null);
+
+  // Una prueba local positiva de integración sigue siendo válida sin proveedor.
+  runGit(["merge", "--no-ff", "fix/urgencia-login", "-m", "merge: fix"]);
+  const merged = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(merged, {
+    integration: "merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "unavailable",
+    additionalCommits: false,
+  });
+  const mergedHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(mergedHuman.status, 0, mergedHuman.stderr);
+  assert.match(mergedHuman.stdout, /información remota no disponible/);
+  assert.match(mergedHuman.stdout, /integrada en main/);
+});
+
+test("F09 --estado no deja que una PR histórica oculte una más reciente ni el trabajo posterior", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const firstHead = runGit(["rev-parse", "HEAD"], fixDir);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "segundo\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: segundo"], fixDir);
+  const secondHead = runGit(["rev-parse", "HEAD"], fixDir);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "tercero\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: tercero"], fixDir);
+
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 5,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: firstHead,
+        baseRefName: "main",
+        mergedAt: "2026-12-01T10:00:00Z",
+        mergeCommit: { oid: firstHead },
+      },
+      {
+        number: 6,
+        state: "OPEN",
+        headRefName: "fix/urgencia-login",
+        headRefOid: secondHead,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 6, state: "open" },
+    prLookup: "available",
+    additionalCommits: true,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #6 abierta/);
+  assert.match(human.stdout, /commits posteriores/);
+  assert.match(human.stdout, /no des la rama por terminada/);
+  assert.doesNotMatch(human.stdout, /PR #5/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+});
+
+test("F09 --estado tolera headRefOid ausente y no asocia PR de otra base; normaliza estados", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+
+  // Sin commit de cabeza: la PR se muestra, pero la relación con el tip no se
+  // puede determinar y `additionalCommits` queda `null`.
+  const nullHeadGh = await makeFixGh({
+    prs: [
+      {
+        number: 12,
+        state: "OPEN",
+        headRefName: "fix/urgencia-login",
+        headRefOid: null,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runNullHead = makeFixDocsRunner(root, nullHeadGh);
+  const nullHead = JSON.parse(runNullHead(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(nullHead, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 12, state: "open" },
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const nullHeadHuman = runNullHead(fixDir, ["--estado"]);
+  assert.equal(nullHeadHuman.status, 0, nullHeadHuman.stderr);
+  assert.match(nullHeadHuman.stdout, /PR #12 abierta/);
+  assert.match(nullHeadHuman.stdout, /integración pendiente en main/);
+  assert.match(nullHeadHuman.stdout, /no está confirmada/);
+
+  // PR de otra base: no se asocia aunque el nombre de rama coincida.
+  const otherBaseGh = await makeFixGh({
+    prs: [
+      {
+        number: 14,
+        state: "open",
+        headRefName: "fix/urgencia-login",
+        headRefOid: null,
+        baseRefName: "release",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runOtherBase = makeFixDocsRunner(root, otherBaseGh);
+  const otherBase = JSON.parse(runOtherBase(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(otherBase.prLookup, "available");
+  assert.equal(otherBase.pullRequest, null);
+  const otherBaseHuman = runOtherBase(fixDir, ["--estado"]);
+  assert.equal(otherBaseHuman.status, 0, otherBaseHuman.stderr);
+  assert.doesNotMatch(otherBaseHuman.stdout, /PR #/);
+
+  // Estado en minúsculas: se normaliza al contrato (`open`).
+  const lowerGh = await makeFixGh({
+    prs: [
+      {
+        number: 15,
+        state: "open",
+        headRefName: "fix/urgencia-login",
+        headRefOid: null,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runLower = makeFixDocsRunner(root, lowerGh);
+  const lower = JSON.parse(runLower(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(lower.pullRequest, { number: 15, state: "open" });
+
+  // SHA de cabeza desconocido en el repo local: no rompe ni se interpreta como ancestro;
+  // una PR integrada sin relación determinable explica la limitación.
+  const unknownSha = "0123456789abcdef0123456789abcdef01234567";
+  const unknownGh = await makeFixGh({
+    prs: [
+      {
+        number: 13,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: unknownSha,
+        baseRefName: "main",
+        mergedAt: "2026-12-09T10:00:00Z",
+        mergeCommit: { oid: unknownSha },
+      },
+    ],
+  });
+  const runUnknown = makeFixDocsRunner(root, unknownGh);
+  const unknown = JSON.parse(runUnknown(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(unknown, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 13, state: "merged" },
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const unknownHuman = runUnknown(fixDir, ["--estado"]);
+  assert.equal(unknownHuman.status, 0, unknownHuman.stderr);
+  assert.match(unknownHuman.stdout, /PR #13 integrada/);
+  assert.match(unknownHuman.stdout, /no se pudo comprobar si su cabeza corresponde al tip/);
+  assert.match(unknownHuman.stdout, /integración del tip no está confirmada/);
+  assert.doesNotMatch(unknownHuman.stdout, /no se pudo demostrar la integración de los commits/);
+});
+
+test("F09 --estado identifica referencias locales sin actualizar y no deduce integración de la ausencia de PR", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const ghBin = await makeFixGh();
+  const runDocs = makeFixDocsRunner(root, ghBin);
+
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /referencia local sin actualizar/);
+  assert.match(human.stdout, /sin --fetch/);
+  assert.match(human.stdout, /integración pendiente en main/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  assert.doesNotMatch(human.stdout, /PR #/);
+
+  // Sin remoto configurado, `--fetch` correcto no puede refrescar: se explicita.
+  const fetchedNoRemote = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fetchedNoRemote.status, 0, fetchedNoRemote.stderr);
+  assert.match(fetchedNoRemote.stdout, /sin remoto configurado/);
+  assert.doesNotMatch(fetchedNoRemote.stdout, /referencia local sin actualizar/);
+
+  // Remoto bare accesible: el fetch real funciona y no queda etiqueta de frescura.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-fetch-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", remoteDir.replace(/\\/g, "/")]);
+  runGit(["push", "origin", "main"]);
+  const fetchedOk = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fetchedOk.status, 0, fetchedOk.stderr);
+  assert.doesNotMatch(fetchedOk.stdout, /referencia local sin actualizar/);
+  assert.doesNotMatch(fetchedOk.stdout, /sin remoto configurado/);
+  assert.doesNotMatch(fetchedOk.stdout, /no se pudo actualizar origin/);
+  assert.equal(fetchedOk.stderr, "");
+
+  // Remoto inaccesible: el fetch falla, se avisa y no se finge frescura.
+  runGit(["remote", "set-url", "origin", path.join(remoteDir, "no-existe.git").replace(/\\/g, "/")]);
+  const fetchedFail = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fetchedFail.status, 0, fetchedFail.stderr);
+  assert.match(fetchedFail.stderr, /aviso: no se pudo actualizar origin con --fetch/);
+  assert.match(fetchedFail.stdout, /no se pudo actualizar origin/);
+  assert.doesNotMatch(fetchedFail.stdout, /referencia local sin actualizar/);
 });
 
 test("--estado --self omite llamadas gh pr view / run list para otros carriles", async () => {
