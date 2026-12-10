@@ -2193,6 +2193,43 @@ test("F06 --estado confirma la integración por una PR integrada que apunta al t
   assert.match(human.stdout, /sin trabajo local pendiente/);
   assert.doesNotMatch(human.stdout, /PR #4/);
   assert.doesNotMatch(human.stdout, /commits posteriores/);
+
+  // Una PR integrada cuya cabeza es ancestro del tip no confirma los commits
+  // posteriores: la rama no está terminada y no se anuncia CI verde del tip.
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio posterior\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: posterior"], fixDir);
+  const ancestorGh = await makeFixGh({
+    prs: [
+      {
+        number: 5,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: "2026-12-08T10:00:00Z",
+        mergeCommit: { oid: tip },
+      },
+    ],
+  });
+  const runAncestor = makeFixDocsRunner(root, ancestorGh);
+  const historical = JSON.parse(runAncestor(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(historical, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 5, state: "merged" },
+    prLookup: "available",
+    additionalCommits: true,
+  });
+  const ancestorHuman = runAncestor(fixDir, ["--estado"]);
+  assert.equal(ancestorHuman.status, 0, ancestorHuman.stderr);
+  assert.match(ancestorHuman.stdout, /PR #5 integrada/);
+  assert.match(ancestorHuman.stdout, /commits posteriores/);
+  assert.match(ancestorHuman.stdout, /no des la rama por terminada/);
+  assert.doesNotMatch(ancestorHuman.stdout, /integrada en main/);
+  assert.doesNotMatch(ancestorHuman.stdout, /sin trabajo local pendiente/);
+  assert.doesNotMatch(ancestorHuman.stdout, /CI verde/);
 });
 
 test("F07 --estado informa de una PR cerrada sin integrar sin anunciar éxito", async () => {
@@ -2361,6 +2398,8 @@ test("F09 --estado no deja que una PR histórica oculte una más reciente ni el 
   assert.match(human.stdout, /no des la rama por terminada/);
   assert.doesNotMatch(human.stdout, /PR #5/);
   assert.doesNotMatch(human.stdout, /integrada en main/);
+  // La cabeza de la PR no es el tip: no se consulta ni se anuncia CI verde.
+  assert.doesNotMatch(human.stdout, /CI verde/);
 });
 
 test("F09 --estado tolera headRefOid ausente y no asocia PR de otra base; normaliza estados", async () => {
