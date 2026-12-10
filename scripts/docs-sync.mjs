@@ -40,7 +40,7 @@
 //   la rama principal (al cerrar/archivar el cambio con `/curar` o `/opsx-archive`).
 //   En `--check`, su desfase emite aviso pero nunca rompe el CI.
 
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -88,35 +88,104 @@ const DEFAULT_DOCS_CONFIG = {
   mutationMarkerPattern: "\\b(Mutaci[oó]n temporal|TODO:\\s*revertir)\\b",
 };
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Valida la configuración ya interpretada. Una configuración presente pero
+// ilegible no se sustituye en silencio por los valores por defecto: la entrada
+// canónica la rechaza (E08) y el CLI falla cerrado antes de cualquier modo.
+function validateDocsConfig(parsed) {
+  if (!isPlainObject(parsed)) return "la raíz debe ser un objeto JSON";
+  if (parsed.docs !== undefined && !isPlainObject(parsed.docs)) return "docs debe ser un objeto";
+  const docs = parsed.docs ?? {};
+  const stringKeys = [
+    "dir",
+    "indexFile",
+    "memoryFile",
+    "agentsFile",
+    "changesDir",
+    "mainBranch",
+    "reviewCopyDir",
+    "mutationMarkerPattern",
+  ];
+  for (const key of stringKeys) {
+    if (docs[key] !== undefined && (typeof docs[key] !== "string" || docs[key].trim() === "")) {
+      return `docs.${key} debe ser una cadena no vacía`;
+    }
+  }
+  if (
+    parsed.reviewCopyDir !== undefined &&
+    (typeof parsed.reviewCopyDir !== "string" || parsed.reviewCopyDir.trim() === "")
+  ) {
+    return "reviewCopyDir debe ser una cadena no vacía";
+  }
+  for (const key of ["automation", "models"]) {
+    if (parsed[key] !== undefined && !isPlainObject(parsed[key])) return `${key} debe ser un objeto`;
+  }
+  if (docs.excludedDirs !== undefined && !isPlainObject(docs.excludedDirs)) {
+    return "docs.excludedDirs debe ser un objeto";
+  }
+  if (docs.limits !== undefined) {
+    if (!isPlainObject(docs.limits)) return "docs.limits debe ser un objeto";
+    for (const [key, value] of Object.entries(docs.limits)) {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return `docs.limits.${key} debe ser un número`;
+      }
+    }
+  }
+  return null;
+}
+
 async function loadDocsConfig() {
-  const raw = await readFile(CONFIG_PATH, "utf8").catch((err) => {
-    if (err?.code === "ENOENT") return null;
-    throw err;
-  });
-  if (raw === null) return DEFAULT_DOCS_CONFIG;
-  const parsed = JSON.parse(raw);
+  let raw;
+  try {
+    raw = await readFile(CONFIG_PATH, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { config: DEFAULT_DOCS_CONFIG, error: null };
+    return {
+      config: DEFAULT_DOCS_CONFIG,
+      error: `harness.config.json no se pudo leer: ${err.message}`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return {
+      config: DEFAULT_DOCS_CONFIG,
+      error: `harness.config.json no es JSON válido: ${err.message}`,
+    };
+  }
+  const problem = validateDocsConfig(parsed);
+  if (problem !== null) {
+    return { config: DEFAULT_DOCS_CONFIG, error: `harness.config.json inválido: ${problem}` };
+  }
   const docs = parsed?.docs ?? {};
   return {
-    ...DEFAULT_DOCS_CONFIG,
-    ...docs,
-    reviewCopyDir: parsed?.reviewCopyDir ?? docs.reviewCopyDir ?? DEFAULT_DOCS_CONFIG.reviewCopyDir,
-    automation: {
-      ...DEFAULT_AUTOMATION,
-      ...(parsed?.automation ?? {}),
+    config: {
+      ...DEFAULT_DOCS_CONFIG,
+      ...docs,
+      reviewCopyDir: parsed?.reviewCopyDir ?? docs.reviewCopyDir ?? DEFAULT_DOCS_CONFIG.reviewCopyDir,
+      automation: {
+        ...DEFAULT_AUTOMATION,
+        ...(parsed?.automation ?? {}),
+      },
+      models: {
+        ...DEFAULT_MODELS,
+        ...(parsed?.models ?? {}),
+      },
+      excludedDirs: docs.excludedDirs ?? DEFAULT_DOCS_CONFIG.excludedDirs,
+      limits: {
+        ...DEFAULT_DOCS_CONFIG.limits,
+        ...(docs.limits ?? {}),
+      },
     },
-    models: {
-      ...DEFAULT_MODELS,
-      ...(parsed?.models ?? {}),
-    },
-    excludedDirs: docs.excludedDirs ?? DEFAULT_DOCS_CONFIG.excludedDirs,
-    limits: {
-      ...DEFAULT_DOCS_CONFIG.limits,
-      ...(docs.limits ?? {}),
-    },
+    error: null,
   };
 }
 
-const DOCS_CONFIG = await loadDocsConfig();
+const { config: DOCS_CONFIG, error: CONFIG_ERROR } = await loadDocsConfig();
 const DOCS = path.join(ROOT, DOCS_CONFIG.dir);
 const INDEX = path.join(ROOT, DOCS_CONFIG.indexFile);
 const MEMORY = path.join(ROOT, DOCS_CONFIG.memoryFile);
@@ -465,6 +534,106 @@ function runCommand(command, args, allowStatus = [0]) {
 
 function gitOutput(args) {
   return runCommand("git", args);
+}
+
+// ---------------------------------------------------------- entrada canónica (D2)
+// La entrada `--estado --canonical-status` repite, antes de consultar,
+// refrescar o construir el estado, las comprobaciones del adaptador: mismo
+// repositorio por directorio común, motor del árbol principal, rama
+// configurada, archivos versionados y limpios, rutas reales dentro del árbol y
+// configuración interpretable. Es una lectura puntual: no repara, no cambia
+// ramas ni refs y no escribe; cualquier fallo termina con código 2.
+function lstatOrNull(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function assertCanonicalStatus() {
+  const reject = (message) => {
+    console.error(`--canonical-status rechazado: ${message}`);
+    process.exit(2);
+  };
+
+  if (CONFIG_ERROR) reject(CONFIG_ERROR);
+
+  const engineFile = fileURLToPath(import.meta.url);
+  const rootTop = runCommandIn(ROOT, "git", ["rev-parse", "--show-toplevel"]);
+  if (rootTop === null) reject(`la raíz del motor (${ROOT}) no es un repositorio Git`);
+  const rootCommonRaw = runCommandIn(rootTop, "git", ["rev-parse", "--git-common-dir"]);
+  if (rootCommonRaw === null) reject("no se pudo resolver el repositorio del motor");
+  const rootCommon = path.resolve(rootTop, rootCommonRaw);
+  const mainRoot =
+    path.basename(rootCommon).toLowerCase() === ".git" ? path.dirname(rootCommon) : rootCommon;
+
+  // El proceso en ejecución debe ser el motor canónico del árbol principal y su
+  // ruta real debe quedar dentro del árbol permitido (sin seguir enlaces).
+  const canonicalEngine = path.join(mainRoot, "scripts", "docs-sync.mjs");
+  if (lstatOrNull(canonicalEngine) === null) {
+    reject(`falta el motor canónico en ${canonicalEngine}`);
+  }
+  if (!samePath(engineFile, canonicalEngine)) {
+    reject(`el motor en ejecución (${engineFile}) no es el motor canónico (${canonicalEngine})`);
+  }
+  const engineReal = safeRealpath(canonicalEngine);
+  if (!isInsidePath(engineReal, mainRoot)) {
+    reject(`la ruta real del motor (${engineReal}) sale del árbol del repositorio (${mainRoot})`);
+  }
+
+  // Mismo repositorio por directorio común normalizado, no por prefijo de ruta.
+  const cwd = process.cwd();
+  const cwdTop = runCommandIn(cwd, "git", ["rev-parse", "--show-toplevel"]);
+  if (cwdTop === null) reject(`el directorio de invocación (${cwd}) no es un repositorio Git`);
+  const cwdCommonRaw = runCommandIn(cwdTop, "git", ["rev-parse", "--git-common-dir"]);
+  if (cwdCommonRaw === null) {
+    reject("no se pudo resolver el repositorio del directorio de invocación");
+  }
+  if (!samePath(path.resolve(cwdTop, cwdCommonRaw), rootCommon)) {
+    reject(`el directorio de invocación (${cwd}) pertenece a otro repositorio`);
+  }
+
+  // Rama principal configurada y no desacoplada; no se cambia ni actualiza.
+  const branch = runCommandIn(mainRoot, "git", ["symbolic-ref", "--short", "HEAD"]);
+  if (branch === null) {
+    reject(
+      `el árbol principal (${mainRoot}) tiene HEAD desacoplado; se esperaba la rama ${DOCS_CONFIG.mainBranch}`,
+    );
+  }
+  if (branch !== DOCS_CONFIG.mainBranch) {
+    reject(`el árbol principal (${mainRoot}) está en la rama ${branch}, no en ${DOCS_CONFIG.mainBranch}`);
+  }
+
+  // Motor y configuración versionados y sin cambios que alterarían la
+  // ejecución. Los cambios ajenos (docs, specs, tests) no bloquean. La
+  // configuración versionada se vigila aunque falte en disco (borrada unstaged
+  // o staged); solo su ausencia no versionada permite los defaults.
+  const canonicalConfig = path.join(mainRoot, "harness.config.json");
+  const configOnDisk = lstatOrNull(canonicalConfig) !== null;
+  if (configOnDisk) {
+    const configReal = safeRealpath(canonicalConfig);
+    if (!isInsidePath(configReal, mainRoot)) {
+      reject(
+        `la ruta real de la configuración (${configReal}) sale del árbol del repositorio (${mainRoot})`,
+      );
+    }
+  }
+  const isVersioned = (relPath) =>
+    runCommandIn(mainRoot, "git", ["ls-files", "--error-unmatch", "--", relPath]) !== null ||
+    runCommandIn(mainRoot, "git", ["cat-file", "-e", `HEAD:${relPath}`]) !== null;
+  const cleanPaths = ["scripts/docs-sync.mjs"];
+  if (configOnDisk || isVersioned("harness.config.json")) {
+    cleanPaths.push("harness.config.json");
+  }
+  for (const relPath of cleanPaths) {
+    if (!isVersioned(relPath)) reject(`${relPath} no está versionado en el árbol principal`);
+  }
+  const dirty = runCommandIn(mainRoot, "git", ["status", "--porcelain", "--", ...cleanPaths]);
+  if (dirty === null) reject("no se pudo consultar el estado del árbol principal");
+  if (dirty !== "") {
+    reject(`motor o configuración con cambios locales: ${dirty.replace(/\n/g, "; ")}`);
+  }
 }
 
 function ghOutput(args) {
@@ -2235,6 +2404,13 @@ if (canonicalStatusFlag) {
   }
 }
 
+// Una configuración presente pero inválida no se reemplaza por defaults: se
+// falla cerrado antes de despachar cualquier modo (E08).
+if (CONFIG_ERROR) {
+  console.error(CONFIG_ERROR);
+  process.exit(2);
+}
+
 const registraFlag = process.argv.indexOf("--registra");
 if (registraFlag !== -1) {
   const change = process.argv[registraFlag + 1];
@@ -2315,6 +2491,9 @@ const historicoFlag = process.argv.includes("--historial");
 const fetchFlag = process.argv.includes("--fetch");
 const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
+  // La entrada canónica valida antes de `buildEstado`, de cualquier consulta
+  // remota/PR y de `--fetch`; si falla, no hay JSON de éxito ni recomendación.
+  if (canonicalStatusFlag) assertCanonicalStatus();
   const scopeOptions = {
     ...parseScopeOptions(process.argv),
     // La consulta conserva el directorio desde el que se invocó el motor, no la

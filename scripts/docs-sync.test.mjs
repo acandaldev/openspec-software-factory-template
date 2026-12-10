@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3455,18 +3455,26 @@ test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", a
 // Proyecto mínimo con rama principal configurable (`docs.mainBranch`), un carril
 // en una ruta con espacios, dos cambios activos y un archivado para
 // `--historial`. El motor del árbol principal es la copia real del script.
-async function makeCanonicalProject({ mainBranch = "trunk" } = {}) {
+async function makeCanonicalProject({ mainBranch = "trunk", config = undefined } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
-  await writeFile(
-    path.join(root, "harness.config.json"),
-    `${JSON.stringify({ docs: { mainBranch } }, null, 2)}\n`,
-    "utf8",
-  );
+  if (config === undefined) {
+    await writeFile(
+      path.join(root, "harness.config.json"),
+      `${JSON.stringify({ docs: { mainBranch } }, null, 2)}\n`,
+      "utf8",
+    );
+  } else if (config !== null) {
+    await writeFile(
+      path.join(root, "harness.config.json"),
+      typeof config === "string" ? config : JSON.stringify(config, null, 2),
+      "utf8",
+    );
+  }
   await writeFile(
     path.join(root, "MEMORY.md"),
     "# Memoria\n\n| Cambio | Hechas/Total | Estado |\n|---|---|---|\n| `cambio-a` | 0/2 | en curso |\n| `cambio-b` | 0/2 | en curso |\n",
@@ -3780,4 +3788,352 @@ test("A01 la consulta canónica no escribe y solo --fetch actualiza refs con fal
   assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), mainSha);
   assert.equal(runGit(["status", "--porcelain"], root), "");
   assert.equal(runGit(["status", "--porcelain"], fixDir), "");
+});
+
+// ------------------------------------------------- 2.6 validación canónica (E05–E08)
+test("E05 rechaza otro repositorio, un cwd sin Git, un motor no canónico y el motor canónico ausente", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (enginePath, cwd, args) =>
+    spawnSync(process.execPath, [enginePath, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const headBefore = runGit(["rev-parse", "HEAD"]);
+  const laneHeadBefore = runGit(["rev-parse", "HEAD"], laneDir);
+
+  // Directorio de invocación en otro repositorio: no basta compartir prefijo.
+  const otherRepo = await mkdtemp(path.join(tmpdir(), "docs-sync-otro-repo-"));
+  const init = spawnSync("git", ["init", "-b", "main"], { cwd: otherRepo, encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
+  const other = runDocs(engine, otherRepo, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(other.status, 2, other.stderr);
+  assert.match(other.stderr, /pertenece a otro repositorio/);
+  assert.equal(other.stdout, "");
+
+  // Raíz del motor fuera de Git: copia del motor en un directorio sin repo.
+  const outside = await mkdtemp(path.join(tmpdir(), "docs-sync-sin-git-"));
+  await cp(engine, path.join(outside, "docs-sync.mjs"));
+  const noGit = runDocs(path.join(outside, "docs-sync.mjs"), laneDir, [
+    "--estado",
+    "--canonical-status",
+  ]);
+  assert.equal(noGit.status, 2, noGit.stderr);
+  assert.match(noGit.stderr, /no es un repositorio Git/);
+  assert.equal(noGit.stdout, "");
+
+  // Copia idéntica del motor en el worktree con el motor principal presente:
+  // invocarla con el marcador no la convierte en el motor canónico.
+  const laneCopy = runDocs(path.join(laneDir, "scripts", "docs-sync.mjs"), laneDir, [
+    "--estado",
+    "--canonical-status",
+  ]);
+  assert.equal(laneCopy.status, 2, laneCopy.stderr);
+  assert.match(laneCopy.stderr, /no es el motor canónico/);
+  assert.equal(laneCopy.stdout, "");
+
+  // Directorio de invocación fuera de Git con el motor principal y el marcador.
+  const looseCwd = await mkdtemp(path.join(tmpdir(), "docs-sync-cwd-sin-git-"));
+  const loose = runDocs(engine, looseCwd, ["--estado", "--canonical-status"]);
+  assert.equal(loose.status, 2, loose.stderr);
+  assert.match(loose.stderr, /directorio de invocación .* no es un repositorio Git/);
+  assert.equal(loose.stdout, "");
+
+  // Motor canónico ausente: otra copia dentro del árbol con scripts/ sin motor.
+  await mkdir(path.join(root, "tools"), { recursive: true });
+  await cp(engine, path.join(root, "tools", "docs-sync.mjs"));
+  await rm(path.join(root, "scripts", "docs-sync.mjs"));
+  const missing = runDocs(path.join(root, "tools", "docs-sync.mjs"), laneDir, [
+    "--estado",
+    "--canonical-status",
+  ]);
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.match(missing.stderr, /falta el motor canónico/);
+  assert.equal(missing.stdout, "");
+
+  // Sin reparación ni cambios de rama/HEAD en el árbol ni en el carril.
+  assert.equal(runGit(["rev-parse", "HEAD"]), headBefore);
+  assert.equal(runGit(["rev-parse", "HEAD"], laneDir), laneHeadBefore);
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
+});
+
+test("E06 rechaza rama principal distinta o HEAD desacoplado y acepta docs.mainBranch configurado", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // Control positivo: docs.mainBranch "trunk" con el árbol principal en trunk.
+  const positive = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(positive.status, 0, positive.stderr);
+  const positiveState = JSON.parse(positive.stdout);
+  assert.equal(positiveState.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(positiveState.engine.root), normalizeRealPath(root));
+
+  runGit(["checkout", "-b", "otra-rama"]);
+  const otherHead = runGit(["rev-parse", "HEAD"]);
+  const other = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(other.status, 2, other.stderr);
+  assert.match(other.stderr, /está en la rama otra-rama, no en trunk/);
+  assert.equal(other.stdout, "");
+  assert.equal(runGit(["rev-parse", "HEAD"]), otherHead);
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "otra-rama");
+
+  runGit(["checkout", "--detach"]);
+  const detachedHead = runGit(["rev-parse", "HEAD"]);
+  const detached = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(detached.status, 2, detached.stderr);
+  assert.match(detached.stderr, /HEAD desacoplado/);
+  assert.equal(detached.stdout, "");
+  assert.equal(runGit(["rev-parse", "HEAD"]), detachedHead);
+  assert.notEqual(
+    spawnSync("git", ["symbolic-ref", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+});
+
+test("E07 rechaza motor o configuración sucios, permite cambios ajenos y no refresca antes de validar", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject({ mainBranch: "main" });
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const configPath = path.join(root, "harness.config.json");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // Control positivo: docs, specs y tasks sucios no bloquean la consulta.
+  await writeFile(
+    path.join(root, "docs", "guia.md"),
+    "---\ntype: guia\n---\n\n# Guía modificada\n",
+    "utf8",
+  );
+  await writeFile(
+    path.join(root, "docs", "nueva-guia.md"),
+    "---\ntype: guia\n---\n\n# Nueva\n",
+    "utf8",
+  );
+  await mkdir(path.join(root, "specs", "api"), { recursive: true });
+  await writeFile(path.join(root, "specs", "api", "spec.md"), "# Spec\n", "utf8");
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace("- [ ] 1.2", "- [x] 1.2"),
+    "utf8",
+  );
+  const allowed = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(JSON.parse(allowed.stdout).engine.mode, "canonical");
+  runGit(["checkout", "--", "docs/guia.md", "openspec/changes/cambio-a/tasks.md"]);
+  await rm(path.join(root, "docs", "nueva-guia.md"));
+  await rm(path.join(root, "specs"), { recursive: true, force: true });
+
+  // Motor con cambios unstaged.
+  const engineSource = await readFile(engine, "utf8");
+  await writeFile(engine, `${engineSource}\n// suciedad local\n`, "utf8");
+  const unstaged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(unstaged.status, 2, unstaged.stderr);
+  assert.match(unstaged.stderr, /motor o configuración con cambios locales/);
+  assert.equal(unstaged.stdout, "");
+  runGit(["checkout", "--", "scripts/docs-sync.mjs"]);
+
+  // Motor con cambios staged.
+  await writeFile(engine, `${engineSource}\n// suciedad preparada\n`, "utf8");
+  runGit(["add", "scripts/docs-sync.mjs"]);
+  const staged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(staged.status, 2, staged.stderr);
+  assert.match(staged.stderr, /motor o configuración con cambios locales/);
+  runGit(["reset", "--", "scripts/docs-sync.mjs"]);
+  runGit(["checkout", "--", "scripts/docs-sync.mjs"]);
+
+  // Configuración válida pero no versionada: también se rechaza.
+  runGit(["rm", "harness.config.json"]);
+  runGit(["commit", "-m", "config: retira configuración versionada"]);
+  await writeFile(configPath, JSON.stringify({ docs: { mainBranch: "main" } }), "utf8");
+  const untrackedConfig = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(untrackedConfig.status, 2, untrackedConfig.stderr);
+  assert.match(untrackedConfig.stderr, /harness\.config\.json no está versionado/);
+  runGit(["add", "harness.config.json"]);
+  runGit(["commit", "-m", "config: recupera configuración"]);
+
+  // Configuración versionada y después modificada.
+  await writeFile(
+    configPath,
+    JSON.stringify({ docs: { mainBranch: "main", limits: { memoryMaxLines: 84 } } }),
+    "utf8",
+  );
+  const modifiedConfig = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(modifiedConfig.status, 2, modifiedConfig.stderr);
+  assert.match(modifiedConfig.stderr, /motor o configuración con cambios locales/);
+  runGit(["checkout", "--", "harness.config.json"]);
+
+  // Configuración versionada, válida y limpia: control positivo tras la guarda.
+  const cleanConfig = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(cleanConfig.status, 0, cleanConfig.stderr);
+  assert.equal(JSON.parse(cleanConfig.stdout).engine.mode, "canonical");
+
+  // Configuración versionada borrada sin preparar: no se acepta con defaults.
+  await rm(configPath);
+  const deletedUnstaged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(deletedUnstaged.status, 2, deletedUnstaged.stderr);
+  assert.match(deletedUnstaged.stderr, /cambios locales: D harness\.config\.json/);
+  assert.equal(deletedUnstaged.stdout, "");
+  runGit(["checkout", "--", "harness.config.json"]);
+
+  // Configuración versionada borrada y preparada (git rm): tampoco se acepta.
+  runGit(["rm", "harness.config.json"]);
+  const deletedStaged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(deletedStaged.status, 2, deletedStaged.stderr);
+  assert.match(deletedStaged.stderr, /cambios locales: D {2}harness\.config\.json/);
+  assert.equal(deletedStaged.stdout, "");
+  runGit(["reset", "--", "harness.config.json"]);
+  runGit(["checkout", "--", "harness.config.json"]);
+
+  // La validación falla antes de --fetch: una ref atrasada no se actualiza.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-guard-remote-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+  runGit(["push", "origin", "main"]);
+  const staleRef = runGit(["rev-parse", "refs/remotes/origin/main"]);
+  await writeFile(path.join(root, "nota-main.md"), "main avanza\n", "utf8");
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "docs: main avanza"]);
+  runGit(["push", "origin", "main"]);
+  runGit(["update-ref", "refs/remotes/origin/main", staleRef]);
+  await writeFile(engine, `${await readFile(engine, "utf8")}\n// suciedad\n`, "utf8");
+  const rejectedFetch = runDocs(laneDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(rejectedFetch.status, 2, rejectedFetch.stderr);
+  assert.match(rejectedFetch.stderr, /motor o configuración con cambios locales/);
+  assert.equal(rejectedFetch.stdout, "");
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/main"]), staleRef);
+});
+
+test("E08 rechaza configuración inválida y motor enlazado fuera del repositorio; la ausencia usa defaults", async () => {
+  const ghBin = await makeFixGh({ prs: [] });
+
+  // Ausencia de configuración: defaults y consulta canónica válida.
+  const absentProject = await makeCanonicalProject({ mainBranch: "main", config: null });
+  const absent = spawnSync(
+    process.execPath,
+    [
+      path.join(absentProject.root, "scripts", "docs-sync.mjs"),
+      "--estado",
+      "--canonical-status",
+      "--json",
+    ],
+    {
+      cwd: absentProject.laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(absent.status, 0, absent.stderr);
+  assert.equal(JSON.parse(absent.stdout).engine.mode, "canonical");
+
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const configPath = path.join(root, "harness.config.json");
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // JSON malformado, versionado y limpio para aislar la carga de configuración.
+  await writeFile(configPath, "{ no es JSON", "utf8");
+  runGit(["add", "harness.config.json"]);
+  runGit(["commit", "-m", "config: JSON malformado"]);
+  const badJson = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(badJson.status, 2, badJson.stderr);
+  assert.match(badJson.stderr, /harness\.config\.json no es JSON válido/);
+  assert.equal(badJson.stdout, "");
+
+  // Tipo inválido: docs.mainBranch debe ser una cadena no vacía.
+  await writeFile(configPath, JSON.stringify({ docs: { mainBranch: 123 } }), "utf8");
+  runGit(["add", "harness.config.json"]);
+  runGit(["commit", "-m", "config: tipo inválido"]);
+  const badType = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(badType.status, 2, badType.stderr);
+  assert.match(badType.stderr, /docs\.mainBranch debe ser una cadena no vacía/);
+  assert.equal(badType.stdout, "");
+
+  // Retira la configuración para probar la ruta real del motor.
+  runGit(["rm", "harness.config.json"]);
+  runGit(["commit", "-m", "config: retira configuración inválida"]);
+
+  // Junction/symlink del directorio del motor hacia fuera del repositorio.
+  // El contenido versionado coincide, así que solo la comprobación de ruta
+  // real puede rechazarlo; no se sigue el enlace ni se usa un motor alternativo.
+  const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-motor-externo-"));
+  await mkdir(path.join(externalDir, "scripts"), { recursive: true });
+  await cp(engine, path.join(externalDir, "scripts", "docs-sync.mjs"));
+  await rename(path.join(root, "scripts"), path.join(root, "scripts-real"));
+  await symlink(
+    path.join(externalDir, "scripts"),
+    path.join(root, "scripts"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  // `--preserve-symlinks-main` evita que Node resuelva el módulo principal a su
+  // ruta real antes de ejecutarlo; así la comprobación de ruta real del motor es
+  // la que rechaza, no la ausencia de Git en el destino del enlace.
+  const linked = spawnSync(
+    process.execPath,
+    ["--preserve-symlinks-main", engine, "--estado", "--canonical-status", "--json"],
+    {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(linked.status, 2, linked.stderr);
+  assert.match(linked.stderr, /sale del árbol del repositorio/);
+  assert.equal(linked.stdout, "");
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
+});
+
+test("E08 la configuración enlazada fuera del repositorio se rechaza por ruta real", async (t) => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const configPath = path.join(root, "harness.config.json");
+  const ghBin = await makeFixGh({ prs: [] });
+  const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-config-externa-"));
+  const externalConfig = path.join(externalDir, "harness.config.json");
+  await writeFile(externalConfig, JSON.stringify({ docs: { mainBranch: "trunk" } }), "utf8");
+  await rm(configPath);
+  try {
+    await symlink(externalConfig, configPath, "file");
+  } catch (error) {
+    // Windows sin privilegio de enlaces simbólicos: el guard de ruta real solo
+    // se ejecuta en POSIX/CI; no se sustituye por un caso más blando.
+    if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) {
+      t.skip(
+        `Windows sin privilegio de enlace simbólico de fichero (${error.code}): el guard de ruta real de la configuración queda cubierto en POSIX/CI`,
+      );
+      return;
+    }
+    throw error;
+  }
+
+  // La configuración enlazada es válida, pero su ruta real sale del árbol: la
+  // consulta canónica no la interpreta desde fuera del repositorio.
+  const linked = spawnSync(process.execPath, [engine, "--estado", "--canonical-status", "--json"], {
+    cwd: laneDir,
+    encoding: "utf8",
+    env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+  });
+  assert.equal(linked.status, 2, linked.stderr);
+  assert.match(linked.stderr, /la ruta real de la configuración .* sale del árbol del repositorio/);
+  assert.equal(linked.stdout, "");
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
 });
