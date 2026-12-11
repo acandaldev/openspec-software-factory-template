@@ -28,6 +28,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
    - **Desviaciones**: las declaradas por `implementer`; si no hay, «ninguna».
    - **Entorno y Modelo**: el modelo explícito de la tabla, para que lo incluya junto con el coste/tokens en la cabecera del informe (`Agente: ... | Coste: ...`).
    - **No repitas en el brief** los criterios de la tarea ni la spec (el protocolo de revisión y mutaciones vive en `.opencode/agents/reviewer.md`): `reviewer` los lee en la copia y el brief no se ablanda entre rondas. Pide explícitamente la **matriz escenario → evidencia** completa; sin ella, o con un escenario `NO CUBIERTO`/`NO VERIFICADO` sin aplazamiento, no es válido para `APROBADO`.
+   - **Salidas del motor**: si el alcance documenta `/estado`, `--decide`, `--cierre` u otra salida, exige el stdout literal de una ejecución real y contrasta el documento es/en con ese literal; una descripción de memoria es `CAMBIOS NECESARIOS · causa: regla`.
    - **Pruebas**: pide solo el filtro de las clases tocadas; si el alcance incluye `e2e`, el brief declara si el spec necesita API/BD de pruebas y el coordinador la deja viva hasta cerrar la revisión; si no está viva, el escenario queda NO VERIFICADO y no se aprueba.
 5. **Verifica el modelo del informe antes de aceptarlo**:
    - La línea `Agente: ...` del informe debe coincidir con el modelo que exige la matriz para el nivel del alcance. Si no coincide, la revisión **no es válida**: relánzala con el modelo correcto y no registres la fila.
