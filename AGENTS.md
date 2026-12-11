@@ -63,7 +63,8 @@ El coordinador verifica la línea `Agente:` del informe contra esta tabla; si no
 - Mutaciones y pruebas: todo punto de integración nuevo lleva mutación de omisión; todo registro nuevo en el contenedor DI/IoC exige un test que resuelva el consumidor desde el contenedor real; todo escenario multi-idioma se verifica en todos los locales soportados con el valor formateado real.
 - Traza veraz: el `Resultado` de una tarea registra la salida literal del gate; si falla por deuda preexistente, se anota como preexistente, no se omite ni se declara en verde.
 - Hallazgos y re-revisión: todos los hallazgos del informe se copian a `## Hallazgos` con disposición de § Triaje antes de cerrar la ronda (el detalle del protocolo está en `.opencode/commands/revisar.md` y `openspec-review.md`). Un `CAMBIOS NECESARIOS` reabre la tarea (no crea tarea nueva); tope obligatorio de 3 rondas y parada automática tras 2 rondas con la misma `Review-Causa`.
-- PR y urgencias: la PR del bloque se abre según `automation.openPr` (`"ask"` o `"auto"`); un run de CI en rojo se espera y se corrige antes de seguir. Urgencias fuera de bloque: `fix/<tema>` con PR; tras el merge, borrar rama y actualizar `{{mainBranch}}`.
+- PR y urgencias: la PR del bloque se abre según `automation.openPr` (`"ask"` o `"auto"`); un run de CI en rojo se espera y se corrige antes de seguir. Urgencias fuera de bloque: `fix/<tema>` con PR.
+  Cierre tras merge (D6): checklist C01–C02 (worktree limpio/sucio/untracked, principal no segura, fallo de ff/traslado), solo ff seguro a `{{mainBranch}}`, traslado con la herramienta del harness y `/estado` final; conserva el trabajo, sin borrar worktrees/ramas ni desplegar.
 
 ### Multiusuario
 
