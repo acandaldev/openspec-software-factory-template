@@ -18,7 +18,8 @@
 - Validar spec tocada: `openspec validate <cambio> --strict`
 - Sincronizar índices: `node scripts/docs-sync.mjs` solo escribe `docs/index.md` y `MEMORY.md` en `{{mainBranch}}` y corre automáticamente al cerrar/archivar (`/curar` y `/opsx-archive`). En carriles y en CI (`--check`), su desfase es solo aviso y nunca rompe el CI.
 - Plan ejecutable: `node scripts/docs-sync.mjs --plan <cambio>` devuelve el orden y dependencias de tareas y falla con ciclos, bloques inválidos o dependencias rotas.
-- Estado actual: `/estado` ejecuta `node scripts/docs-sync.mjs --estado` (acotado al carril actual en worktrees y global en `{{mainBranch}}`; flags `--self`, `--all`, `--lane`, `--json`, `--fetch`, `--historial`; `--decide` devuelve en JSON la acción, lote y modelo exactos para el coordinador). Es solo lectura.
+- Estado actual: `/estado` usa el motor del árbol principal con `--canonical-status`, conservando `cwd`, flags y stdout literal (carril en worktrees, global en `{{mainBranch}}`); la ejecución directa `node scripts/docs-sync.mjs --estado` es local y `--plan`/`--siguiente`/`--decide`/`--cierre` no se redirigen.
+  Una sesión ya abierta retiene las instrucciones viejas hasta recargar o entrar al contexto actualizado; no se parchean worktrees. Es solo lectura.
 - Cierre de comando: `openspec-review`, `coordinar`, `revisar` y `curar` cierran en una llamada con `node scripts/docs-sync.mjs --cierre` (registra en `comandos.md`, ejecuta `--siguiente`, anota la propuesta y muestra su salida; `--check` exige `<!-- cierre:siguiente -->`). Para `opsx-*` aplica `--registra` + `--siguiente` sin editar su copia.
 - Archivo y memoria: el archivo de un cambio no se cierra hasta que `npm run check` pase; actualiza el índice general y la memoria si el proyecto los tiene, y recorta la memoria si supera su límite.
 - Puertas de revisión: `/openspec-review` es la puerta de entrada (`artefactos = APROBADO` en `## Revisiones`); no se repite al cerrar si los artefactos no cambiaron. `/opsx-verify` es opcional y advisory.
@@ -62,7 +63,8 @@ El coordinador verifica la línea `Agente:` del informe contra esta tabla; si no
 - Mutaciones y pruebas: todo punto de integración nuevo lleva mutación de omisión; todo registro nuevo en el contenedor DI/IoC exige un test que resuelva el consumidor desde el contenedor real; todo escenario multi-idioma se verifica en todos los locales soportados con el valor formateado real.
 - Traza veraz: el `Resultado` de una tarea registra la salida literal del gate; si falla por deuda preexistente, se anota como preexistente, no se omite ni se declara en verde.
 - Hallazgos y re-revisión: todos los hallazgos del informe se copian a `## Hallazgos` con disposición de § Triaje antes de cerrar la ronda (el detalle del protocolo está en `.opencode/commands/revisar.md` y `openspec-review.md`). Un `CAMBIOS NECESARIOS` reabre la tarea (no crea tarea nueva); tope obligatorio de 3 rondas y parada automática tras 2 rondas con la misma `Review-Causa`.
-- PR y urgencias: la PR del bloque se abre según `automation.openPr` (`"ask"` o `"auto"`); un run de CI en rojo se espera y se corrige antes de seguir. Urgencias fuera de bloque: `fix/<tema>` con PR; tras el merge, borrar rama y actualizar `{{mainBranch}}`.
+- PR y urgencias: la PR del bloque se abre según `automation.openPr` (`"ask"` o `"auto"`); un run de CI en rojo se espera y se corrige antes de seguir. Urgencias fuera de bloque: `fix/<tema>` con PR.
+  Cierre tras merge (D6): checklist C01–C02 (worktree limpio/sucio/untracked, principal no segura, fallo de ff/traslado), solo ff seguro a `{{mainBranch}}`, traslado con la herramienta del harness y `/estado` final; conserva el trabajo, sin borrar worktrees/ramas ni desplegar.
 
 ### Multiusuario
 

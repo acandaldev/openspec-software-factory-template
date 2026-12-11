@@ -48,9 +48,20 @@ Pasa siempre estas claves exactas (el implementer las copia literales como trail
    - CI en rojo que el reintento no arregla.
    - Fin del bloque o de la tarea suelta.
    - Umbral de contexto: checkpoint en `MEMORY.md` al 75–80 %, parar al 85–87 %.
-7. **Al cerrar el bloque**: revisión pendiente del bloque para NORMAL/`[FAST]`, suite completa, `node scripts/docs-sync.mjs --check` en el carril (valida sin escribir `docs/index.md` ni `MEMORY.md`), push, y según `automation.openPr`: si es `"auto"`, abre la PR y espera su CI sin preguntar; si es `"ask"`, pregunta si abrir la PR y, si se abre, espera su CI. No hace falta sincronizar índices tras cada bloque: `docs/index.md` y `MEMORY.md` se sincronizan automáticamente en `{{mainBranch}}` al cerrar/archivar el cambio (`/curar` y `/opsx-archive`). **No lances deploy por bloque**: los merges no despliegan. Al cerrar el carril, si el proyecto tiene deploy, lánzalo y espera. No edites `MEMORY.md` a mano; las cifras las ajusta `docs-sync` en `{{mainBranch}}`.
+7. **Al cerrar el bloque**: revisión pendiente del bloque para NORMAL/`[FAST]`, suite completa, `node scripts/docs-sync.mjs --check` en el carril (valida sin escribir `docs/index.md` ni `MEMORY.md`), push, y según `automation.openPr`: si es `"auto"`, abre la PR y espera su CI sin preguntar; si es `"ask"`, pregunta si abrir la PR y, si se abre, espera su CI. No hace falta sincronizar índices tras cada bloque: `docs/index.md` y `MEMORY.md` se sincronizan automáticamente en `{{mainBranch}}` al cerrar/archivar el cambio (`/curar` y `/opsx-archive`). **No lances deploy por bloque**: los merges no despliegan. Al cerrar el carril, si el proyecto define despliegue y el usuario lo pide, lánzalo y espera; el cierre seguro tras merge (D6) no despliega. No edites `MEMORY.md` a mano; las cifras las ajusta `docs-sync` en `{{mainBranch}}`.
 8. **Curación**: `/curar <cambio>` se ejecuta al cerrar el cambio, no al cerrar cada bloque.
 9. **Salida**: una línea por tarea (id, nivel, modelo, resultado, coste) y, al final, qué tareas quedan pendientes del bloque o de la tarea y por qué se paró.
+
+## Cierre seguro tras merge (D6)
+
+Tras un merge autorizado y antes de cerrar la sesión:
+
+1. Confirma la integración del tip pertinente y el estado local completo, incluidos los archivos no versionados. Si queda trabajo, informa por separado de la integración confirmada y del traslado pendiente; no lo descartes.
+2. Checklist C01–C02: worktree limpio, sucio y con untracked; principal divergente o no segura; fallo de `pull --ff-only`; fallo de traslado.
+3. Solo sincroniza la principal con avance rápido (`pull --ff-only`) si está en la rama configurada (`{{mainBranch}}`/`docs.mainBranch`), limpia para sincronizar y sin commits locales que impidan una actualización segura. No empujes commits ni resuelvas divergencias automáticamente.
+4. Traslada la sesión al árbol principal con la herramienta del harness (`session_move`) y consulta `/estado` desde la ubicación final. Si el traslado falla, no anuncies que ocurrió.
+5. No reubiques ni redirijas `--cierre` ni escribas la traza de un carril en el árbol equivocado. Si el registro final deja cambios locales, informa y no des por seguro el traslado; las correcciones ad hoc mantienen su revisión con trailers.
+6. No retires worktrees ni ramas automáticamente ni lances despliegues; conserva cambios, untracked y traza.
 
 ## Cierre
 

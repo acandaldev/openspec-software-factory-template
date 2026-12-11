@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmod, cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -287,6 +287,136 @@ test("bootstrap rechaza IDs de modelo sin proveedor o con espacios incluso con -
     assert.notEqual(r2.status, 0);
     assert.match(r2.stderr, /sin espacios/);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --------------------------------------------------------------------------
+// P01: proyecto generado con rama principal configurable. El bootstrap produce
+// su propia configuración y su motor real; un worktree con un motor anterior
+// consulta /estado canónico y conserva el foco sin ejecutar la copia local.
+
+function git(args, cwd) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr || result.stdout}`);
+  return result.stdout;
+}
+
+function gitStatus(cwd) {
+  return spawnSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8" }).stdout;
+}
+
+async function snapshot(files) {
+  return Promise.all(files.map((file) => readFile(file, "utf8").catch(() => null)));
+}
+
+function runEstado(enginePath, cwd, extraEnv = {}) {
+  return spawnSync(process.execPath, [enginePath, "--estado", "--canonical-status", "--json"], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, ...extraEnv },
+  });
+}
+
+test("worktree canónico con trunk consulta el motor principal y conserva el foco", async () => {
+  const dir = await makeProject();
+  const worktreeParent = await mkdtemp(path.join(tmpdir(), "osf-worktree-"));
+  const worktree = path.join(worktreeParent, "wt");
+  const trunkFlags = [...FLAGS];
+  trunkFlags[trunkFlags.indexOf("--main-branch") + 1] = "trunk";
+  try {
+    const bootstrap = runBootstrap(dir, trunkFlags);
+    assert.equal(bootstrap.status, 0, bootstrap.stderr || bootstrap.stdout);
+
+    const config = JSON.parse(await readFile(path.join(dir, "harness.config.json"), "utf8"));
+    assert.equal(config.docs.mainBranch, "trunk", "el bootstrap debe usar la rama configurada");
+    for (const rel of ["AGENTS.md", ".opencode/commands/estado.md", ".opencode/commands/coordinar.md"]) {
+      const text = await readFile(path.join(dir, rel), "utf8");
+      assert.ok(!text.includes("{{"), `${rel} conserva placeholders sin sustituir`);
+    }
+
+    // Git real: la principal nace en `trunk` y contiene un cambio OpenSpec para
+    // que el worktree en `feat/demo-1` resuelva un carril con foco propio.
+    git(["init", "-b", "trunk"], dir);
+    git(["config", "user.name", "Test"], dir);
+    git(["config", "user.email", "test@example.com"], dir);
+    const changeDir = path.join(dir, "openspec/changes/demo");
+    await mkdir(changeDir, { recursive: true });
+    await writeFile(
+      path.join(changeDir, "tasks.md"),
+      "# Demo\n\n## 1. Bloque de prueba\n\n> Entrega: demo · Dominios: harness\n\n- [ ] 1.1 Tarea pendiente `(test: none)` `(dep: none)`\n",
+      "utf8",
+    );
+    git(["add", "-A"], dir);
+    git(["commit", "-m", "base"], dir);
+
+    git(["worktree", "add", "-b", "feat/demo-1", worktree, "trunk"], dir);
+
+    // Motor claramente anterior en el worktree, commiteado para dejarlo limpio.
+    await writeFile(
+      path.join(worktree, "scripts/docs-sync.mjs"),
+      'console.log("OLD_ENGINE_SENTINEL");\nprocess.exit(0);\n',
+      "utf8",
+    );
+    git(["add", "scripts/docs-sync.mjs"], worktree);
+    git(["commit", "-m", "motor anterior"], worktree);
+
+    assert.equal(gitStatus(dir), "", "el árbol principal debe estar limpio antes");
+    assert.equal(gitStatus(worktree), "", "el worktree debe estar limpio antes");
+
+    // El motor del árbol principal es el real generado; el del worktree, el
+    // centinela anterior. La invocación canónica debe usar el primero.
+    const enginePath = path.join(dir, "scripts/docs-sync.mjs");
+    const tracked = [
+      path.join(dir, "docs/index.md"),
+      path.join(dir, "MEMORY.md"),
+      path.join(changeDir, "tasks.md"),
+      path.join(worktree, "docs/index.md"),
+      path.join(worktree, "MEMORY.md"),
+      path.join(worktree, "openspec/changes/demo/tasks.md"),
+    ];
+    const before = await snapshot(tracked);
+
+    // Desde un subdirectorio del worktree, sin `cd`, con `cwd` explícito.
+    const runDir = path.join(worktree, "docs");
+    const noGh = path.join(dir, "sin-gh-binario");
+    const run = runEstado(enginePath, runDir, { OPENSPEC_GH_BIN: noGh });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    assert.ok(!run.stdout.includes("OLD_ENGINE_SENTINEL"), "se ejecutó el motor del worktree");
+    assert.ok(!run.stderr.includes("OLD_ENGINE_SENTINEL"), "se ejecutó el motor del worktree");
+
+    const state = JSON.parse(run.stdout);
+    assert.equal(state.engine.mode, "canonical");
+    assert.equal(await realpath(state.engine.root), await realpath(dir));
+    assert.equal(state.scope, "self", "el foco no puede ser la vista global de la principal");
+    assert.equal(state.current.kind, "lane");
+    assert.equal(state.current.change, "demo");
+    assert.equal(state.current.block, 1);
+    assert.equal(state.current.branch, "feat/demo-1");
+    assert.equal(await realpath(state.current.worktree), await realpath(worktree));
+
+    // La rama configurada (trunk) se usa en la entrada canónica: si el generado
+    // ignorase `docs.mainBranch`, `--canonical-status` rechazaría la principal.
+    assert.equal(git(["symbolic-ref", "--short", "HEAD"], dir).trim(), "trunk");
+
+    // Pasada humana: mismo motor, misma identidad, sin centinela.
+    const human = spawnSync(process.execPath, [enginePath, "--estado", "--canonical-status"], {
+      cwd: runDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: noGh },
+    });
+    assert.equal(human.status, 0, human.stderr || human.stdout);
+    assert.ok(human.stdout.includes("feat/demo-1"), "la vista humana debe conservar el foco");
+    assert.ok(!human.stdout.includes("OLD_ENGINE_SENTINEL"), "se ejecutó el motor del worktree");
+
+    // Consulta de solo lectura: sin cambios ni ficheros escritos.
+    assert.equal(gitStatus(dir), "", "el árbol principal no debe cambiar");
+    assert.equal(gitStatus(worktree), "", "el worktree no debe cambiar");
+    assert.deepEqual(await snapshot(tracked), before, "--estado no debe escribir docs ni memoria");
+    assert.equal(await exists(path.join(dir, ".git", "FETCH_HEAD")), false, "no debe hacer fetch");
+  } finally {
+    spawnSync("git", ["worktree", "remove", "--force", worktree], { cwd: dir });
+    await rm(worktreeParent, { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });
   }
 });
