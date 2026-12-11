@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,9 +86,13 @@ async function makeProject(history) {
 }
 
 function runSync(root) {
+  // Los proyectos temporales no son repositorios Git: el motor debe tratarlos
+  // como un main aislado. Se neutraliza GITHUB_REF_NAME para que el CI de una PR
+  // (rama feat/...) no los degrade a rama secundaria y omita docs/index.md.
   return spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs")], {
     cwd: root,
     encoding: "utf8",
+    env: { ...process.env, GITHUB_REF_NAME: "" },
   });
 }
 
@@ -1636,11 +1641,18 @@ test("--cierre dentro de un worktree limpio no marca árbol sucio por comandos.m
   assert.match(wtLog, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \|/m);
 });
 
-async function makeParallelLanesProject() {
+async function makeParallelLanesProject({ mainBranch = "main" } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-lanes-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  if (mainBranch !== "main") {
+    await writeFile(
+      path.join(root, "harness.config.json"),
+      `${JSON.stringify({ docs: { mainBranch } }, null, 2)}\n`,
+      "utf8",
+    );
+  }
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   await writeFile(
@@ -1686,7 +1698,7 @@ async function makeParallelLanesProject() {
     assert.equal(res.status, 0, `git ${args.join(" ")} falló: ${res.stderr}`);
     return res.stdout.trim();
   };
-  runGit(["init", "-b", "main"]);
+  runGit(["init", "-b", mainBranch]);
   runGit(["add", "."]);
   runGit(["commit", "-m", "chore: base con dos cambios"]);
 
@@ -1704,6 +1716,67 @@ async function makeParallelLanesProject() {
   runGit(["commit", "-m", "docs(openspec): añade cambio-c en main"]);
 
   return { root, wtA, wtB, runGit };
+}
+
+// Binario `gh` falso para los tests: sin red y con respuestas controladas.
+async function makeFakeGh(bodyLines) {
+  const binDir = await mkdtemp(path.join(tmpdir(), "docs-sync-gh-"));
+  const fakeScript = path.join(binDir, "fake-gh.mjs");
+  await writeFile(fakeScript, bodyLines.join("\n"), "utf8");
+  const ghBin = process.platform === "win32" ? path.join(binDir, "gh.cmd") : path.join(binDir, "gh");
+  if (process.platform === "win32") {
+    await writeFile(ghBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`, "utf8");
+  } else {
+    await writeFile(ghBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`, {
+      encoding: "utf8",
+      mode: 0o755,
+    });
+  }
+  return ghBin;
+}
+
+// `gh` falso guionizado para la PR del fix: responde a `pr list` con las PRs
+// indicadas y a `pr view` con el rollup; puede fallar como proveedor caído y
+// registra cada llamada para comprobar que no se consulta CI ajena.
+async function makeFixGh({ prs = [], rollup = [{ conclusion: "SUCCESS" }], fail = false, logFile = null } = {}) {
+  const body = [];
+  if (fail) {
+    body.push("process.exit(1);");
+  } else {
+    if (logFile) body.push('import { appendFileSync } from "node:fs";');
+    body.push('const args = process.argv.slice(2);');
+    if (logFile) {
+      body.push(`appendFileSync(${JSON.stringify(logFile)}, args.join(" ") + "\\n", "utf8");`);
+    }
+    body.push('if (args[0] === "pr" && args[1] === "list") {');
+    body.push(`  process.stdout.write(${JSON.stringify(JSON.stringify(prs))});`);
+    body.push('} else if (args[0] === "pr" && args[1] === "view") {');
+    body.push(
+      `  process.stdout.write(${JSON.stringify(JSON.stringify({ statusCheckRollup: rollup }))});`,
+    );
+    body.push("} else {");
+    body.push('  process.stdout.write("[]");');
+    body.push("}");
+  }
+  return makeFakeGh(body);
+}
+
+function makeFixDocsRunner(root, ghBin) {
+  return (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+}
+
+async function makeFixWorktree(root, runGit, name = "fix-login", branch = "fix/urgencia-login") {
+  const fixDir = path.join(root, "paralelo", name);
+  runGit(["worktree", "add", "-b", branch, fixDir]);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: cambia"], fixDir);
+  return fixDir;
 }
 
 test("--estado por defecto acota al carril actual, soporta --all/--lane/--json y --cierre no cruza carriles", async () => {
@@ -1773,10 +1846,12 @@ test("--estado por defecto acota al carril actual, soporta --all/--lane/--json y
 
 test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en main y bloques duplicados", async () => {
   const { root, wtA, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFakeGh(['process.stdout.write("[]");']);
   const runDocs = (cwd, args) =>
     spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
       cwd,
       encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
     });
 
   // 1. --self en main sale con código 2 y lista cambios activos.
@@ -1809,7 +1884,9 @@ test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en m
   runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
   const fixEstado = runDocs(fixDir, ["--estado"]);
   assert.equal(fixEstado.status, 0, fixEstado.stderr);
-  assert.match(fixEstado.stdout, /^URGENCIA: fix\/urgencia-login/);
+  assert.match(fixEstado.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  assert.match(fixEstado.stdout, /integrada en main/);
+  assert.doesNotMatch(fixEstado.stdout, /URGENCIA/);
   assert.match(fixEstado.stdout, /COMANDO: —/);
   assert.match(fixEstado.stdout, /OTROS CARRILES[\s\S]*- cambio-a/);
   assert.equal(runDocs(fixDir, ["--estado", "--self"]).status, 2);
@@ -1831,6 +1908,669 @@ test("--estado maneja copia de revisión, HEAD detached, fix/<tema>, --self en m
   assert.equal(dupEstado.status, 0, dupEstado.stderr);
   assert.match(dupEstado.stdout, /dos bloques sin mergear del mismo cambio/);
   assert.match(dupEstado.stdout, /COMANDO: —/);
+});
+
+test("--estado distingue integración, trabajo local y estado desconocido en una corrección", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFakeGh(['process.stdout.write("[]");']);
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const estadoJson = () => JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+
+  // F01: el tip de la corrección está integrado en la principal local y la
+  // carpeta está limpia.
+  assert.deepEqual(estadoJson().contextStatus, {
+    integration: "merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const f01 = runDocs(fixDir, ["--estado"]);
+  assert.equal(f01.status, 0, f01.stderr);
+  assert.match(f01.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  assert.match(f01.stdout, /integrada en main/);
+  assert.match(f01.stdout, /sin trabajo local pendiente/);
+  assert.match(f01.stdout, /COMANDO: —/);
+  assert.doesNotMatch(f01.stdout, /URGENCIA/);
+  assert.doesNotMatch(f01.stdout, /registra revisión/);
+
+  // F02: la evidencia negativa sin remoto configurado demuestra integración
+  // pendiente sin presentar el trabajo como terminado.
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: cambia"], fixDir);
+  const f02Status = estadoJson().contextStatus;
+  assert.equal(f02Status.integration, "not-merged");
+  assert.equal(f02Status.source, "main");
+  assert.equal(f02Status.workspace, "clean");
+  assert.equal(f02Status.additionalCommits, null);
+  const f02 = runDocs(fixDir, ["--estado"]);
+  assert.equal(f02.status, 0, f02.stderr);
+  assert.match(f02.stdout, /integración pendiente en main/);
+  assert.doesNotMatch(f02.stdout, /integrada en main/);
+  assert.doesNotMatch(f02.stdout, /URGENCIA/);
+
+  // F03: los commits se integran, pero el worktree conserva trabajo local
+  // (versionado, sin seguimiento y solo comandos.md) y no es seguro retirarlo.
+  runGit(["merge", "--no-ff", "fix/urgencia-login", "-m", "merge: fix"], root);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio local\n", "utf8");
+  const f03a = estadoJson().contextStatus;
+  assert.equal(f03a.integration, "merged");
+  assert.equal(f03a.workspace, "dirty");
+  const f03aHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(f03aHuman.status, 0, f03aHuman.stderr);
+  assert.match(f03aHuman.stdout, /commits integrados en main/);
+  assert.match(f03aHuman.stdout, /trabajo local pendiente/);
+  assert.doesNotMatch(f03aHuman.stdout, /sin trabajo local pendiente/);
+  assert.doesNotMatch(f03aHuman.stdout, /lista para retirar/);
+  assert.doesNotMatch(f03aHuman.stdout, /URGENCIA/);
+
+  runGit(["checkout", "--", "nota-fix.md"], fixDir);
+  await writeFile(path.join(fixDir, "suelto.txt"), "sin seguimiento\n", "utf8");
+  assert.equal(estadoJson().contextStatus.workspace, "dirty");
+  await rm(path.join(fixDir, "suelto.txt"));
+
+  // Solo `comandos.md`: `laneDirty` lo excluye, el estado completo del fix no.
+  const comandosFix = path.join(fixDir, "openspec", "changes", "cambio-a", "comandos.md");
+  await writeFile(comandosFix, `${await readFile(comandosFix, "utf8")}\n`, "utf8");
+  const f03c = estadoJson().contextStatus;
+  assert.equal(f03c.integration, "merged");
+  assert.equal(f03c.workspace, "dirty");
+  const f03cHuman = runDocs(fixDir, ["--estado"]);
+  assert.match(f03cHuman.stdout, /trabajo local pendiente/);
+  assert.doesNotMatch(f03cHuman.stdout, /lista para retirar/);
+
+  // F04: con el índice corrupto `git status` falla; el estado local es
+  // desconocido y no se afirma que sea seguro trasladar o retirar.
+  runGit(["checkout", "--", "openspec/changes/cambio-a/comandos.md"], fixDir);
+  const indexPath = runGit(["rev-parse", "--git-path", "index"], fixDir);
+  const absoluteIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(fixDir, indexPath);
+  await writeFile(absoluteIndex, "basura", "utf8");
+  const f04Status = estadoJson().contextStatus;
+  assert.equal(f04Status.integration, "merged");
+  assert.equal(f04Status.workspace, "unknown");
+  const f04 = runDocs(fixDir, ["--estado"]);
+  assert.equal(f04.status, 0, f04.stderr);
+  assert.match(f04.stdout, /estado local desconocido/);
+  assert.match(f04.stdout, /no hay garantía de que sea seguro trasladar o retirar/);
+  assert.doesNotMatch(f04.stdout, /URGENCIA/);
+});
+
+test("--estado usa origin/main como evidencia y no inventa integración con remoto sin referencia", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFakeGh(['process.stdout.write("[]");']);
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: cambia"], fixDir);
+
+  // Remoto bare temporal (sin red): configurado pero todavía sin `origin/main`.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-remote-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+
+  // Ni confirma ni niega: sin `origin/main`, la negativa local no es evidencia remota.
+  const sinReferencia = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  assert.deepEqual(sinReferencia.contextStatus, {
+    integration: "unknown",
+    source: "none",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const sinReferenciaHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(sinReferenciaHuman.status, 0, sinReferenciaHuman.stderr);
+  assert.match(sinReferenciaHuman.stdout, /integración sin confirmar/);
+  assert.doesNotMatch(sinReferenciaHuman.stdout, /integración pendiente en/);
+
+  // F01 real: un commit propio del fix integrado en la principal local, worktree limpio.
+  const baseSha = runGit(["rev-parse", "HEAD"]);
+  runGit(["merge", "--no-ff", "fix/urgencia-login", "-m", "merge: fix"]);
+  const integradaLocal = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(integradaLocal.integration, "merged");
+  assert.equal(integradaLocal.source, "main");
+  assert.equal(integradaLocal.workspace, "clean");
+  const integradaLocalHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(integradaLocalHuman.status, 0, integradaLocalHuman.stderr);
+  assert.match(integradaLocalHuman.stdout, /integrada en main/);
+  assert.match(integradaLocalHuman.stdout, /sin trabajo local pendiente/);
+
+  // `origin/main` contiene el tip y la principal local retrocede: evidencia remota positiva.
+  runGit(["push", "origin", "main"]);
+  runGit(["fetch", "origin"]);
+  runGit(["reset", "--hard", baseSha]);
+  const integradaRemota = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(integradaRemota.integration, "merged");
+  assert.equal(integradaRemota.source, "origin-main");
+  assert.equal(integradaRemota.workspace, "clean");
+  const integradaRemotaHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(integradaRemotaHuman.status, 0, integradaRemotaHuman.stderr);
+  assert.match(integradaRemotaHuman.stdout, /integrada en origin\/main/);
+
+  // `origin/main` no contiene el tip nuevo: evidencia remota negativa utilizable.
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio posterior\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: posterior"], fixDir);
+  const pendienteRemota = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(pendienteRemota.integration, "not-merged");
+  assert.equal(pendienteRemota.source, "origin-main");
+  assert.equal(pendienteRemota.workspace, "clean");
+  const pendienteRemotaHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(pendienteRemotaHuman.status, 0, pendienteRemotaHuman.stderr);
+  assert.match(pendienteRemotaHuman.stdout, /integración pendiente en origin\/main/);
+});
+
+test("--estado deja contextStatus null fuera del fix y --decide conserva fix/stop", async () => {
+  const { root, wtA, runGit } = await makeParallelLanesProject();
+  const okGh = await makeFakeGh(['process.stdout.write("[]");']);
+  const runDocs = (cwd, args, env = {}) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: okGh, ...env },
+    });
+
+  assert.equal(JSON.parse(runDocs(wtA, ["--estado", "--json"]).stdout).contextStatus, null);
+  assert.equal(JSON.parse(runDocs(root, ["--estado", "--all", "--json"]).stdout).contextStatus, null);
+
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const failingGh = await makeFakeGh(["process.exit(1);"]);
+  const res = runDocs(fixDir, ["--estado", "--json"], { OPENSPEC_GH_BIN: failingGh });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.scope, "fix");
+  assert.equal(parsed.contextStatus.prLookup, "unavailable");
+  assert.equal(parsed.contextStatus.pullRequest, null);
+  assert.equal(parsed.contextStatus.integration, "merged");
+  assert.equal(parsed.contextStatus.workspace, "clean");
+  assert.equal(parsed.contextStatus.additionalCommits, false);
+
+  const decide = runDocs(fixDir, ["--decide"], { OPENSPEC_GH_BIN: failingGh });
+  assert.equal(decide.status, 0, decide.stderr);
+  const decision = JSON.parse(decide.stdout);
+  assert.equal(decision.state, "fix");
+  assert.equal(decision.action, "stop");
+  assert.equal(decision.command, "—");
+});
+
+test("F05 --estado muestra la PR abierta del fix, consulta solo su CI y no la equipara a integración", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const logDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-gh-log-"));
+  const logFile = path.join(logDir, "calls.log");
+  const ghBin = await makeFixGh({
+    logFile,
+    prs: [
+      {
+        number: 7,
+        state: "OPEN",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  assert.deepEqual(parsed.contextStatus, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 7, state: "open" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #7 abierta/);
+  assert.match(human.stdout, /CI verde/);
+  assert.match(human.stdout, /integración pendiente en main/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  assert.doesNotMatch(human.stdout, /integrada por la PR/);
+
+  const calls = await readFile(logFile, "utf8");
+  assert.match(calls, /pr list --state all --head fix\/urgencia-login --base main --limit 20/);
+  const viewed = [...calls.matchAll(/pr view (\d+)/g)].map((match) => match[1]);
+  assert.ok(viewed.length > 0);
+  assert.ok(viewed.every((number) => number === "7"));
+  assert.doesNotMatch(calls, /pr checks/);
+  assert.doesNotMatch(calls, /run list/);
+});
+
+test("F06 --estado confirma la integración por una PR integrada que apunta al tip y descarta una histórica", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const oldHead = runGit(["rev-parse", "HEAD~1"], fixDir);
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 4,
+        state: "CLOSED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: oldHead,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+      {
+        number: 8,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: "2026-12-09T10:00:00Z",
+        mergeCommit: { oid: tip },
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "merged",
+    source: "pull-request",
+    workspace: "clean",
+    pullRequest: { number: 8, state: "merged" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #8 integrada/);
+  assert.match(human.stdout, /integrada por la PR #8/);
+  assert.match(human.stdout, /confirma la integración del tip/);
+  assert.match(human.stdout, /sin trabajo local pendiente/);
+  assert.doesNotMatch(human.stdout, /PR #4/);
+  assert.doesNotMatch(human.stdout, /commits posteriores/);
+
+  // Una PR integrada cuya cabeza es ancestro del tip no confirma los commits
+  // posteriores: la rama no está terminada y no se anuncia CI verde del tip.
+  await writeFile(path.join(fixDir, "nota-fix.md"), "cambio posterior\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: posterior"], fixDir);
+  const ancestorGh = await makeFixGh({
+    prs: [
+      {
+        number: 5,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: "2026-12-08T10:00:00Z",
+        mergeCommit: { oid: tip },
+      },
+    ],
+  });
+  const runAncestor = makeFixDocsRunner(root, ancestorGh);
+  const historical = JSON.parse(runAncestor(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(historical, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 5, state: "merged" },
+    prLookup: "available",
+    additionalCommits: true,
+  });
+  const ancestorHuman = runAncestor(fixDir, ["--estado"]);
+  assert.equal(ancestorHuman.status, 0, ancestorHuman.stderr);
+  assert.match(ancestorHuman.stdout, /PR #5 integrada/);
+  assert.match(ancestorHuman.stdout, /commits posteriores/);
+  assert.match(ancestorHuman.stdout, /no des la rama por terminada/);
+  assert.doesNotMatch(ancestorHuman.stdout, /integrada en main/);
+  assert.doesNotMatch(ancestorHuman.stdout, /sin trabajo local pendiente/);
+  assert.doesNotMatch(ancestorHuman.stdout, /CI verde/);
+});
+
+test("F07 --estado informa de una PR cerrada sin integrar sin anunciar éxito", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 10,
+        state: "CLOSED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 10, state: "closed" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #10 cerrada sin integrar/);
+  assert.match(human.stdout, /se cerró sin integrar/);
+  assert.match(human.stdout, /siguen pendientes/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  assert.doesNotMatch(human.stdout, /integrada por la PR/);
+  assert.doesNotMatch(human.stdout, /no hay trabajo local pendiente/);
+
+  // Integración local desconocida: no se afirma que los commits sigan pendientes.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-remote-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", remoteDir.replace(/\\/g, "/")]);
+  const unknown = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(unknown, {
+    integration: "unknown",
+    source: "none",
+    workspace: "clean",
+    pullRequest: { number: 10, state: "closed" },
+    prLookup: "available",
+    additionalCommits: false,
+  });
+  const unknownHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(unknownHuman.status, 0, unknownHuman.stderr);
+  assert.match(unknownHuman.stdout, /integración sin confirmar/);
+  assert.match(unknownHuman.stdout, /no constan integrados/);
+  assert.doesNotMatch(unknownHuman.stdout, /siguen pendientes/);
+  assert.doesNotMatch(unknownHuman.stdout, /integrada en main/);
+});
+
+test("F08 --estado declara información remota no disponible sin inventar verde ni integración", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const failingGh = await makeFixGh({ fail: true });
+  const runDocs = makeFixDocsRunner(root, failingGh);
+
+  // Remoto configurado sin `origin/main`: la negativa local no es evidencia
+  // remota y, sin proveedor, la integración queda desconocida.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-remote-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", remoteDir.replace(/\\/g, "/")]);
+  const withoutProvider = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(withoutProvider, {
+    integration: "unknown",
+    source: "none",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "unavailable",
+    additionalCommits: null,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /información remota no disponible/);
+  assert.match(human.stdout, /integración sin confirmar/);
+  assert.doesNotMatch(human.stdout, /PR #/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+
+  // JSON inválido del proveedor: no es «sin PR», es consulta no disponible.
+  const invalidGh = await makeFakeGh(['process.stdout.write("no es json");']);
+  const invalid = JSON.parse(makeFixDocsRunner(root, invalidGh)(fixDir, ["--estado", "--json"]).stdout)
+    .contextStatus;
+  assert.equal(invalid.prLookup, "unavailable");
+  assert.equal(invalid.pullRequest, null);
+
+  // Binario ausente: tampoco se interpreta como «sin PR».
+  const missing = JSON.parse(
+    makeFixDocsRunner(root, path.join(root, "no-existe-gh"))(fixDir, ["--estado", "--json"]).stdout,
+  ).contextStatus;
+  assert.equal(missing.prLookup, "unavailable");
+  assert.equal(missing.pullRequest, null);
+
+  // Una prueba local positiva de integración sigue siendo válida sin proveedor.
+  runGit(["merge", "--no-ff", "fix/urgencia-login", "-m", "merge: fix"]);
+  const merged = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(merged, {
+    integration: "merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "unavailable",
+    additionalCommits: false,
+  });
+  const mergedHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(mergedHuman.status, 0, mergedHuman.stderr);
+  assert.match(mergedHuman.stdout, /información remota no disponible/);
+  assert.match(mergedHuman.stdout, /integrada en main/);
+});
+
+test("F09 --estado no deja que una PR histórica oculte una más reciente ni el trabajo posterior", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const firstHead = runGit(["rev-parse", "HEAD"], fixDir);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "segundo\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: segundo"], fixDir);
+  const secondHead = runGit(["rev-parse", "HEAD"], fixDir);
+  await writeFile(path.join(fixDir, "nota-fix.md"), "tercero\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: tercero"], fixDir);
+
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 5,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: firstHead,
+        baseRefName: "main",
+        mergedAt: "2026-12-01T10:00:00Z",
+        mergeCommit: { oid: firstHead },
+      },
+      {
+        number: 6,
+        state: "OPEN",
+        headRefName: "fix/urgencia-login",
+        headRefOid: secondHead,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runDocs = makeFixDocsRunner(root, ghBin);
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 6, state: "open" },
+    prLookup: "available",
+    additionalCommits: true,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /PR #6 abierta/);
+  assert.match(human.stdout, /commits posteriores/);
+  assert.match(human.stdout, /no des la rama por terminada/);
+  assert.doesNotMatch(human.stdout, /PR #5/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  // La cabeza de la PR no es el tip: no se consulta ni se anuncia CI verde.
+  assert.doesNotMatch(human.stdout, /CI verde/);
+});
+
+test("F09 --estado tolera headRefOid ausente y no asocia PR de otra base; normaliza estados", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+
+  // Sin commit de cabeza: la PR se muestra, pero la relación con el tip no se
+  // puede determinar y `additionalCommits` queda `null`.
+  const nullHeadGh = await makeFixGh({
+    prs: [
+      {
+        number: 12,
+        state: "OPEN",
+        headRefName: "fix/urgencia-login",
+        headRefOid: null,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runNullHead = makeFixDocsRunner(root, nullHeadGh);
+  const nullHead = JSON.parse(runNullHead(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(nullHead, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 12, state: "open" },
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const nullHeadHuman = runNullHead(fixDir, ["--estado"]);
+  assert.equal(nullHeadHuman.status, 0, nullHeadHuman.stderr);
+  assert.match(nullHeadHuman.stdout, /PR #12 abierta/);
+  assert.match(nullHeadHuman.stdout, /integración pendiente en main/);
+  assert.match(nullHeadHuman.stdout, /no está confirmada/);
+
+  // PR de otra base: no se asocia aunque el nombre de rama coincida.
+  const otherBaseGh = await makeFixGh({
+    prs: [
+      {
+        number: 14,
+        state: "open",
+        headRefName: "fix/urgencia-login",
+        headRefOid: null,
+        baseRefName: "release",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runOtherBase = makeFixDocsRunner(root, otherBaseGh);
+  const otherBase = JSON.parse(runOtherBase(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.equal(otherBase.prLookup, "available");
+  assert.equal(otherBase.pullRequest, null);
+  const otherBaseHuman = runOtherBase(fixDir, ["--estado"]);
+  assert.equal(otherBaseHuman.status, 0, otherBaseHuman.stderr);
+  assert.doesNotMatch(otherBaseHuman.stdout, /PR #/);
+
+  // Estado en minúsculas: se normaliza al contrato (`open`).
+  const lowerGh = await makeFixGh({
+    prs: [
+      {
+        number: 15,
+        state: "open",
+        headRefName: "fix/urgencia-login",
+        headRefOid: null,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+  });
+  const runLower = makeFixDocsRunner(root, lowerGh);
+  const lower = JSON.parse(runLower(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(lower.pullRequest, { number: 15, state: "open" });
+
+  // SHA de cabeza desconocido en el repo local: no rompe ni se interpreta como ancestro;
+  // una PR integrada sin relación determinable explica la limitación.
+  const unknownSha = "0123456789abcdef0123456789abcdef01234567";
+  const unknownGh = await makeFixGh({
+    prs: [
+      {
+        number: 13,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: unknownSha,
+        baseRefName: "main",
+        mergedAt: "2026-12-09T10:00:00Z",
+        mergeCommit: { oid: unknownSha },
+      },
+    ],
+  });
+  const runUnknown = makeFixDocsRunner(root, unknownGh);
+  const unknown = JSON.parse(runUnknown(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(unknown, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: { number: 13, state: "merged" },
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const unknownHuman = runUnknown(fixDir, ["--estado"]);
+  assert.equal(unknownHuman.status, 0, unknownHuman.stderr);
+  assert.match(unknownHuman.stdout, /PR #13 integrada/);
+  assert.match(unknownHuman.stdout, /no se pudo comprobar si su cabeza corresponde al tip/);
+  assert.match(unknownHuman.stdout, /integración del tip no está confirmada/);
+  assert.doesNotMatch(unknownHuman.stdout, /no se pudo demostrar la integración de los commits/);
+});
+
+test("F09 --estado identifica referencias locales sin actualizar y no deduce integración de la ausencia de PR", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const ghBin = await makeFixGh();
+  const runDocs = makeFixDocsRunner(root, ghBin);
+
+  const parsed = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout).contextStatus;
+  assert.deepEqual(parsed, {
+    integration: "not-merged",
+    source: "main",
+    workspace: "clean",
+    pullRequest: null,
+    prLookup: "available",
+    additionalCommits: null,
+  });
+  const human = runDocs(fixDir, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /referencia local sin actualizar/);
+  assert.match(human.stdout, /sin --fetch/);
+  assert.match(human.stdout, /integración pendiente en main/);
+  assert.doesNotMatch(human.stdout, /integrada en main/);
+  assert.doesNotMatch(human.stdout, /PR #/);
+
+  // Sin remoto configurado, `--fetch` correcto no puede refrescar: se explicita.
+  const fetchedNoRemote = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fetchedNoRemote.status, 0, fetchedNoRemote.stderr);
+  assert.match(fetchedNoRemote.stdout, /sin remoto configurado/);
+  assert.doesNotMatch(fetchedNoRemote.stdout, /referencia local sin actualizar/);
+
+  // Remoto bare accesible: el fetch real funciona y no queda etiqueta de frescura.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-fix-fetch-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", remoteDir.replace(/\\/g, "/")]);
+  runGit(["push", "origin", "main"]);
+  const fetchedOk = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fetchedOk.status, 0, fetchedOk.stderr);
+  assert.doesNotMatch(fetchedOk.stdout, /referencia local sin actualizar/);
+  assert.doesNotMatch(fetchedOk.stdout, /sin remoto configurado/);
+  assert.doesNotMatch(fetchedOk.stdout, /no se pudo actualizar origin/);
+  assert.equal(fetchedOk.stderr, "");
+
+  // Remoto inaccesible: el fetch falla, se avisa y no se finge frescura.
+  runGit(["remote", "set-url", "origin", path.join(remoteDir, "no-existe.git").replace(/\\/g, "/")]);
+  const fetchedFail = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fetchedFail.status, 0, fetchedFail.stderr);
+  assert.match(fetchedFail.stderr, /aviso: no se pudo actualizar origin con --fetch/);
+  assert.match(fetchedFail.stdout, /no se pudo actualizar origin/);
+  assert.doesNotMatch(fetchedFail.stdout, /referencia local sin actualizar/);
 });
 
 test("--estado --self omite llamadas gh pr view / run list para otros carriles", async () => {
@@ -2400,4 +3140,1023 @@ test("--estado no da por hecho un bloque con solo tareas (externa) y muestra su 
   assert.doesNotMatch(out, /^\[hecho\] \/coordinar nuevo 1$/m);
   assert.match(out, /^\[siguiente\] verificación externa \(1\.1\)$/m);
   assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+});
+
+// ------------------------------------------- 2.3 presentación y contrato JSON
+test("--estado --json declara la procedencia del fetch en warnings con la misma frase que la ficha", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = await makeFixWorktree(root, runGit);
+  const ghBin = await makeFixGh();
+  const runDocs = makeFixDocsRunner(root, ghBin);
+
+  // Sin `--fetch`: el JSON no afirma frescura ni deja el humano sin explicar.
+  const sinFetch = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  assert.ok(sinFetch.warnings.includes("referencia local sin actualizar (sin --fetch)"));
+  const sinFetchHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(sinFetchHuman.status, 0, sinFetchHuman.stderr);
+  assert.match(sinFetchHuman.stdout, /referencia local sin actualizar \(sin --fetch\)/);
+
+  // `--fetch` sin remoto configurado: se explica en ambas representaciones.
+  const sinRemoto = JSON.parse(runDocs(fixDir, ["--estado", "--fetch", "--json"]).stdout);
+  assert.ok(sinRemoto.warnings.includes("sin remoto configurado"));
+  assert.equal(sinRemoto.warnings.includes("referencia local sin actualizar (sin --fetch)"), false);
+  const sinRemotoHuman = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(sinRemotoHuman.status, 0, sinRemotoHuman.stderr);
+  assert.match(sinRemotoHuman.stdout, /sin remoto configurado/);
+
+  // `--fetch` fallido: el error de actualización también viaja al JSON.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-json-fetch-"));
+  runGit(["init", "--bare", remoteDir.replace(/\\/g, "/")]);
+  runGit(["remote", "add", "origin", path.join(remoteDir, "no-existe.git").replace(/\\/g, "/")]);
+  const fallido = JSON.parse(runDocs(fixDir, ["--estado", "--fetch", "--json"]).stdout);
+  assert.ok(fallido.warnings.includes("no se pudo actualizar origin"));
+  const fallidoHuman = runDocs(fixDir, ["--estado", "--fetch"]);
+  assert.equal(fallidoHuman.status, 0, fallidoHuman.stderr);
+  assert.match(fallidoHuman.stdout, /no se pudo actualizar origin/);
+  assert.doesNotMatch(fallidoHuman.stdout, /referencia local sin actualizar/);
+
+  // Fuera del fix el humano no muestra el aviso de fetch: el JSON tampoco.
+  const laneFetch = JSON.parse(runDocs(path.join(root, "paralelo", "cambio-a-1"), ["--estado", "--fetch", "--json"]).stdout);
+  assert.deepEqual(laneFetch.warnings, []);
+});
+// ---------------------------------------------------- 1.3 presentación y JSON
+// Sin filas no se dibuja tabla (ni la fila ficticia de guiones): la ficha de la
+// corrección o la explicación del contexto ocupan su lugar.
+test("--estado sin filas no dibuja tabla vacía y explica corrección, copia, HEAD detached y rama ajena", async () => {
+  const { root, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // Fix sin tareas OpenSpec: ficha CORRECCIÓN, no tabla ni secuencia ficticia.
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const fix = runDocs(fixDir, ["--estado"]);
+  assert.equal(fix.status, 0, fix.stderr);
+  assert.match(fix.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  assert.match(fix.stdout, /integrada en main/);
+  assert.match(fix.stdout, /^COMANDO: —$/m);
+  assert.doesNotMatch(fix.stdout, /^\| CAMBIO \|/m);
+  assert.doesNotMatch(fix.stdout, /^\| — \|/m);
+  assert.doesNotMatch(fix.stdout, /^SECUENCIA /m);
+  assert.doesNotMatch(fix.stdout, /URGENCIA/);
+
+  const revCopy = path.join(root, ".review", "cambio-a-rev1");
+  runGit(["worktree", "add", "--detach", revCopy, "feat/cambio-a-1"]);
+  const rev = runDocs(revCopy, ["--estado"]);
+  assert.equal(rev.status, 0, rev.stderr);
+  assert.match(rev.stdout, /^COPIA DE REVISIÓN: cambio-a bloque 1/);
+  assert.match(rev.stdout, /^COMANDO: —$/m);
+  assert.doesNotMatch(rev.stdout, /^\| CAMBIO \|/m);
+
+  const detachedDir = path.join(root, "paralelo", "detached-tmp");
+  runGit(["worktree", "add", "--detach", detachedDir, "HEAD"]);
+  const det = runDocs(detachedDir, ["--estado"]);
+  assert.equal(det.status, 0, det.stderr);
+  assert.match(det.stdout, /HEAD detached/);
+  assert.match(det.stdout, /no implica un rebase/);
+  assert.doesNotMatch(det.stdout, /^\| CAMBIO \|/m);
+
+  const otherDir = path.join(root, "paralelo", "suelto");
+  runGit(["worktree", "add", "-b", "trabajo/suelto", otherDir]);
+  const other = runDocs(otherDir, ["--estado"]);
+  assert.equal(other.status, 0, other.stderr);
+  assert.match(other.stdout, /no corresponde a ningún carril OpenSpec/);
+  assert.doesNotMatch(other.stdout, /^\| CAMBIO \|/m);
+
+  // Vista sin cambios activos: sin tabla, con la explicación del contexto.
+  const vacio = await makeEstadoProjectSoloCura();
+  const vacioRun = spawnSync(
+    process.execPath,
+    [path.join(vacio, "scripts", "docs-sync.mjs"), "--estado", "--all"],
+    { cwd: vacio, encoding: "utf8" },
+  );
+  assert.equal(vacioRun.status, 0, vacioRun.stderr);
+  assert.doesNotMatch(vacioRun.stdout, /^\| CAMBIO \|/m);
+  assert.match(vacioRun.stdout, /hay una tanda de curación pendiente/);
+
+  // U04 sin cambios ni curación: sin tabla, sin secuencia y motivo explícito.
+  const vacioSinCura = await makeEstadoProjectVacio();
+  const vacioSinCuraRun = spawnSync(
+    process.execPath,
+    [path.join(vacioSinCura, "scripts", "docs-sync.mjs"), "--estado", "--all"],
+    { cwd: vacioSinCura, encoding: "utf8" },
+  );
+  assert.equal(vacioSinCuraRun.status, 0, vacioSinCuraRun.stderr);
+  assert.doesNotMatch(vacioSinCuraRun.stdout, /^\| CAMBIO \|/m);
+  assert.doesNotMatch(vacioSinCuraRun.stdout, /SECUENCIA/);
+  assert.doesNotMatch(vacioSinCuraRun.stdout, /^CURACIÓN:/m);
+  assert.match(vacioSinCuraRun.stdout, /^COMANDO: (\/opsx-propose "<descripción>"|—)$/m);
+  assert.match(vacioSinCuraRun.stdout, /^MOTIVO: no hay ningún cambio activo$/m);
+});
+
+test("--estado resume otros carriles con su motivo, sin comandos ni CI ajenos", async () => {
+  const { root, wtA, wtB, runGit } = await makeParallelLanesProject();
+  // cambio-b queda completo pero con el bloque 1 sin mergear: motivo real.
+  const tasksB = path.join(wtB, "openspec", "changes", "cambio-b", "tasks.md");
+  await writeFile(tasksB, (await readFile(tasksB, "utf8")).replace(/^- \[ \]/gm, "- [x]"), "utf8");
+  runGit(["add", "."], wtB);
+  runGit(["commit", "-m", "feat: cambio-b hecho"], wtB);
+
+  // Dos PR abiertas (enfocada cambio-a #10 y ajena cambio-b #20) con registro
+  // de llamadas a `gh`: el carril enfocado puede consultar su CI, el ajeno no.
+  const binDir = await mkdtemp(path.join(tmpdir(), "docs-sync-gh-log-"));
+  const ghLog = path.join(binDir, "gh-calls.log");
+  const ghBin = await makeFixGh({
+    prs: [
+      { number: 10, headRefName: "feat/cambio-a-1" },
+      { number: 20, headRefName: "feat/cambio-b-1" },
+    ],
+    logFile: ghLog,
+  });
+  const runDocs = (args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd: wtA,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  const human = runDocs(["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(
+    human.stdout,
+    /OTROS CARRILES[\s\S]*- cambio-b · bloque 1 · feat\/cambio-b-1 · #20 · mergear · mergea el bloque 1/,
+  );
+  assert.doesNotMatch(human.stdout, /OTROS CARRILES[\s\S]*\/coordinar cambio-b/);
+  const humanCalls = await readFile(ghLog, "utf8");
+  assert.match(humanCalls, /pr view 10/, "el carril enfocado sí consulta su propio CI");
+  assert.doesNotMatch(humanCalls, /pr view 20/, "el carril ajeno no consulta su CI");
+
+  const jsonRun = runDocs(["--estado", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const json = JSON.parse(jsonRun.stdout);
+  const other = json.others.find((entry) => entry.change === "cambio-b");
+  assert.equal(other.motivo, "mergea el bloque 1 (#20)");
+  assert.equal("command" in other, false, "otros carriles no exponen un comando a ejecutar");
+  assert.equal("ci" in other, false, "otros carriles no exponen el CI ajeno en el JSON");
+  const jsonCalls = await readFile(ghLog, "utf8");
+  assert.doesNotMatch(jsonCalls, /pr view 20/, "--estado --json tampoco consulta el CI ajeno");
+});
+
+test("--estado --json añade engine local y warnings con paridad humana y no escribe", async () => {
+  const { root, wtA, runGit } = await makeParallelLanesProject();
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // Fuera del fix: claves previas conservadas, engine local y warnings vacías.
+  const laneJson = JSON.parse(runDocs(wtA, ["--estado", "--json"]).stdout);
+  for (const key of [
+    "scope",
+    "current",
+    "automation",
+    "rows",
+    "others",
+    "command",
+    "reason",
+    "hint",
+    "curation",
+    "contextStatus",
+  ]) {
+    assert.ok(key in laneJson, `falta la clave previa ${key}`);
+  }
+  assert.equal(laneJson.engine.mode, "local");
+  assert.equal(path.resolve(laneJson.engine.root), path.resolve(realpathSync(root)));
+  assert.deepEqual(laneJson.warnings, []);
+  assert.equal(laneJson.contextStatus, null);
+
+  // Fix con trabajo local: warnings legibles que coinciden con la ficha humana.
+  const assertParity = (json, human, expected) => {
+    for (const warning of json.warnings) {
+      assert.ok(human.includes(warning), `el humano no refleja: ${warning}`);
+    }
+    for (const warning of expected ?? json.warnings) {
+      assert.ok(json.warnings.includes(warning), `el JSON no incluye: ${warning}`);
+      assert.ok(human.includes(warning), `el humano no refleja: ${warning}`);
+    }
+  };
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  await writeFile(path.join(fixDir, "nota-local.md"), "x\n", "utf8");
+  const fixJson = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  const fixHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(fixHuman.status, 0, fixHuman.stderr);
+  assert.equal(fixJson.contextStatus.workspace, "dirty");
+  assertParity(fixJson, fixHuman.stdout, ["trabajo local pendiente"]);
+  // Misma conclusión de integración en humano y JSON.
+  assert.equal(fixJson.contextStatus.integration, "merged");
+  assert.match(fixHuman.stdout, /commits integrados en main/);
+
+  // `--json` es de solo lectura: el stdout es JSON puro y el árbol no cambia.
+  const before = runGit(["status", "--porcelain"], fixDir);
+  const jsonRun = runDocs(fixDir, ["--estado", "--json"]);
+  assert.doesNotThrow(() => JSON.parse(jsonRun.stdout));
+  assert.equal(runGit(["status", "--porcelain"], fixDir), before);
+
+  // PR integrada con commits posteriores: la advertencia aparece en ambas.
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: guarda"], fixDir);
+  const firstHead = runGit(["rev-parse", "HEAD"], fixDir);
+  await writeFile(path.join(fixDir, "nota-posterior.md"), "y\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: posterior"], fixDir);
+  const ghCommits = await makeFixGh({
+    prs: [
+      {
+        number: 5,
+        state: "MERGED",
+        headRefName: "fix/urgencia-login",
+        headRefOid: firstHead,
+        baseRefName: "main",
+        mergedAt: "2026-12-01T10:00:00Z",
+        mergeCommit: { oid: firstHead },
+      },
+    ],
+  });
+  const runDocsCommits = makeFixDocsRunner(root, ghCommits);
+  const commitsJson = JSON.parse(runDocsCommits(fixDir, ["--estado", "--json"]).stdout);
+  const commitsHuman = runDocsCommits(fixDir, ["--estado"]);
+  assert.equal(commitsHuman.status, 0, commitsHuman.stderr);
+  assert.equal(commitsJson.contextStatus.additionalCommits, true);
+  assertParity(commitsJson, commitsHuman.stdout, [
+    "commits posteriores pendientes de integración",
+    "referencia local sin actualizar (sin --fetch)",
+  ]);
+
+  // Proveedor caído: la falta de información remota también se declara en ambos.
+  const runDocsDown = makeFixDocsRunner(root, await makeFixGh({ fail: true }));
+  const downJson = JSON.parse(runDocsDown(fixDir, ["--estado", "--json"]).stdout);
+  const downHuman = runDocsDown(fixDir, ["--estado"]);
+  assert.equal(downHuman.status, 0, downHuman.stderr);
+  assert.equal(downJson.contextStatus.prLookup, "unavailable");
+  assertParity(downJson, downHuman.stdout, [
+    "información remota no disponible",
+    "referencia local sin actualizar (sin --fetch)",
+  ]);
+
+  // Índice corrupto: el estado local desconocido viaja al JSON y al humano.
+  const indexPath = runGit(["rev-parse", "--git-path", "index"], fixDir);
+  const absoluteIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(fixDir, indexPath);
+  await writeFile(absoluteIndex, "basura", "utf8");
+  const unknownJson = JSON.parse(runDocs(fixDir, ["--estado", "--json"]).stdout);
+  const unknownHuman = runDocs(fixDir, ["--estado"]);
+  assert.equal(unknownHuman.status, 0, unknownHuman.stderr);
+  assert.equal(unknownJson.contextStatus.workspace, "unknown");
+  assertParity(unknownJson, unknownHuman.stdout, [
+    "estado local desconocido",
+    "referencia local sin actualizar (sin --fetch)",
+  ]);
+});
+
+// ----------------------------------------------- 2.4 externas y decisor
+test("--estado muestra los merges hechos y la verificación externa siguiente sin recomendar implementación ni archivo", async () => {
+  const root = await makeEstadoProjectExternaMerged();
+  const ghBin = await makeFixGh({ prs: [] });
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado"],
+    { cwd: root, encoding: "utf8", env: { ...process.env, OPENSPEC_GH_BIN: ghBin } },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const out = normalizeEstado(result.stdout);
+
+  assert.match(out, /^COMANDO: —$/m);
+  assert.doesNotMatch(out, /^COMANDO: \/coordinar/m);
+  assert.doesNotMatch(out, /^COMANDO: \/opsx-archive/m);
+  assert.match(out, /^MOTIVO: verificación externa pendiente \(1\.2\)$/m);
+  assert.doesNotMatch(out, /^MOTIVO: .*\/(coordinar|opsx-archive)\b/m);
+  assert.match(out, /^\[hecho\] mergear bloque 1$/m);
+  assert.match(out, /^\[siguiente\] verificación externa \(1\.2\)$/m);
+  assert.match(out, /^\[pendiente\] \/opsx-archive nuevo$/m);
+  const mergeStep = out.indexOf("[hecho] mergear bloque 1");
+  const externalStep = out.indexOf("[siguiente] verificación externa (1.2)");
+  const archiveStep = out.indexOf("[pendiente] /opsx-archive nuevo");
+  assert.ok(mergeStep !== -1 && mergeStep < externalStep, "el merge hecho va antes de la externa");
+  assert.ok(externalStep !== -1 && externalStep < archiveStep, "la externa va antes del archivo");
+  assert.doesNotMatch(out, /ya se desplegó|despliegue completado/i);
+});
+
+test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", async () => {
+  const externaRoot = await makeEstadoProjectExterna();
+  const ext = spawnSync(
+    process.execPath,
+    [path.join(externaRoot, "scripts", "docs-sync.mjs"), "--decide"],
+    { cwd: externaRoot, encoding: "utf8" },
+  );
+  assert.equal(ext.status, 0, ext.stderr);
+  const extDec = JSON.parse(ext.stdout);
+  assert.equal(extDec.state, "external-pending");
+  assert.equal(extDec.action, "noop");
+  assert.equal(extDec.command, "—");
+  assert.deepEqual(extDec.tasks, ["1.2"]);
+
+  const { root, runGit } = await makeParallelLanesProject();
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/urgencia-login", fixDir]);
+  const failingGh = await makeFakeGh(["process.exit(1);"]);
+  const fix = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--decide"],
+    { cwd: fixDir, encoding: "utf8", env: { ...process.env, OPENSPEC_GH_BIN: failingGh } },
+  );
+  assert.equal(fix.status, 0, fix.stderr);
+  const fixDec = JSON.parse(fix.stdout);
+  assert.equal(fixDec.state, "fix");
+  assert.equal(fixDec.action, "stop");
+  assert.equal(fixDec.command, "—");
+});
+
+// ------------------------------------------------------- 2.5 motor canónico
+// Proyecto mínimo con rama principal configurable (`docs.mainBranch`), un carril
+// en una ruta con espacios, dos cambios activos y un archivado para
+// `--historial`. El motor del árbol principal es la copia real del script.
+async function makeCanonicalProject({ mainBranch = "trunk", config = undefined } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
+  await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
+  if (config === undefined) {
+    await writeFile(
+      path.join(root, "harness.config.json"),
+      `${JSON.stringify({ docs: { mainBranch } }, null, 2)}\n`,
+      "utf8",
+    );
+  } else if (config !== null) {
+    await writeFile(
+      path.join(root, "harness.config.json"),
+      typeof config === "string" ? config : JSON.stringify(config, null, 2),
+      "utf8",
+    );
+  }
+  await writeFile(
+    path.join(root, "MEMORY.md"),
+    "# Memoria\n\n| Cambio | Hechas/Total | Estado |\n|---|---|---|\n| `cambio-a` | 0/2 | en curso |\n| `cambio-b` | 0/2 | en curso |\n",
+    "utf8",
+  );
+  const tasks = (done) =>
+    [
+      "# Tareas",
+      "",
+      "## 1. Núcleo",
+      "> Entrega: base · Dominios: api",
+      "",
+      `- [${done}] 1.1 Primera (test: unit)`,
+      "- [ ] 1.2 Segunda (test: unit)",
+      "",
+      "## Revisiones",
+      "",
+      "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+      "|---|---|---|---|---|",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-10 10:00 |",
+      "",
+    ].join("\n");
+  for (const name of ["cambio-a", "cambio-b"]) {
+    const dir = path.join(root, "openspec", "changes", name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "tasks.md"), tasks(" "), "utf8");
+  }
+  const archiveDir = path.join(root, "openspec", "changes", "archive", "2026-11-01-viejo");
+  await mkdir(archiveDir, { recursive: true });
+  await writeFile(
+    path.join(archiveDir, "tasks.md"),
+    "# Tareas\n\n## 1. A\n\n- [x] 1.1 Hecha\n- [x] 1.2 Hecha\n",
+    "utf8",
+  );
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `git ${args.join(" ")} falló: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  runGit(["init", "-b", mainBranch]);
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: base canónica"]);
+  const laneDir = path.join(root, "paralelo con espacios", "cambio-a-1");
+  runGit(["worktree", "add", "-b", "feat/cambio-a-1", laneDir]);
+  return { root, laneDir, subDir: path.join(laneDir, "docs"), runGit };
+}
+
+const normalizeRealPath = (target) => {
+  const real = realpathSync(target);
+  return process.platform === "win32" ? real.toLowerCase() : real;
+};
+
+test("E01 ejecuta el motor principal desde un worktree con copia antigua y conserva foco y avance", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const sentinel = path.join(root, "motor-antiguo-ejecutado.txt");
+  // Copia anterior del motor en el carril: si se ejecutara, escribiría el
+  // centinela y saldría con código 9 (no tiene contrato `engine`).
+  await writeFile(
+    path.join(laneDir, "scripts", "docs-sync.mjs"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(sentinel)}, "x", "utf8");\nprocess.exit(9);\n`,
+    "utf8",
+  );
+  const tasksPath = path.join(laneDir, "openspec", "changes", "cambio-a", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace(
+      "- [ ] 1.1 Primera (test: unit)",
+      "- [x] 1.1 Primera (test: unit)",
+    ),
+    "utf8",
+  );
+  runGit(["add", "."], laneDir);
+  runGit(["commit", "-m", "test: copia antigua y avance 1/2"], laneDir);
+
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+  const jsonRun = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(root));
+  assert.equal(state.scope, "self");
+  assert.equal(state.current.kind, "lane");
+  assert.equal(state.current.change, "cambio-a");
+  assert.equal(state.current.block, 1);
+  assert.equal(normalizeRealPath(state.current.worktree), normalizeRealPath(laneDir));
+  const row = state.rows.find((entry) => entry.change === "cambio-a");
+  assert.equal(row.done, 1);
+  assert.equal(row.total, 2);
+  assert.equal(
+    await readFile(sentinel, "utf8").catch(() => null),
+    null,
+    "no se ejecutó la copia antigua del motor",
+  );
+
+  const human = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^CARRIL: cambio-a 1 \(feat\/cambio-a-1\)/m);
+});
+
+test("E02 conserva flags, historial, lane y --self desde subdirectorios y rutas con espacios", async () => {
+  const { root, laneDir, subDir, runGit } = await makeCanonicalProject();
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+
+  // `--json` desde un subdirectorio del carril: foco, cwd y motor canónico;
+  // stdout es JSON puro, sin texto humano mezclado.
+  const jsonRun = runDocs(subDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(root));
+  assert.equal(state.scope, "self");
+  assert.equal(state.current.change, "cambio-a");
+  assert.equal(normalizeRealPath(state.current.worktree), normalizeRealPath(laneDir));
+
+  // `--historial` desde el subdirectorio incluye los archivados del principal.
+  const historial = runDocs(subDir, ["--estado", "--canonical-status", "--historial", "--all"]);
+  assert.equal(historial.status, 0, historial.stderr);
+  assert.match(historial.stdout, /2026-11-01-viejo/);
+  assert.match(historial.stdout, /archivado/);
+
+  // `--lane` selecciona el cambio explícito también desde el subdirectorio.
+  const lane = runDocs(subDir, [
+    "--estado",
+    "--canonical-status",
+    "--lane",
+    "cambio-b",
+    "1",
+    "--json",
+  ]);
+  assert.equal(lane.status, 0, lane.stderr);
+  const laneState = JSON.parse(lane.stdout);
+  assert.equal(laneState.scope, "lane");
+  assert.equal(laneState.current.kind, "explicit-lane");
+  assert.equal(laneState.current.change, "cambio-b");
+  assert.equal(laneState.engine.mode, "canonical");
+
+  // `--fetch` sin remoto configurado no falla ni inventa actualización.
+  const fetched = runDocs(subDir, ["--estado", "--canonical-status", "--fetch", "--json"]);
+  assert.equal(fetched.status, 0, fetched.stderr);
+  assert.equal(JSON.parse(fetched.stdout).engine.mode, "canonical");
+
+  // `--self` fuera de carril sigue rechazándose con código 2 y diagnóstico.
+  const suelto = path.join(root, "paralelo con espacios", "suelto");
+  runGit(["worktree", "add", "-b", "trabajo/suelto", suelto]);
+  const outside = runDocs(suelto, ["--estado", "--canonical-status", "--self"]);
+  assert.equal(outside.status, 2);
+  assert.match(outside.stderr, /--self requiere estar dentro de un carril/);
+  assert.doesNotMatch(outside.stdout, /^COMANDO:/m);
+});
+
+test("E03 la ejecución directa identifica engine local sin redirección canónica", async () => {
+  const { root, laneDir } = await makeCanonicalProject();
+  // El motor del árbol principal se sustituye por una copia que falla: si la
+  // ejecución directa redirigiera, el proceso no podría terminar en verde.
+  const sentinel = path.join(root, "motor-principal-ejecutado.txt");
+  await writeFile(
+    path.join(root, "scripts", "docs-sync.mjs"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(sentinel)}, "x", "utf8");\nprocess.exit(9);\n`,
+    "utf8",
+  );
+  const jsonRun = spawnSync(
+    process.execPath,
+    [path.join(laneDir, "scripts", "docs-sync.mjs"), "--estado", "--json"],
+    {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: await makeFixGh({ prs: [] }) },
+    },
+  );
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal(state.engine.mode, "local");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(laneDir));
+  assert.equal(state.current.kind, "lane");
+  assert.equal(state.current.change, "cambio-a");
+  assert.equal(
+    await readFile(sentinel, "utf8").catch(() => null),
+    null,
+    "la ejecución directa no invocó el motor principal",
+  );
+});
+
+test("E04 el marcador solo se acepta con --estado y no redirige plan, siguiente, decide ni cierre", async () => {
+  const { root, runGit } = await makeCanonicalProject();
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+  const logPath = path.join(root, "openspec", "changes", "cambio-a", "comandos.md");
+  const statusBefore = runGit(["status", "--porcelain"]);
+  const logBefore = await readFile(logPath, "utf8").catch(() => null);
+
+  const rejected = [
+    ["--plan", "cambio-a", "--canonical-status"],
+    ["--siguiente", "--canonical-status"],
+    ["--decide", "--canonical-status"],
+    ["--cierre", "cambio-a", "--comando", "x", "--canonical-status"],
+    ["--registra", "cambio-a", "--comando", "y", "--estado-registro", "ejecutado", "--canonical-status"],
+    ["--canonical-status"],
+  ];
+  for (const args of rejected) {
+    const res = runDocs(root, args);
+    assert.equal(res.status, 2, `${args.join(" ")}: ${res.stderr}`);
+    assert.match(res.stderr, /--canonical-status solo es válido junto con --estado/);
+    assert.equal(res.stdout, "", `${args.join(" ")} no debe producir éxito ni JSON`);
+  }
+  // `--estado` no legitima un modo conflictivo: cada combinación se rechaza antes
+  // de despachar, nombra el modo recibido y no emite estado ni JSON de éxito.
+  const conflictingWithEstado = [
+    ["--estado", "--plan", "cambio-a", "--canonical-status"],
+    ["--estado", "--siguiente", "--canonical-status"],
+    ["--estado", "--decide", "--canonical-status"],
+    ["--estado", "--cierre", "cambio-a", "--comando", "x", "--canonical-status"],
+    [
+      "--estado",
+      "--registra",
+      "cambio-a",
+      "--comando",
+      "y",
+      "--estado-registro",
+      "ejecutado",
+      "--canonical-status",
+    ],
+  ];
+  for (const args of conflictingWithEstado) {
+    const mode = args.find((arg) => ["--plan", "--siguiente", "--decide", "--cierre", "--registra"].includes(arg));
+    const res = runDocs(root, args);
+    assert.equal(res.status, 2, `${args.join(" ")}: ${res.stderr}`);
+    assert.match(
+      res.stderr,
+      new RegExp(`--canonical-status solo es válido junto con --estado \\(recibido con ${mode}\\)`),
+      args.join(" "),
+    );
+    assert.doesNotMatch(res.stdout, /^[\[{]/m, `${args.join(" ")} no debe producir JSON de éxito`);
+    assert.doesNotMatch(res.stdout, /^(COMANDO|CARRIL|SIGUIENTE|OTROS CARRILES):/m, `${args.join(" ")} no debe emitir estado`);
+  }
+  // Ninguna acción ni escritura: árbol y comandos.md permanecen intactos.
+  assert.equal(runGit(["status", "--porcelain"]), statusBefore);
+  assert.equal(await readFile(logPath, "utf8").catch(() => null), logBefore);
+
+  // Sin el marcador, los otros modos siguen funcionando y sin redirección.
+  const plan = runDocs(root, ["--plan", "cambio-a"]);
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.doesNotThrow(() => JSON.parse(plan.stdout));
+  const siguiente = runDocs(root, ["--siguiente"]);
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.match(siguiente.stdout, /^SIGUIENTE: /m);
+  const decide = runDocs(root, ["--decide"]);
+  assert.equal(decide.status, 0, decide.stderr);
+  assert.doesNotThrow(() => JSON.parse(decide.stdout));
+});
+
+test("A01 la consulta canónica no escribe y solo --fetch actualiza refs con fallo declarado", async () => {
+  const { root, runGit } = await makeParallelLanesProject({ mainBranch: "trunk" });
+  const fixDir = await makeFixWorktree(root, runGit);
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+  const snapshot = () => ({
+    root: runGit(["status", "--porcelain"], root),
+    lane: runGit(["status", "--porcelain"], path.join(root, "paralelo", "cambio-a-1")),
+    fix: runGit(["status", "--porcelain"], fixDir),
+    branches: runGit(["branch", "--format=%(refname:short)"]),
+    worktrees: runGit(["worktree", "list", "--porcelain"]),
+  });
+  const before = snapshot();
+
+  const human = runDocs(fixDir, ["--estado", "--canonical-status"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^CORRECCIÓN: fix\/urgencia-login/);
+  const json = runDocs(fixDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).engine.mode, "canonical");
+  // Consulta de solo lectura: árboles, ramas y worktrees intactos.
+  assert.deepEqual(snapshot(), before);
+
+  // Refresco fallido: se declara y no se finge una referencia actualizada.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-remote-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+  runGit(["push", "origin", "trunk"]);
+  const refBefore = runGit(["rev-parse", "refs/remotes/origin/trunk"]);
+  runGit(["remote", "set-url", "origin", path.join(remoteUrl, "no-existe.git")]);
+  const failed = runDocs(fixDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(failed.status, 0, failed.stderr);
+  assert.match(failed.stderr, /aviso: no se pudo actualizar origin con --fetch/);
+  assert.match(failed.stdout, /no se pudo actualizar origin/);
+  assert.doesNotMatch(failed.stdout, /referencia local sin actualizar/);
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), refBefore);
+  assert.deepEqual(snapshot(), before);
+
+  // Sin `--fetch` no se refresca implícitamente una referencia atrasada: se
+  // declara local y la ref se queda donde estaba.
+  runGit(["remote", "set-url", "origin", remoteUrl]);
+  await writeFile(path.join(root, "nota-main.md"), "main avanza\n", "utf8");
+  runGit(["add", "."], root);
+  runGit(["commit", "-m", "docs: la principal avanza"]);
+  const mainSha = runGit(["rev-parse", "trunk"]);
+  runGit(["push", "origin", "trunk"]);
+  // Simula la referencia local atrasada: solo un fetch correcto la actualiza.
+  runGit(["update-ref", "refs/remotes/origin/trunk", refBefore]);
+  const noFetch = runDocs(fixDir, ["--estado", "--canonical-status"]);
+  assert.equal(noFetch.status, 0, noFetch.stderr);
+  assert.match(noFetch.stdout, /referencia local sin actualizar \(sin --fetch\)/);
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), refBefore);
+
+  // Refresco correcto: mueve la referencia remota y nada del árbol.
+  const fetchedOk = runDocs(fixDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(fetchedOk.status, 0, fetchedOk.stderr);
+  assert.equal(fetchedOk.stderr, "");
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), mainSha);
+  assert.equal(runGit(["status", "--porcelain"], root), "");
+  assert.equal(runGit(["status", "--porcelain"], fixDir), "");
+});
+
+// ------------------------------------------------- 2.6 validación canónica (E05–E08)
+test("E05 rechaza otro repositorio, un cwd sin Git, un motor no canónico y el motor canónico ausente", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (enginePath, cwd, args) =>
+    spawnSync(process.execPath, [enginePath, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const headBefore = runGit(["rev-parse", "HEAD"]);
+  const laneHeadBefore = runGit(["rev-parse", "HEAD"], laneDir);
+
+  // Directorio de invocación en otro repositorio: no basta compartir prefijo.
+  const otherRepo = await mkdtemp(path.join(tmpdir(), "docs-sync-otro-repo-"));
+  const init = spawnSync("git", ["init", "-b", "main"], { cwd: otherRepo, encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
+  const other = runDocs(engine, otherRepo, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(other.status, 2, other.stderr);
+  assert.match(other.stderr, /pertenece a otro repositorio/);
+  assert.equal(other.stdout, "");
+
+  // Raíz del motor fuera de Git: copia del motor en un directorio sin repo.
+  const outside = await mkdtemp(path.join(tmpdir(), "docs-sync-sin-git-"));
+  await cp(engine, path.join(outside, "docs-sync.mjs"));
+  const noGit = runDocs(path.join(outside, "docs-sync.mjs"), laneDir, [
+    "--estado",
+    "--canonical-status",
+  ]);
+  assert.equal(noGit.status, 2, noGit.stderr);
+  assert.match(noGit.stderr, /no es un repositorio Git/);
+  assert.equal(noGit.stdout, "");
+
+  // Copia idéntica del motor en el worktree con el motor principal presente:
+  // invocarla con el marcador no la convierte en el motor canónico.
+  const laneCopy = runDocs(path.join(laneDir, "scripts", "docs-sync.mjs"), laneDir, [
+    "--estado",
+    "--canonical-status",
+  ]);
+  assert.equal(laneCopy.status, 2, laneCopy.stderr);
+  assert.match(laneCopy.stderr, /no es el motor canónico/);
+  assert.equal(laneCopy.stdout, "");
+
+  // Directorio de invocación fuera de Git con el motor principal y el marcador.
+  const looseCwd = await mkdtemp(path.join(tmpdir(), "docs-sync-cwd-sin-git-"));
+  const loose = runDocs(engine, looseCwd, ["--estado", "--canonical-status"]);
+  assert.equal(loose.status, 2, loose.stderr);
+  assert.match(loose.stderr, /directorio de invocación .* no es un repositorio Git/);
+  assert.equal(loose.stdout, "");
+
+  // Motor canónico ausente: otra copia dentro del árbol con scripts/ sin motor.
+  await mkdir(path.join(root, "tools"), { recursive: true });
+  await cp(engine, path.join(root, "tools", "docs-sync.mjs"));
+  await rm(path.join(root, "scripts", "docs-sync.mjs"));
+  const missing = runDocs(path.join(root, "tools", "docs-sync.mjs"), laneDir, [
+    "--estado",
+    "--canonical-status",
+  ]);
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.match(missing.stderr, /falta el motor canónico/);
+  assert.equal(missing.stdout, "");
+
+  // Sin reparación ni cambios de rama/HEAD en el árbol ni en el carril.
+  assert.equal(runGit(["rev-parse", "HEAD"]), headBefore);
+  assert.equal(runGit(["rev-parse", "HEAD"], laneDir), laneHeadBefore);
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
+});
+
+test("E06 rechaza rama principal distinta o HEAD desacoplado y acepta docs.mainBranch configurado", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // Control positivo: docs.mainBranch "trunk" con el árbol principal en trunk.
+  const positive = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(positive.status, 0, positive.stderr);
+  const positiveState = JSON.parse(positive.stdout);
+  assert.equal(positiveState.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(positiveState.engine.root), normalizeRealPath(root));
+
+  runGit(["checkout", "-b", "otra-rama"]);
+  const otherHead = runGit(["rev-parse", "HEAD"]);
+  const other = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(other.status, 2, other.stderr);
+  assert.match(other.stderr, /está en la rama otra-rama, no en trunk/);
+  assert.equal(other.stdout, "");
+  assert.equal(runGit(["rev-parse", "HEAD"]), otherHead);
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "otra-rama");
+
+  runGit(["checkout", "--detach"]);
+  const detachedHead = runGit(["rev-parse", "HEAD"]);
+  const detached = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(detached.status, 2, detached.stderr);
+  assert.match(detached.stderr, /HEAD desacoplado/);
+  assert.equal(detached.stdout, "");
+  assert.equal(runGit(["rev-parse", "HEAD"]), detachedHead);
+  assert.notEqual(
+    spawnSync("git", ["symbolic-ref", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).status,
+    0,
+  );
+});
+
+test("E07 rechaza motor o configuración sucios, permite cambios ajenos y no refresca antes de validar", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject({ mainBranch: "main" });
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const configPath = path.join(root, "harness.config.json");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // Control positivo: docs, specs y tasks sucios no bloquean la consulta.
+  await writeFile(
+    path.join(root, "docs", "guia.md"),
+    "---\ntype: guia\n---\n\n# Guía modificada\n",
+    "utf8",
+  );
+  await writeFile(
+    path.join(root, "docs", "nueva-guia.md"),
+    "---\ntype: guia\n---\n\n# Nueva\n",
+    "utf8",
+  );
+  await mkdir(path.join(root, "specs", "api"), { recursive: true });
+  await writeFile(path.join(root, "specs", "api", "spec.md"), "# Spec\n", "utf8");
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  await writeFile(
+    tasksPath,
+    (await readFile(tasksPath, "utf8")).replace("- [ ] 1.2", "- [x] 1.2"),
+    "utf8",
+  );
+  const allowed = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(JSON.parse(allowed.stdout).engine.mode, "canonical");
+  runGit(["checkout", "--", "docs/guia.md", "openspec/changes/cambio-a/tasks.md"]);
+  await rm(path.join(root, "docs", "nueva-guia.md"));
+  await rm(path.join(root, "specs"), { recursive: true, force: true });
+
+  // Motor con cambios unstaged.
+  const engineSource = await readFile(engine, "utf8");
+  await writeFile(engine, `${engineSource}\n// suciedad local\n`, "utf8");
+  const unstaged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(unstaged.status, 2, unstaged.stderr);
+  assert.match(unstaged.stderr, /motor o configuración con cambios locales/);
+  assert.equal(unstaged.stdout, "");
+  runGit(["checkout", "--", "scripts/docs-sync.mjs"]);
+
+  // Motor con cambios staged.
+  await writeFile(engine, `${engineSource}\n// suciedad preparada\n`, "utf8");
+  runGit(["add", "scripts/docs-sync.mjs"]);
+  const staged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(staged.status, 2, staged.stderr);
+  assert.match(staged.stderr, /motor o configuración con cambios locales/);
+  runGit(["reset", "--", "scripts/docs-sync.mjs"]);
+  runGit(["checkout", "--", "scripts/docs-sync.mjs"]);
+
+  // Configuración válida pero no versionada: también se rechaza.
+  runGit(["rm", "harness.config.json"]);
+  runGit(["commit", "-m", "config: retira configuración versionada"]);
+  await writeFile(configPath, JSON.stringify({ docs: { mainBranch: "main" } }), "utf8");
+  const untrackedConfig = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(untrackedConfig.status, 2, untrackedConfig.stderr);
+  assert.match(untrackedConfig.stderr, /harness\.config\.json no está versionado/);
+  runGit(["add", "harness.config.json"]);
+  runGit(["commit", "-m", "config: recupera configuración"]);
+
+  // Configuración versionada y después modificada.
+  await writeFile(
+    configPath,
+    JSON.stringify({ docs: { mainBranch: "main", limits: { memoryMaxLines: 84 } } }),
+    "utf8",
+  );
+  const modifiedConfig = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(modifiedConfig.status, 2, modifiedConfig.stderr);
+  assert.match(modifiedConfig.stderr, /motor o configuración con cambios locales/);
+  runGit(["checkout", "--", "harness.config.json"]);
+
+  // Configuración versionada, válida y limpia: control positivo tras la guarda.
+  const cleanConfig = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(cleanConfig.status, 0, cleanConfig.stderr);
+  assert.equal(JSON.parse(cleanConfig.stdout).engine.mode, "canonical");
+
+  // Configuración versionada borrada sin preparar: no se acepta con defaults.
+  await rm(configPath);
+  const deletedUnstaged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(deletedUnstaged.status, 2, deletedUnstaged.stderr);
+  assert.match(deletedUnstaged.stderr, /cambios locales: D harness\.config\.json/);
+  assert.equal(deletedUnstaged.stdout, "");
+  runGit(["checkout", "--", "harness.config.json"]);
+
+  // Configuración versionada borrada y preparada (git rm): tampoco se acepta.
+  runGit(["rm", "harness.config.json"]);
+  const deletedStaged = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(deletedStaged.status, 2, deletedStaged.stderr);
+  assert.match(deletedStaged.stderr, /cambios locales: D {2}harness\.config\.json/);
+  assert.equal(deletedStaged.stdout, "");
+  runGit(["reset", "--", "harness.config.json"]);
+  runGit(["checkout", "--", "harness.config.json"]);
+
+  // La validación falla antes de --fetch: una ref atrasada no se actualiza.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-guard-remote-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+  runGit(["push", "origin", "main"]);
+  const staleRef = runGit(["rev-parse", "refs/remotes/origin/main"]);
+  await writeFile(path.join(root, "nota-main.md"), "main avanza\n", "utf8");
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "docs: main avanza"]);
+  runGit(["push", "origin", "main"]);
+  runGit(["update-ref", "refs/remotes/origin/main", staleRef]);
+  await writeFile(engine, `${await readFile(engine, "utf8")}\n// suciedad\n`, "utf8");
+  const rejectedFetch = runDocs(laneDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(rejectedFetch.status, 2, rejectedFetch.stderr);
+  assert.match(rejectedFetch.stderr, /motor o configuración con cambios locales/);
+  assert.equal(rejectedFetch.stdout, "");
+  assert.equal(runGit(["rev-parse", "refs/remotes/origin/main"]), staleRef);
+});
+
+test("E08 rechaza configuración inválida y motor enlazado fuera del repositorio; la ausencia usa defaults", async () => {
+  const ghBin = await makeFixGh({ prs: [] });
+
+  // Ausencia de configuración: defaults y consulta canónica válida.
+  const absentProject = await makeCanonicalProject({ mainBranch: "main", config: null });
+  const absent = spawnSync(
+    process.execPath,
+    [
+      path.join(absentProject.root, "scripts", "docs-sync.mjs"),
+      "--estado",
+      "--canonical-status",
+      "--json",
+    ],
+    {
+      cwd: absentProject.laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(absent.status, 0, absent.stderr);
+  assert.equal(JSON.parse(absent.stdout).engine.mode, "canonical");
+
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const configPath = path.join(root, "harness.config.json");
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+
+  // JSON malformado, versionado y limpio para aislar la carga de configuración.
+  await writeFile(configPath, "{ no es JSON", "utf8");
+  runGit(["add", "harness.config.json"]);
+  runGit(["commit", "-m", "config: JSON malformado"]);
+  const badJson = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(badJson.status, 2, badJson.stderr);
+  assert.match(badJson.stderr, /harness\.config\.json no es JSON válido/);
+  assert.equal(badJson.stdout, "");
+
+  // Tipo inválido: docs.mainBranch debe ser una cadena no vacía.
+  await writeFile(configPath, JSON.stringify({ docs: { mainBranch: 123 } }), "utf8");
+  runGit(["add", "harness.config.json"]);
+  runGit(["commit", "-m", "config: tipo inválido"]);
+  const badType = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(badType.status, 2, badType.stderr);
+  assert.match(badType.stderr, /docs\.mainBranch debe ser una cadena no vacía/);
+  assert.equal(badType.stdout, "");
+
+  // Retira la configuración para probar la ruta real del motor.
+  runGit(["rm", "harness.config.json"]);
+  runGit(["commit", "-m", "config: retira configuración inválida"]);
+
+  // Junction/symlink del directorio del motor hacia fuera del repositorio.
+  // El contenido versionado coincide, así que solo la comprobación de ruta
+  // real puede rechazarlo; no se sigue el enlace ni se usa un motor alternativo.
+  const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-motor-externo-"));
+  await mkdir(path.join(externalDir, "scripts"), { recursive: true });
+  await cp(engine, path.join(externalDir, "scripts", "docs-sync.mjs"));
+  await rename(path.join(root, "scripts"), path.join(root, "scripts-real"));
+  await symlink(
+    path.join(externalDir, "scripts"),
+    path.join(root, "scripts"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  // `--preserve-symlinks-main` evita que Node resuelva el módulo principal a su
+  // ruta real antes de ejecutarlo; así la comprobación de ruta real del motor es
+  // la que rechaza, no la ausencia de Git en el destino del enlace.
+  const linked = spawnSync(
+    process.execPath,
+    ["--preserve-symlinks-main", engine, "--estado", "--canonical-status", "--json"],
+    {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(linked.status, 2, linked.stderr);
+  assert.match(linked.stderr, /sale del árbol del repositorio/);
+  assert.equal(linked.stdout, "");
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
+});
+
+test("E08 la configuración enlazada fuera del repositorio se rechaza por ruta real", async (t) => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const configPath = path.join(root, "harness.config.json");
+  const ghBin = await makeFixGh({ prs: [] });
+  const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-config-externa-"));
+  const externalConfig = path.join(externalDir, "harness.config.json");
+  await writeFile(externalConfig, JSON.stringify({ docs: { mainBranch: "trunk" } }), "utf8");
+  await rm(configPath);
+  try {
+    await symlink(externalConfig, configPath, "file");
+  } catch (error) {
+    // Windows sin privilegio de enlaces simbólicos: el guard de ruta real solo
+    // se ejecuta en POSIX/CI; no se sustituye por un caso más blando.
+    if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) {
+      t.skip(
+        `Windows sin privilegio de enlace simbólico de fichero (${error.code}): el guard de ruta real de la configuración queda cubierto en POSIX/CI`,
+      );
+      return;
+    }
+    throw error;
+  }
+
+  // La configuración enlazada es válida, pero su ruta real sale del árbol: la
+  // consulta canónica no la interpreta desde fuera del repositorio.
+  const linked = spawnSync(process.execPath, [engine, "--estado", "--canonical-status", "--json"], {
+    cwd: laneDir,
+    encoding: "utf8",
+    env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+  });
+  assert.equal(linked.status, 2, linked.stderr);
+  assert.match(linked.stderr, /la ruta real de la configuración .* sale del árbol del repositorio/);
+  assert.equal(linked.stdout, "");
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
 });

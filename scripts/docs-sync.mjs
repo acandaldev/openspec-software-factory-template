@@ -40,7 +40,7 @@
 //   la rama principal (al cerrar/archivar el cambio con `/curar` o `/opsx-archive`).
 //   En `--check`, su desfase emite aviso pero nunca rompe el CI.
 
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -88,35 +88,104 @@ const DEFAULT_DOCS_CONFIG = {
   mutationMarkerPattern: "\\b(Mutaci[oó]n temporal|TODO:\\s*revertir)\\b",
 };
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Valida la configuración ya interpretada. Una configuración presente pero
+// ilegible no se sustituye en silencio por los valores por defecto: la entrada
+// canónica la rechaza (E08) y el CLI falla cerrado antes de cualquier modo.
+function validateDocsConfig(parsed) {
+  if (!isPlainObject(parsed)) return "la raíz debe ser un objeto JSON";
+  if (parsed.docs !== undefined && !isPlainObject(parsed.docs)) return "docs debe ser un objeto";
+  const docs = parsed.docs ?? {};
+  const stringKeys = [
+    "dir",
+    "indexFile",
+    "memoryFile",
+    "agentsFile",
+    "changesDir",
+    "mainBranch",
+    "reviewCopyDir",
+    "mutationMarkerPattern",
+  ];
+  for (const key of stringKeys) {
+    if (docs[key] !== undefined && (typeof docs[key] !== "string" || docs[key].trim() === "")) {
+      return `docs.${key} debe ser una cadena no vacía`;
+    }
+  }
+  if (
+    parsed.reviewCopyDir !== undefined &&
+    (typeof parsed.reviewCopyDir !== "string" || parsed.reviewCopyDir.trim() === "")
+  ) {
+    return "reviewCopyDir debe ser una cadena no vacía";
+  }
+  for (const key of ["automation", "models"]) {
+    if (parsed[key] !== undefined && !isPlainObject(parsed[key])) return `${key} debe ser un objeto`;
+  }
+  if (docs.excludedDirs !== undefined && !isPlainObject(docs.excludedDirs)) {
+    return "docs.excludedDirs debe ser un objeto";
+  }
+  if (docs.limits !== undefined) {
+    if (!isPlainObject(docs.limits)) return "docs.limits debe ser un objeto";
+    for (const [key, value] of Object.entries(docs.limits)) {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return `docs.limits.${key} debe ser un número`;
+      }
+    }
+  }
+  return null;
+}
+
 async function loadDocsConfig() {
-  const raw = await readFile(CONFIG_PATH, "utf8").catch((err) => {
-    if (err?.code === "ENOENT") return null;
-    throw err;
-  });
-  if (raw === null) return DEFAULT_DOCS_CONFIG;
-  const parsed = JSON.parse(raw);
+  let raw;
+  try {
+    raw = await readFile(CONFIG_PATH, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { config: DEFAULT_DOCS_CONFIG, error: null };
+    return {
+      config: DEFAULT_DOCS_CONFIG,
+      error: `harness.config.json no se pudo leer: ${err.message}`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return {
+      config: DEFAULT_DOCS_CONFIG,
+      error: `harness.config.json no es JSON válido: ${err.message}`,
+    };
+  }
+  const problem = validateDocsConfig(parsed);
+  if (problem !== null) {
+    return { config: DEFAULT_DOCS_CONFIG, error: `harness.config.json inválido: ${problem}` };
+  }
   const docs = parsed?.docs ?? {};
   return {
-    ...DEFAULT_DOCS_CONFIG,
-    ...docs,
-    reviewCopyDir: parsed?.reviewCopyDir ?? docs.reviewCopyDir ?? DEFAULT_DOCS_CONFIG.reviewCopyDir,
-    automation: {
-      ...DEFAULT_AUTOMATION,
-      ...(parsed?.automation ?? {}),
+    config: {
+      ...DEFAULT_DOCS_CONFIG,
+      ...docs,
+      reviewCopyDir: parsed?.reviewCopyDir ?? docs.reviewCopyDir ?? DEFAULT_DOCS_CONFIG.reviewCopyDir,
+      automation: {
+        ...DEFAULT_AUTOMATION,
+        ...(parsed?.automation ?? {}),
+      },
+      models: {
+        ...DEFAULT_MODELS,
+        ...(parsed?.models ?? {}),
+      },
+      excludedDirs: docs.excludedDirs ?? DEFAULT_DOCS_CONFIG.excludedDirs,
+      limits: {
+        ...DEFAULT_DOCS_CONFIG.limits,
+        ...(docs.limits ?? {}),
+      },
     },
-    models: {
-      ...DEFAULT_MODELS,
-      ...(parsed?.models ?? {}),
-    },
-    excludedDirs: docs.excludedDirs ?? DEFAULT_DOCS_CONFIG.excludedDirs,
-    limits: {
-      ...DEFAULT_DOCS_CONFIG.limits,
-      ...(docs.limits ?? {}),
-    },
+    error: null,
   };
 }
 
-const DOCS_CONFIG = await loadDocsConfig();
+const { config: DOCS_CONFIG, error: CONFIG_ERROR } = await loadDocsConfig();
 const DOCS = path.join(ROOT, DOCS_CONFIG.dir);
 const INDEX = path.join(ROOT, DOCS_CONFIG.indexFile);
 const MEMORY = path.join(ROOT, DOCS_CONFIG.memoryFile);
@@ -467,6 +536,106 @@ function gitOutput(args) {
   return runCommand("git", args);
 }
 
+// ---------------------------------------------------------- entrada canónica (D2)
+// La entrada `--estado --canonical-status` repite, antes de consultar,
+// refrescar o construir el estado, las comprobaciones del adaptador: mismo
+// repositorio por directorio común, motor del árbol principal, rama
+// configurada, archivos versionados y limpios, rutas reales dentro del árbol y
+// configuración interpretable. Es una lectura puntual: no repara, no cambia
+// ramas ni refs y no escribe; cualquier fallo termina con código 2.
+function lstatOrNull(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function assertCanonicalStatus() {
+  const reject = (message) => {
+    console.error(`--canonical-status rechazado: ${message}`);
+    process.exit(2);
+  };
+
+  if (CONFIG_ERROR) reject(CONFIG_ERROR);
+
+  const engineFile = fileURLToPath(import.meta.url);
+  const rootTop = runCommandIn(ROOT, "git", ["rev-parse", "--show-toplevel"]);
+  if (rootTop === null) reject(`la raíz del motor (${ROOT}) no es un repositorio Git`);
+  const rootCommonRaw = runCommandIn(rootTop, "git", ["rev-parse", "--git-common-dir"]);
+  if (rootCommonRaw === null) reject("no se pudo resolver el repositorio del motor");
+  const rootCommon = path.resolve(rootTop, rootCommonRaw);
+  const mainRoot =
+    path.basename(rootCommon).toLowerCase() === ".git" ? path.dirname(rootCommon) : rootCommon;
+
+  // El proceso en ejecución debe ser el motor canónico del árbol principal y su
+  // ruta real debe quedar dentro del árbol permitido (sin seguir enlaces).
+  const canonicalEngine = path.join(mainRoot, "scripts", "docs-sync.mjs");
+  if (lstatOrNull(canonicalEngine) === null) {
+    reject(`falta el motor canónico en ${canonicalEngine}`);
+  }
+  if (!samePath(engineFile, canonicalEngine)) {
+    reject(`el motor en ejecución (${engineFile}) no es el motor canónico (${canonicalEngine})`);
+  }
+  const engineReal = safeRealpath(canonicalEngine);
+  if (!isInsidePath(engineReal, mainRoot)) {
+    reject(`la ruta real del motor (${engineReal}) sale del árbol del repositorio (${mainRoot})`);
+  }
+
+  // Mismo repositorio por directorio común normalizado, no por prefijo de ruta.
+  const cwd = process.cwd();
+  const cwdTop = runCommandIn(cwd, "git", ["rev-parse", "--show-toplevel"]);
+  if (cwdTop === null) reject(`el directorio de invocación (${cwd}) no es un repositorio Git`);
+  const cwdCommonRaw = runCommandIn(cwdTop, "git", ["rev-parse", "--git-common-dir"]);
+  if (cwdCommonRaw === null) {
+    reject("no se pudo resolver el repositorio del directorio de invocación");
+  }
+  if (!samePath(path.resolve(cwdTop, cwdCommonRaw), rootCommon)) {
+    reject(`el directorio de invocación (${cwd}) pertenece a otro repositorio`);
+  }
+
+  // Rama principal configurada y no desacoplada; no se cambia ni actualiza.
+  const branch = runCommandIn(mainRoot, "git", ["symbolic-ref", "--short", "HEAD"]);
+  if (branch === null) {
+    reject(
+      `el árbol principal (${mainRoot}) tiene HEAD desacoplado; se esperaba la rama ${DOCS_CONFIG.mainBranch}`,
+    );
+  }
+  if (branch !== DOCS_CONFIG.mainBranch) {
+    reject(`el árbol principal (${mainRoot}) está en la rama ${branch}, no en ${DOCS_CONFIG.mainBranch}`);
+  }
+
+  // Motor y configuración versionados y sin cambios que alterarían la
+  // ejecución. Los cambios ajenos (docs, specs, tests) no bloquean. La
+  // configuración versionada se vigila aunque falte en disco (borrada unstaged
+  // o staged); solo su ausencia no versionada permite los defaults.
+  const canonicalConfig = path.join(mainRoot, "harness.config.json");
+  const configOnDisk = lstatOrNull(canonicalConfig) !== null;
+  if (configOnDisk) {
+    const configReal = safeRealpath(canonicalConfig);
+    if (!isInsidePath(configReal, mainRoot)) {
+      reject(
+        `la ruta real de la configuración (${configReal}) sale del árbol del repositorio (${mainRoot})`,
+      );
+    }
+  }
+  const isVersioned = (relPath) =>
+    runCommandIn(mainRoot, "git", ["ls-files", "--error-unmatch", "--", relPath]) !== null ||
+    runCommandIn(mainRoot, "git", ["cat-file", "-e", `HEAD:${relPath}`]) !== null;
+  const cleanPaths = ["scripts/docs-sync.mjs"];
+  if (configOnDisk || isVersioned("harness.config.json")) {
+    cleanPaths.push("harness.config.json");
+  }
+  for (const relPath of cleanPaths) {
+    if (!isVersioned(relPath)) reject(`${relPath} no está versionado en el árbol principal`);
+  }
+  const dirty = runCommandIn(mainRoot, "git", ["status", "--porcelain", "--", ...cleanPaths]);
+  if (dirty === null) reject("no se pudo consultar el estado del árbol principal");
+  if (dirty !== "") {
+    reject(`motor o configuración con cambios locales: ${dirty.replace(/\n/g, "; ")}`);
+  }
+}
+
 function ghOutput(args) {
   const bin = process.env.OPENSPEC_GH_BIN || "gh";
   const result = spawnSync(bin, args, {
@@ -661,12 +830,14 @@ function remoteBranchNames(merged = false) {
 }
 
 function fetchOriginIfRequested(shouldFetch) {
-  if (!shouldFetch) return;
-  if (gitOutput(["remote", "get-url", "origin"]) === null) return;
+  if (!shouldFetch) return "not-requested";
+  if (gitOutput(["remote", "get-url", "origin"]) === null) return "no-remote";
   const out = gitOutput(["fetch", "--prune", "origin"]);
   if (out === null) {
     console.error("aviso: no se pudo actualizar origin con --fetch; se usa el estado local");
+    return "failed";
   }
+  return "ok";
 }
 
 function worktreePaths() {
@@ -757,6 +928,279 @@ function laneDirty(lane, worktrees) {
       return !/\/comandos\.md$/.test(filePath);
     });
   return lines.length > 0;
+}
+
+// Estado completo del worktree del fix: a diferencia de `laneDirty`, no excluye
+// `comandos.md`; cualquier cambio versionado o archivo sin seguimiento cuenta.
+// Un fallo de `git status` no se convierte en carpeta limpia.
+function workspaceState(dir) {
+  if (!dir) return "unknown";
+  const out = runCommandIn(dir, "git", ["status", "--porcelain"]);
+  if (out === null) return "unknown";
+  return out.length > 0 ? "dirty" : "clean";
+}
+
+// `merge-base --is-ancestor` devuelve 1 para "no es ancestro": es evidencia
+// negativa, no un fallo. Cualquier otro código o error es consulta desconocida.
+function gitExitCode(args) {
+  const result = spawnSync("git", args, {
+    cwd: ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.error || result.status === null) return null;
+  return result.status;
+}
+
+const PR_STATE_LABEL = { open: "abierta", merged: "integrada", closed: "cerrada sin integrar" };
+const FIX_PR_STATE_RANK = { open: 0, merged: 1, closed: 2 };
+
+// PRs de la corrección enfocada: consulta acotada por rama y base concretas.
+// No descarga el historial completo ni consulta carriles ajenos; un fallo del
+// proveedor o un JSON inválido es `unavailable`, nunca "sin PR".
+function queryFixPullRequests(branch) {
+  if (!branch) return { lookup: "unavailable", prs: [] };
+  const out = ghOutput([
+    "pr",
+    "list",
+    "--state",
+    "all",
+    "--head",
+    branch,
+    "--base",
+    MAIN_BRANCH,
+    "--limit",
+    "20",
+    "--json",
+    "number,state,headRefName,headRefOid,baseRefName,mergedAt,mergeCommit",
+  ]);
+  if (out === null) return { lookup: "unavailable", prs: [] };
+  let data;
+  try {
+    data = JSON.parse(out);
+  } catch {
+    return { lookup: "unavailable", prs: [] };
+  }
+  if (!Array.isArray(data)) return { lookup: "unavailable", prs: [] };
+  const prs = data
+    .filter((pr) => pr && Number.isInteger(pr.number) && typeof pr.state === "string")
+    .filter((pr) => !pr.headRefName || pr.headRefName === branch)
+    .filter((pr) => !pr.baseRefName || pr.baseRefName === MAIN_BRANCH)
+    .map((pr) => ({ ...pr, state: pr.state.toLowerCase() }))
+    .filter((pr) => ["open", "merged", "closed"].includes(pr.state));
+  return { lookup: "available", prs };
+}
+
+// Asocia la PR a la rama, la base y los commits consultados: prioriza la que
+// apunta exactamente al tip y, si no hay ninguna, la más reciente cuyo commit
+// de cabeza está contenido en la rama. Una PR histórica no oculta el trabajo
+// posterior ni se elige solo por el nombre de rama.
+function pickFixPullRequest(prs, tip) {
+  if (prs.length === 0) return null;
+  const exact = tip ? prs.filter((pr) => pr.headRefOid === tip) : [];
+  const covered = prs.filter(
+    (pr) =>
+      !tip ||
+      !pr.headRefOid ||
+      gitExitCode(["merge-base", "--is-ancestor", pr.headRefOid, tip]) === 0,
+  );
+  const candidates = exact.length > 0 ? exact : covered.length > 0 ? covered : prs;
+  return [...candidates].sort((a, b) => {
+    if (a.headRefOid && b.headRefOid && a.headRefOid !== b.headRefOid) {
+      if (gitExitCode(["merge-base", "--is-ancestor", a.headRefOid, b.headRefOid]) === 0) return 1;
+      if (gitExitCode(["merge-base", "--is-ancestor", b.headRefOid, a.headRefOid]) === 0) return -1;
+    }
+    const rank = (FIX_PR_STATE_RANK[a.state] ?? 9) - (FIX_PR_STATE_RANK[b.state] ?? 9);
+    if (rank !== 0) return rank;
+    return b.number - a.number;
+  })[0];
+}
+
+// Evidencia del contexto de una corrección: integración del tip actual frente a
+// la principal local y su referencia remota conocida, estado completo del
+// worktree y PR del fix por rama/base/commits. Sin referencia utilizable no se
+// confirma ni se niega la integración: queda `unknown`.
+function fixContextStatus(branch, worktree) {
+  const tip = branch ? gitOutput(["rev-parse", "--verify", `refs/heads/${branch}`]) : null;
+  const localRef = gitOutput(["rev-parse", "--verify", `refs/heads/${MAIN_BRANCH}`])
+    ? MAIN_BRANCH
+    : null;
+  const remoteRef = gitOutput(["rev-parse", "--verify", `refs/remotes/origin/${MAIN_BRANCH}`])
+    ? `origin/${MAIN_BRANCH}`
+    : null;
+  const remoteQuery = gitOutput(["remote"]);
+  // Un fallo de `git remote` no demuestra que no haya remoto: solo una consulta
+  // correcta y vacía habilita la negativa de la principal local como evidencia.
+  // Ese fallo aislado no se puede simular en los tests sin doblar el binario de
+  // git; con él la integración queda `unknown` salvo evidencia de `origin/main`.
+  const remoteKnown = remoteQuery !== null;
+  const hasRemote = remoteKnown && remoteQuery.length > 0;
+  const ancestorOf = (ref) => (ref ? gitExitCode(["merge-base", "--is-ancestor", tip, ref]) : null);
+
+  let integration = "unknown";
+  let source = "none";
+  if (tip) {
+    const localStatus = ancestorOf(localRef);
+    if (localStatus === 0) {
+      integration = "merged";
+      source = "main";
+    } else if (localStatus === 1) {
+      const remoteStatus = ancestorOf(remoteRef);
+      if (remoteStatus === 0) {
+        integration = "merged";
+        source = "origin-main";
+      } else if (remoteStatus === 1) {
+        integration = "not-merged";
+        source = "origin-main";
+      } else if (remoteKnown && !hasRemote) {
+        // Sin remoto configurado (consulta correcta y vacía), la principal local
+        // es la única referencia y su respuesta negativa es evidencia utilizable.
+        integration = "not-merged";
+        source = "main";
+      }
+    } else {
+      const remoteStatus = ancestorOf(remoteRef);
+      if (remoteStatus === 0) {
+        integration = "merged";
+        source = "origin-main";
+      } else if (remoteStatus === 1) {
+        integration = "not-merged";
+        source = "origin-main";
+      }
+    }
+  }
+
+  const prLookup = queryFixPullRequests(branch);
+  const selected = pickFixPullRequest(prLookup.prs, tip);
+  const headMatchesTip = Boolean(selected && tip && selected.headRefOid === tip);
+  let headCovered = null;
+  if (selected && tip) {
+    headCovered = headMatchesTip
+      ? 0
+      : selected.headRefOid
+        ? gitExitCode(["merge-base", "--is-ancestor", selected.headRefOid, tip])
+        : null;
+  }
+  // Una PR integrada que apunta al tip confirma la integración aunque las
+  // referencias locales aún no la reflejen; una PR que solo cubre un ancestro
+  // no confirma los commits posteriores.
+  if (selected && selected.state === "merged" && headMatchesTip && integration !== "merged") {
+    integration = "merged";
+    source = "pull-request";
+  }
+  let additionalCommits = integration === "merged" ? false : null;
+  if (selected) {
+    if (headMatchesTip) additionalCommits = false;
+    else if (
+      headCovered === 0 &&
+      (selected.state === "merged" || selected.state === "open") &&
+      integration !== "merged"
+    ) {
+      additionalCommits = true;
+    }
+  }
+  return {
+    status: {
+      integration,
+      source,
+      workspace: workspaceState(worktree),
+      pullRequest: selected ? { number: selected.number, state: selected.state } : null,
+      prLookup: prLookup.lookup,
+      additionalCommits,
+    },
+    prHeadMatchesTip: headMatchesTip,
+  };
+}
+
+// Motivo humano de la corrección: solo confirma la integración de los commits
+// cuando hay evidencia, distingue PR abierta/integrada/cerrada, avisa de los
+// commits posteriores a una PR integrada y separa el trabajo local pendiente.
+function fixReason(contextStatus, sourceLabel) {
+  const { integration, workspace, pullRequest, additionalCommits } = contextStatus;
+  const workspaceTail =
+    workspace === "dirty"
+      ? "; hay trabajo local sin guardar"
+      : workspace === "unknown"
+        ? "; el estado local no se pudo consultar"
+        : "";
+  if (additionalCommits === true && pullRequest) {
+    if (pullRequest.state === "merged") {
+      return `la PR #${pullRequest.number} está integrada, pero hay commits posteriores en la rama que no constan integrados${workspaceTail}; no des la rama por terminada`;
+    }
+    return `la PR #${pullRequest.number} está abierta y la rama contiene commits posteriores a su cabeza que no constan integrados${workspaceTail}; no des la rama por terminada`;
+  }
+  if (pullRequest && pullRequest.state === "merged" && additionalCommits === null && integration !== "merged") {
+    return `la PR #${pullRequest.number} está integrada, pero no se pudo comprobar si su cabeza corresponde al tip consultado; la integración del tip no está confirmada${workspaceTail}`;
+  }
+  if (pullRequest && pullRequest.state === "open" && integration !== "merged") {
+    return `la PR #${pullRequest.number} está abierta; la integración de la corrección aún no está confirmada${workspaceTail}`;
+  }
+  if (pullRequest && pullRequest.state === "closed" && integration === "not-merged") {
+    return `la PR #${pullRequest.number} se cerró sin integrar; los commits de la corrección siguen pendientes${workspaceTail}`;
+  }
+  if (pullRequest && pullRequest.state === "closed" && integration === "unknown") {
+    return `la PR #${pullRequest.number} se cerró sin integrar; los commits de la corrección no constan integrados y la integración no está confirmada${workspaceTail}`;
+  }
+  const integrated = integration === "merged";
+  const pending = integration === "not-merged";
+  if (integrated && contextStatus.source === "pull-request" && pullRequest) {
+    if (workspace === "clean") {
+      return `la PR #${pullRequest.number} confirma la integración del tip de la corrección; no hay trabajo local pendiente en esta corrección`;
+    }
+    if (workspace === "dirty") {
+      return `la PR #${pullRequest.number} confirma la integración del tip, pero queda trabajo local sin guardar; no retires la carpeta ni des por terminada la sesión`;
+    }
+    return `la PR #${pullRequest.number} confirma la integración del tip, pero no se pudo consultar el estado local; no hay garantía de que sea seguro trasladar o retirar la carpeta`;
+  }
+  if (integrated && contextStatus.workspace === "clean") {
+    return `corrección integrada en ${sourceLabel}; no hay trabajo local pendiente en esta corrección`;
+  }
+  if (integrated && contextStatus.workspace === "dirty") {
+    return `commits integrados en ${sourceLabel}, pero queda trabajo local sin guardar; no retires la carpeta ni des por terminada la sesión`;
+  }
+  if (integrated && contextStatus.workspace === "unknown") {
+    return `commits integrados en ${sourceLabel}, pero no se pudo consultar el estado local; no hay garantía de que sea seguro trasladar o retirar la carpeta`;
+  }
+  if (pending && contextStatus.workspace === "clean") {
+    return `los commits de la corrección no están integrados en ${sourceLabel}; integración pendiente`;
+  }
+  if (pending && contextStatus.workspace === "dirty") {
+    return `los commits no están integrados en ${sourceLabel} y además hay trabajo local sin guardar`;
+  }
+  if (pending && contextStatus.workspace === "unknown") {
+    return `los commits no están integrados en ${sourceLabel} y el estado local no se pudo consultar`;
+  }
+  if (contextStatus.workspace === "dirty") {
+    return "no se pudo demostrar la integración de los commits y hay trabajo local sin guardar";
+  }
+  if (contextStatus.workspace === "unknown") {
+    return "no se pudo confirmar la integración ni consultar el estado local";
+  }
+  return "no se pudo demostrar la integración de los commits; carpeta limpia";
+}
+
+// Procedencia de las refs Git: `null` cuando un fetch correcto permite
+// afirmar frescura; en cualquier otro caso se explicita el motivo.
+function fetchWarning(fetchState) {
+  if (fetchState === "failed") return "no se pudo actualizar origin";
+  if (fetchState === "no-remote") return "sin remoto configurado";
+  if (fetchState !== "ok") return "referencia local sin actualizar (sin --fetch)";
+  return null;
+}
+
+// Advertencias legibles del contexto de corrección: reutiliza las mismas frases
+// que la ficha humana para que el JSON y el texto no diverjan.
+function fixContextWarnings(contextStatus, fetchState) {
+  const warnings = [];
+  if (contextStatus.workspace === "dirty") warnings.push("trabajo local pendiente");
+  if (contextStatus.workspace === "unknown") warnings.push("estado local desconocido");
+  if (contextStatus.prLookup === "unavailable") warnings.push("información remota no disponible");
+  if (contextStatus.additionalCommits === true) {
+    warnings.push("commits posteriores pendientes de integración");
+  }
+  const fetchPhrase = fetchWarning(fetchState);
+  if (fetchPhrase) warnings.push(fetchPhrase);
+  return warnings;
 }
 
 function planSummary(plan) {
@@ -1128,27 +1572,11 @@ function formatOtherLane(other) {
   const lanePart = other.lane ? other.lane : "sin carril";
   const prPart = other.pr ? ` · #${other.pr}` : "";
   const statePart = other.remoteOnly ? `${other.estado} (origin)` : other.estado;
-  return `- ${other.change} · ${blockPart} · ${lanePart}${prPart} · ${statePart}`;
+  return `- ${other.change} · ${blockPart} · ${lanePart}${prPart} · ${statePart} · ${other.motivo ?? "—"}`;
 }
 
 function formatEstado(rows, command, reason = "—", hint = null, curation = null, extra = {}) {
   const { headerLine = null, others = [] } = extra;
-  // Tabla con anchos fijos: en Markdown vale igual, pero en la terminal
-  // monospaciada deja las columnas alineadas.
-  const header = ["CAMBIO", "TAREAS", "BLOQUE", "CARRIL", "PR", "CI", "ESTADO", "MOTIVO"];
-  const body = rows.length > 0
-    ? rows.map((row) => {
-        const tasks = row.total === 0 ? "—" : `${row.done}/${row.total}`;
-        const lane = row.lane ? `\`${row.lane}\`` : "—";
-        const pr = row.pr ? `#${row.pr}` : row.prUnknown ? "?" : "—";
-        return [`\`${row.change}\``, tasks, row.block, lane, pr, row.ci, row.estado, row.motivo];
-      })
-    : [header.map(() => "—")];
-  const widths = header.map((title, index) =>
-    Math.max(title.length, ...body.map((cells) => cells[index].length)),
-  );
-  const renderRow = (cells) => `| ${cells.map((cell, i) => cell.padEnd(widths[i])).join(" | ")} |`;
-  const table = [renderRow(header), `|${widths.map((w) => "-".repeat(w + 2)).join("|")}|`, ...body.map(renderRow)];
   // Las etiquetas de estado se alinean a la más larga (`[pendiente]`).
   const statusWidth = Math.max(
     ...rows.flatMap((row) => (row.sequence ?? []).map((step) => step.status.length + 2)),
@@ -1176,6 +1604,26 @@ function formatEstado(rows, command, reason = "—", hint = null, curation = nul
   }
   const footer = sections.join("\n\n");
   const prefix = headerLine ? `${headerLine}\n\n` : "";
+  // Sin filas no se dibuja tabla: la cabecera (ficha de corrección o explicación
+  // del contexto) y el pie describen el estado. Una fila de guiones simularía
+  // tareas inexistentes; solo se pinta tabla cuando hay datos reales.
+  if (rows.length === 0) {
+    return `${prefix}\`\`\`text\n${footer}\n\`\`\`\n`;
+  }
+  // Tabla con anchos fijos: en Markdown vale igual, pero en la terminal
+  // monospaciada deja las columnas alineadas.
+  const header = ["CAMBIO", "TAREAS", "BLOQUE", "CARRIL", "PR", "CI", "ESTADO", "MOTIVO"];
+  const body = rows.map((row) => {
+    const tasks = row.total === 0 ? "—" : `${row.done}/${row.total}`;
+    const lane = row.lane ? `\`${row.lane}\`` : "—";
+    const pr = row.pr ? `#${row.pr}` : row.prUnknown ? "?" : "—";
+    return [`\`${row.change}\``, tasks, row.block, lane, pr, row.ci, row.estado, row.motivo];
+  });
+  const widths = header.map((title, index) =>
+    Math.max(title.length, ...body.map((cells) => cells[index].length)),
+  );
+  const renderRow = (cells) => `| ${cells.map((cell, i) => cell.padEnd(widths[i])).join(" | ")} |`;
+  const table = [renderRow(header), `|${widths.map((w) => "-".repeat(w + 2)).join("|")}|`, ...body.map(renderRow)];
   return `${prefix}${table.join("\n")}\n\n\`\`\`text\n${footer}\n\`\`\`\n`;
 }
 
@@ -1199,6 +1647,9 @@ function formatEstadoJson(state) {
     {
       scope: state.scope,
       current: state.current,
+      engine: state.engine,
+      contextStatus: state.contextStatus ?? null,
+      warnings: state.warnings ?? [],
       automation: DOCS_CONFIG.automation,
       rows: state.rows.map(serializeRow),
       others: state.others,
@@ -1232,6 +1683,8 @@ async function buildEstado(historico = false, options = {}) {
   const requestedScope = options.scope ?? "auto";
   const requestedChange = options.laneChange ?? null;
   const requestedBlock = options.laneBlock ?? null;
+  // Procedencia de las refs Git compartida por la ficha humana y `warnings`.
+  const fetchState = options.fetchState ?? "not-requested";
   const gitCtx = resolveGitContext(options.cwd ?? process.cwd());
   const mainChangesDir = path.join(gitCtx.mainRoot, DOCS_CONFIG.changesDir);
   const currentChangesDir = path.join(gitCtx.currentWorktree, DOCS_CONFIG.changesDir);
@@ -1522,12 +1975,14 @@ async function buildEstado(historico = false, options = {}) {
     lane: row.lane,
     pr: row.pr,
     estado: row.estado,
+    motivo: row.motivo,
     remoteOnly: Boolean(row.remoteOnly),
   });
 
   let rows = allRows;
   let others = [];
   let headerLine = null;
+  let contextStatus = null;
   let command;
   let reason;
   let current = {
@@ -1569,17 +2024,62 @@ async function buildEstado(historico = false, options = {}) {
       reason = "copia congelada de revisión (solo lectura)";
     } else if (effectiveScope === "detached") {
       headerLine = "CARRIL: — (HEAD detached)";
-      reason = "HEAD detached; resuelve el rebase o vuelve a una rama antes de continuar";
+      // Un HEAD desacoplado no demuestra que haya un rebase en curso.
+      reason = "HEAD está desacoplado (detached); no implica un rebase en curso. Vuelve a una rama para continuar";
     } else if (effectiveScope === "fix") {
-      const fixPr = pullRequestFor(ctx.branch, prs);
-      const fixCi = fixPr ? ciState(fixPr.number, ctx.branch) : prs === null ? "?" : "—";
-      const fixDirty = laneDirty(ctx.branch, worktrees);
+      const fixContext = fixContextStatus(
+        ctx.branch,
+        worktrees.get(ctx.branch) ?? ctx.worktree,
+      );
+      contextStatus = fixContext.status;
+      const sourceLabel =
+        contextStatus.source === "pull-request"
+          ? `la PR #${contextStatus.pullRequest.number}`
+          : contextStatus.source === "origin-main"
+            ? `origin/${MAIN_BRANCH}`
+            : MAIN_BRANCH;
       const parts = [ctx.branch];
-      if (fixPr) parts.push(`#${fixPr.number}`);
-      if (fixCi !== "—") parts.push(`CI ${fixCi}`);
-      if (fixDirty === true) parts.push("árbol sucio");
-      headerLine = `URGENCIA: ${parts.join(" · ")}`;
-      reason = "urgencia fuera de OpenSpec (sin secuencia de cambio; registra revisión con trailers Review-*)";
+      if (contextStatus.pullRequest) {
+        const pr = contextStatus.pullRequest;
+        parts.push(`PR #${pr.number} ${PR_STATE_LABEL[pr.state]}`);
+        // CI solo de esta PR y solo si su commit de cabeza es el tip consultado.
+        if (fixContext.prHeadMatchesTip) {
+          const fixCi = ciState(pr.number, ctx.branch);
+          if (fixCi !== "—") parts.push(`CI ${fixCi}`);
+        }
+      } else if (contextStatus.prLookup === "unavailable") {
+        parts.push("información remota no disponible");
+      }
+      if (contextStatus.integration === "merged") {
+        parts.push(
+          contextStatus.source === "pull-request"
+            ? `integrada por la PR #${contextStatus.pullRequest.number}`
+            : `integrada en ${sourceLabel}`,
+        );
+      } else if (contextStatus.integration === "not-merged") {
+        parts.push(`integración pendiente en ${sourceLabel}`);
+      } else {
+        parts.push("integración sin confirmar");
+      }
+      if (contextStatus.additionalCommits === true) {
+        parts.push("commits posteriores pendientes de integración");
+      }
+      if (contextStatus.workspace === "dirty") {
+        parts.push("trabajo local pendiente");
+      } else if (contextStatus.workspace === "unknown") {
+        parts.push("estado local desconocido");
+      } else if (contextStatus.integration === "merged") {
+        parts.push("sin trabajo local pendiente");
+      } else {
+        parts.push("carpeta limpia");
+      }
+      // F09: la procedencia de las refs Git es local; sin `--fetch` no se
+      // afirma que estén actualizadas y no se hace un fetch implícito. Solo un
+      // fetch correcto retira la etiqueta; sin remoto o con fallo se explicita.
+      const fetchPhrase = fetchWarning(fetchState);
+      if (fetchPhrase) parts.push(fetchPhrase);
+      headerLine = `CORRECCIÓN: ${parts.join(" · ")}`;
+      reason = fixReason(contextStatus, sourceLabel);
     } else {
       headerLine = `CARRIL: — (${ctx.branch ?? "sin rama"})`;
       reason = `la rama ${ctx.branch ?? "actual"} no corresponde a ningún carril OpenSpec`;
@@ -1589,9 +2089,24 @@ async function buildEstado(historico = false, options = {}) {
   const archivedNames = await archivedChangeNames(mainChangesDir);
   const hint = historico || effectiveScope !== "all" ? null : archivedHint(archivedNames);
   if (historico && effectiveScope === "all") rows.push(...(await archivedRows(mainChangesDir)));
+  // El motor se identifica por su ruta real y por el modo de entrada: `local`
+  // cuando se ejecuta la copia del propio worktree, `canonical` cuando el
+  // adaptador invocó el motor del árbol principal con `--canonical-status`.
+  // Las advertencias reutilizan las mismas frases que la ficha humana para que
+  // ambas representaciones coincidan.
+  let engineRoot = ROOT;
+  try {
+    engineRoot = realpathSync(ROOT);
+  } catch {
+    engineRoot = ROOT;
+  }
+  const warnings = contextStatus ? fixContextWarnings(contextStatus, fetchState) : [];
   return {
     scope: effectiveScope,
     current,
+    engine: { mode: options.engineMode === "canonical" ? "canonical" : "local", root: engineRoot },
+    contextStatus,
+    warnings,
     headerLine,
     rows,
     others,
@@ -1871,6 +2386,31 @@ function readCliFlagValue(argv, flag) {
   return next;
 }
 
+// `--canonical-status` es el marcador técnico del adaptador `/estado`: solo
+// acompaña a una consulta de estado y nunca activa ni redirige acciones de
+// escritura o decisión. Se valida antes de despachar para no ejecutar nada.
+const canonicalStatusFlag = process.argv.includes("--canonical-status");
+if (canonicalStatusFlag) {
+  const conflictingModes = ["--registra", "--cierre", "--plan", "--siguiente", "--decide"].filter(
+    (flag) => process.argv.includes(flag),
+  );
+  if (!process.argv.includes("--estado") || conflictingModes.length > 0) {
+    const detail =
+      conflictingModes.length > 0
+        ? `recibido con ${conflictingModes.join(", ")}`
+        : "falta --estado";
+    console.error(`--canonical-status solo es válido junto con --estado (${detail})`);
+    process.exit(2);
+  }
+}
+
+// Una configuración presente pero inválida no se reemplaza por defaults: se
+// falla cerrado antes de despachar cualquier modo (E08).
+if (CONFIG_ERROR) {
+  console.error(CONFIG_ERROR);
+  process.exit(2);
+}
+
 const registraFlag = process.argv.indexOf("--registra");
 if (registraFlag !== -1) {
   const change = process.argv[registraFlag + 1];
@@ -1951,8 +2491,18 @@ const historicoFlag = process.argv.includes("--historial");
 const fetchFlag = process.argv.includes("--fetch");
 const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
-  const scopeOptions = parseScopeOptions(process.argv);
-  fetchOriginIfRequested(fetchFlag);
+  // La entrada canónica valida antes de `buildEstado`, de cualquier consulta
+  // remota/PR y de `--fetch`; si falla, no hay JSON de éxito ni recomendación.
+  if (canonicalStatusFlag) assertCanonicalStatus();
+  const scopeOptions = {
+    ...parseScopeOptions(process.argv),
+    // La consulta conserva el directorio desde el que se invocó el motor, no la
+    // raíz del script: el adaptador canónico llama al motor principal desde el
+    // worktree original y el foco/avance deben seguir siendo los del worktree.
+    cwd: process.cwd(),
+    engineMode: canonicalStatusFlag ? "canonical" : "local",
+    fetchState: fetchOriginIfRequested(fetchFlag),
+  };
   const state = await buildEstado(historicoFlag, scopeOptions);
   const output = jsonFlag
     ? formatEstadoJson(state)
@@ -2226,8 +2776,10 @@ MOTIVO: ${reason}
 
 const decideFlag = process.argv.indexOf("--decide");
 if (decideFlag !== -1) {
-  const scopeOptions = parseScopeOptions(process.argv);
-  fetchOriginIfRequested(fetchFlag);
+  const scopeOptions = {
+    ...parseScopeOptions(process.argv),
+    fetchState: fetchOriginIfRequested(fetchFlag),
+  };
   const state = await buildEstado(false, scopeOptions);
   const decision = buildDecision(state);
   process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`, () => process.exit(0));
