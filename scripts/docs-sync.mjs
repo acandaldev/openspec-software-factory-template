@@ -43,7 +43,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -582,6 +582,17 @@ function assertCanonicalStatus() {
     reject(`la ruta real del motor (${engineReal}) sale del árbol del repositorio (${mainRoot})`);
   }
 
+  // Lector compartido: se verifica antes de cargarlo o evaluarlo (H13). Una
+  // copia ausente o enlazada fuera del árbol no se sustituye por otra local.
+  const canonicalReader = path.join(mainRoot, "scripts", "artifact-review.mjs");
+  if (lstatOrNull(canonicalReader) === null) {
+    reject(`falta el lector canónico en ${canonicalReader}`);
+  }
+  const readerReal = safeRealpath(canonicalReader);
+  if (!isInsidePath(readerReal, mainRoot)) {
+    reject(`la ruta real del lector (${readerReal}) sale del árbol del repositorio (${mainRoot})`);
+  }
+
   // Mismo repositorio por directorio común normalizado, no por prefijo de ruta.
   const cwd = process.cwd();
   const cwdTop = runCommandIn(cwd, "git", ["rev-parse", "--show-toplevel"]);
@@ -622,6 +633,22 @@ function assertCanonicalStatus() {
   const isVersioned = (relPath) =>
     runCommandIn(mainRoot, "git", ["ls-files", "--error-unmatch", "--", relPath]) !== null ||
     runCommandIn(mainRoot, "git", ["cat-file", "-e", `HEAD:${relPath}`]) !== null;
+  // El lector también debe estar versionado y limpio; no hay fallback a la
+  // copia del worktree. La comprobación es puntual (no transaccional): no
+  // congela el árbol frente a escrituras concurrentes posteriores.
+  if (!isVersioned("scripts/artifact-review.mjs")) {
+    reject("scripts/artifact-review.mjs no está versionado en el árbol principal");
+  }
+  const readerDirty = runCommandIn(mainRoot, "git", [
+    "status",
+    "--porcelain",
+    "--",
+    "scripts/artifact-review.mjs",
+  ]);
+  if (readerDirty === null) reject("no se pudo consultar el estado del lector en el árbol principal");
+  if (readerDirty !== "") {
+    reject(`lector con cambios locales: ${readerDirty.replace(/\n/g, "; ")}`);
+  }
   const cleanPaths = ["scripts/docs-sync.mjs"];
   if (configOnDisk || isVersioned("harness.config.json")) {
     cleanPaths.push("harness.config.json");
@@ -634,6 +661,7 @@ function assertCanonicalStatus() {
   if (dirty !== "") {
     reject(`motor o configuración con cambios locales: ${dirty.replace(/\n/g, "; ")}`);
   }
+  return canonicalReader;
 }
 
 function ghOutput(args) {
@@ -2493,7 +2521,19 @@ const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
   // La entrada canónica valida antes de `buildEstado`, de cualquier consulta
   // remota/PR y de `--fetch`; si falla, no hay JSON de éxito ni recomendación.
-  if (canonicalStatusFlag) assertCanonicalStatus();
+  // El lector se importa solo después de esa validación: una copia alterada no
+  // llega a evaluarse (H13). 2.2 consumirá su decisión; aquí no se activa.
+  if (canonicalStatusFlag) {
+    const canonicalReader = assertCanonicalStatus();
+    try {
+      await import(pathToFileURL(canonicalReader).href);
+    } catch (error) {
+      console.error(
+        `--canonical-status rechazado: no se pudo cargar el lector canónico: ${error.message}`,
+      );
+      process.exit(2);
+    }
+  }
   const scopeOptions = {
     ...parseScopeOptions(process.argv),
     // La consulta conserva el directorio desde el que se invocó el motor, no la

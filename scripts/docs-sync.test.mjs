@@ -14,6 +14,7 @@ import { readArtifactGate } from "./artifact-review.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, "docs-sync.mjs");
+const READER = path.join(HERE, "artifact-review.mjs");
 const CHANGE = "cambio-prueba";
 
 const LONG_RESULT = `texto de resultado muy largo ${"que se repite ".repeat(40)}`.trim();
@@ -1647,6 +1648,7 @@ async function makeParallelLanesProject({ mainBranch = "main" } = {}) {
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   if (mainBranch !== "main") {
     await writeFile(
       path.join(root, "harness.config.json"),
@@ -3479,11 +3481,16 @@ test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", a
 // Proyecto mínimo con rama principal configurable (`docs.mainBranch`), un carril
 // en una ruta con espacios, dos cambios activos y un archivado para
 // `--historial`. El motor del árbol principal es la copia real del script.
-async function makeCanonicalProject({ mainBranch = "trunk", config = undefined } = {}) {
+async function makeCanonicalProject({
+  mainBranch = "trunk",
+  config = undefined,
+  includeReader = true,
+} = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  if (includeReader) await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   if (config === undefined) {
@@ -4160,6 +4167,132 @@ test("E08 la configuración enlazada fuera del repositorio se rechaza por ruta r
   assert.match(linked.stderr, /la ruta real de la configuración .* sale del árbol del repositorio/);
   assert.equal(linked.stdout, "");
   assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
+});
+
+// ------------------------------------------- 2.1a lector canónico (H13)
+test("H13 la entrada canónica verifica el lector antes de evaluarlo", async (t) => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const readerPath = path.join(root, "scripts", "artifact-review.mjs");
+  const laneReaderPath = path.join(laneDir, "scripts", "artifact-review.mjs");
+  const marker = path.join(root, "lector-evaluado.txt");
+  const laneMarker = path.join(root, "lector-carril-evaluado.txt");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const markerSeen = () => readFile(marker, "utf8").catch(() => null);
+  const fakeReader = (target) =>
+    [
+      'import { writeFileSync } from "node:fs";',
+      `writeFileSync(${JSON.stringify(target)}, "evaluado", "utf8");`,
+      'export function readArtifactGate() { return { state: "clear" }; }',
+      "",
+    ].join("\n");
+
+  // Copia distinta en el carril: un fallback a ella dejaría su propia señal.
+  await writeFile(laneReaderPath, fakeReader(laneMarker), "utf8");
+
+  // Control positivo: lector versionado y limpio. La señal prueba que la carga
+  // dinámica ocurre después de la validación; la consulta sigue siendo canónica.
+  await writeFile(readerPath, fakeReader(marker), "utf8");
+  runGit(["add", "scripts/artifact-review.mjs"]);
+  runGit(["commit", "-m", "test: lector canónico con señal"]);
+  // Idempotencia: dos consultas limpias producen el mismo resultado.
+  for (let run = 0; run < 2; run += 1) {
+    await rm(marker, { force: true });
+    const clean = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.equal(JSON.parse(clean.stdout).engine.mode, "canonical");
+    assert.equal(await markerSeen(), "evaluado", "el lector limpio se evalúa tras validar");
+  }
+
+  // Lector modificado sin preparar: se rechaza antes de evaluarlo.
+  await writeFile(readerPath, `${fakeReader(marker)}\n// alterado sin preparar\n`, "utf8");
+  await rm(marker, { force: true });
+  await rm(laneMarker, { force: true });
+  const unstaged = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(unstaged.status, 2, unstaged.stderr);
+  assert.match(unstaged.stderr, /lector con cambios locales/);
+  assert.equal(unstaged.stdout, "");
+  assert.equal(await markerSeen(), null, "una copia alterada no llega a evaluarse");
+  assert.equal(await readFile(laneMarker, "utf8").catch(() => null), null);
+  runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+
+  // Lector modificado y preparado: mismo rechazo sin señal.
+  await writeFile(readerPath, `${fakeReader(marker)}\n// alterado preparado\n`, "utf8");
+  runGit(["add", "scripts/artifact-review.mjs"]);
+  await rm(marker, { force: true });
+  const staged = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(staged.status, 2, staged.stderr);
+  assert.match(staged.stderr, /lector con cambios locales/);
+  assert.equal(staged.stdout, "");
+  assert.equal(await markerSeen(), null, "una copia preparada no llega a evaluarse");
+  runGit(["reset", "--", "scripts/artifact-review.mjs"]);
+  runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+
+  // Lector ausente: falla cerrado y no carga la copia del carril.
+  await rm(readerPath);
+  await rm(marker, { force: true });
+  const missing = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.match(missing.stderr, /falta el lector canónico/);
+  assert.equal(missing.stdout, "");
+  assert.equal(await markerSeen(), null);
+  assert.equal(await readFile(laneMarker, "utf8").catch(() => null), null);
+  runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+
+  // Lector presente pero no versionado: se rechaza por la variante del índice.
+  // Se usa un proyecto donde el lector nunca estuvo en HEAD (git rm --cached no
+  // basta: HEAD conserva la versión y el guard la considera versionada).
+  const loose = await makeCanonicalProject({ includeReader: false });
+  await writeFile(path.join(loose.root, "scripts", "artifact-review.mjs"), fakeReader(marker), "utf8");
+  await rm(marker, { force: true });
+  const untracked = spawnSync(
+    process.execPath,
+    [path.join(loose.root, "scripts", "docs-sync.mjs"), "--estado", "--canonical-status", "--json"],
+    {
+      cwd: loose.laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(untracked.status, 2, untracked.stderr);
+  assert.match(untracked.stderr, /scripts\/artifact-review\.mjs no está versionado en el árbol principal/);
+  assert.equal(untracked.stdout, "");
+  assert.equal(await markerSeen(), null, "una copia no versionada no llega a evaluarse");
+
+  // Lector enlazado fuera de la raíz permitida: no se sigue el enlace. En
+  // Windows sin privilegio de enlace de fichero queda cubierto en POSIX/CI.
+  await t.test("lector enlazado fuera del árbol", async (sub) => {
+    const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-lector-externo-"));
+    const externalReader = path.join(externalDir, "artifact-review.mjs");
+    await writeFile(externalReader, fakeReader(marker), "utf8");
+    await rm(readerPath);
+    try {
+      await symlink(externalReader, readerPath, "file");
+    } catch (error) {
+      if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) {
+        sub.skip(
+          `Windows sin privilegio de enlace simbólico de fichero (${error.code}): el guard de ruta real del lector queda cubierto en POSIX/CI`,
+        );
+        runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+        return;
+      }
+      throw error;
+    }
+    await rm(marker, { force: true });
+    const linked = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+    assert.equal(linked.status, 2, linked.stderr);
+    assert.match(linked.stderr, /la ruta real del lector .* sale del árbol del repositorio/);
+    assert.equal(linked.stdout, "");
+    assert.equal(await markerSeen(), null, "no se sigue el enlace ni se evalúa la copia externa");
+    await rm(readerPath, { force: true });
+    runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+  });
 });
 
 // --- Lector puro de la puerta de artefactos (scripts/artifact-review.mjs) ---
