@@ -81,9 +81,17 @@ Gestiona el ciclo de vida físico de los carriles de bloque (`paralelo/<cambio>-
 
 | Subcomando | Qué hace |
 |---|---|
-| `open <cambio> <bloque>` | 1) Comprueba `artefactos = APROBADO` en `tasks.md`. 2) Sincroniza `main` con `origin/main` (si `main` está adelantado exclusivamente con `openspec/changes/<cambio>/`, hace auto-push seguro). 3) Detecta colisiones de `> Dominios:` contra otros carriles abiertos (locales o en `origin/*`) según `automation.domainCollision`. 4) Retira worktrees ya mergeados del mismo cambio. 5) Crea el worktree y enlaza `worktree.sharedDirs` en modo `--strict` con rollback automático si falla. |
+| `open <cambio> <bloque>` | 1) Preflight de la puerta de artefactos antes de cualquier efecto (ver más abajo). 2) Sincroniza `main` con `origin/main` (si `main` está adelantado exclusivamente con `openspec/changes/<cambio>/`, hace auto-push seguro) y revalida la puerta si actualizó la base. 3) Valida el plan del cambio y que el bloque tenga tareas pendientes y listas. 4) Detecta colisiones de `> Dominios:` contra otros carriles abiertos (locales o en `origin/*`) según `automation.domainCollision`. 5) Retira worktrees ya mergeados del mismo cambio. 6) Crea el worktree y enlaza `worktree.sharedDirs` en modo `--strict` con rollback automático si falla. |
 | `close <cambio> [bloque]` | Desenlaza directorios compartidos, limpia `.codegraph/` si existe (parando daemons para evitar bloqueos en Windows) y retira el worktree/rama si ya está mergeado. |
 | `link <ruta>` / `unlink <ruta>` | Enlaza (junction/symlink) o desenlaza `worktree.sharedDirs` comprobando el hash SHA-256 del lockfile respecto a `main` para no compartir dependencias divergentes. |
+
+### Puerta de artefactos en `open`
+
+Comparte con `/estado` el lector de las tablas `## Hallazgos` y `## Revisiones` y falla cerrada ante tabla ilegible, hallazgos «Ahora» pendientes, correcciones pendientes de re-revisión o revisión de artefactos que no está en `APROBADO`:
+
+- **Preflight antes de efectos:** evalúa `openspec/changes/<cambio>/tasks.md` en la copia local antes de empujar, actualizar la principal, cerrar el carril anterior o crear rama y worktree (el `fetch` previo solo actualiza referencias remotas). El rechazo sale con diagnóstico (`error: La puerta de artefactos de "<cambio>" …`) sin `PUSH`, `PULL` ni `OPEN`, y conserva el trabajo existente.
+- **Traza ausente:** si el cambio aún no existe en la copia local (publicado solo en `origin`), no hay traza que validar antes de efectos. Con `main` adelantada respecto a `origin/main` se rechaza el push; si procede actualizar, se ejecuta el `PULL main (ff-only)` y decide la revalidación posterior.
+- **Revalidación tras actualizar la base:** después de un `PULL main (ff-only)` se vuelve a evaluar la traza resultante y el diagnóstico añade ` (tras actualizar la base)`. El rechazo ocurre antes de retirar carriles anteriores o crear el nuevo: la base queda actualizada, pero no se crea rama ni worktree.
 
 ---
 
