@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readArtifactGate } from "./artifact-review.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const USAGE =
@@ -408,22 +409,40 @@ function listWorktrees(root) {
   return { byBranch, paths };
 }
 
-function readArtifactReviewApproved(tasksPath) {
-  if (!fs.existsSync(tasksPath)) return false;
-  const lines = fs.readFileSync(tasksPath, "utf8").replace(/\r\n/g, "\n").split("\n");
-  let inRev = false;
-  let verdict = null;
-  for (const line of lines) {
-    if (/^##\s+Revisiones\b/.test(line)) {
-      inRev = true;
-      continue;
-    }
-    if (inRev && /^##\s+/.test(line)) break;
-    if (!inRev) continue;
-    const m = /^\|\s*artefactos\s*\|\s*([^|]+?)\s*\|/.exec(line);
-    if (m) verdict = m[1].trim();
+// Reutiliza el lector compartido: una sola interpretación de Hallazgos y
+// Revisiones para `/estado` y para la apertura de carriles. Falla cerrada ante
+// tabla ilegible, hallazgos «Ahora» o correcciones pendientes de re-revisión.
+function assertArtifactGateOpen(root, changesDir, change, { afterUpdate = false, allowMissing = false } = {}) {
+  const tasksPath = path.join(root, changesDir, change, "tasks.md");
+  if (!fs.existsSync(tasksPath)) {
+    if (allowMissing) return false;
+    throw new Error(
+      `No existe ${path.relative(root, tasksPath)}${afterUpdate ? " tras actualizar la base" : ""}.`,
+    );
   }
-  return verdict !== null && /^aprobado\b/i.test(verdict);
+  const gate = readArtifactGate(fs.readFileSync(tasksPath, "utf8"));
+  const suffix = afterUpdate ? " (tras actualizar la base)" : "";
+  if (gate.state === "invalid") {
+    throw new Error(
+      `La puerta de artefactos de "${change}" no puede evaluarse: tabla de hallazgos ilegible (${gate.findings.problem ?? "no permite identificar alcance y disposición"})${suffix}.`,
+    );
+  }
+  if (gate.state === "blocked") {
+    throw new Error(
+      `La puerta de artefactos de "${change}" está bloqueada: hallazgos «Ahora» pendientes de corrección (${gate.findings.blockIds.join(", ")})${suffix}.`,
+    );
+  }
+  if (gate.state === "pending-review") {
+    throw new Error(
+      `La puerta de artefactos de "${change}" exige re-revisión: hallazgos corregidos pendientes de revisión (${gate.findings.pendingIds.join(", ")})${suffix}.`,
+    );
+  }
+  if (gate.state === "review-required") {
+    throw new Error(
+      `La revisión de artefactos de "${change}" no está en APROBADO; ejecuta /openspec-review ${change}${suffix}.`,
+    );
+  }
+  return true;
 }
 
 function parseBlockDomains(tasksText, blockNum) {
@@ -549,6 +568,15 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
   if (hasOrigin && !noFetch) {
     gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
   }
+
+  // Puerta local antes de cualquier efecto sobre main (push, pull), sobre el
+  // carril anterior (cierre) o sobre el nuevo (rama y worktree). El fetch solo
+  // actualiza la referencia remota y no altera la traza evaluada. Si el cambio
+  // aún no existe en esta copia (publicado solo en origin), no hay traza local
+  // que validar: la revalidación posterior al pull decide.
+  const localTracePresent = assertArtifactGateOpen(root, changesDir, change, { allowMissing: true });
+
+  let baseUpdated = false;
   if (hasOrigin && refExists(root, `refs/remotes/origin/${mainBranch}`)) {
     const counts = gitMust(
       root,
@@ -557,6 +585,11 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
     );
     const [behind, ahead] = counts.split(/\s+/).map(Number);
     if (ahead !== 0) {
+      if (!localTracePresent) {
+        throw new Error(
+          `No existe ${path.relative(root, path.join(root, changesDir, change, "tasks.md"))}; actualiza ${mainBranch} desde origin antes de abrir el carril.`,
+        );
+      }
       const allowedPrefix = `${changesDir.replace(/\\/g, "/")}/${change}/`;
       const changedFiles =
         behind === 0
@@ -597,18 +630,16 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
           `git pull --ff-only origin ${mainBranch}`,
         );
         console.log(`PULL ${mainBranch} (ff-only)`);
+        baseUpdated = true;
       }
     }
   }
 
-  const tasksPath = path.join(root, changesDir, change, "tasks.md");
-  if (!fs.existsSync(tasksPath)) {
-    throw new Error(`No existe ${path.relative(root, tasksPath)}.`);
-  }
-  if (!readArtifactReviewApproved(tasksPath)) {
-    throw new Error(
-      `La revisión de artefactos de "${change}" no está en APROBADO; ejecuta /openspec-review ${change}.`,
-    );
+  // La base ya se comprobó apta antes de actualizarla; la traza resultante debe
+  // seguir siéndolo antes de tocar carriles anteriores o crear el nuevo.
+  if (baseUpdated) assertArtifactGateOpen(root, changesDir, change, { afterUpdate: true });
+  if (!baseUpdated && !localTracePresent) {
+    throw new Error(`No existe ${path.relative(root, path.join(root, changesDir, change, "tasks.md"))}.`);
   }
 
   const docsSync = path.join(root, "scripts", "docs-sync.mjs");

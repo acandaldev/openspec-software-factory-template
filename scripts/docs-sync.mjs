@@ -43,7 +43,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -582,6 +582,17 @@ function assertCanonicalStatus() {
     reject(`la ruta real del motor (${engineReal}) sale del árbol del repositorio (${mainRoot})`);
   }
 
+  // Lector compartido: se verifica antes de cargarlo o evaluarlo (H13). Una
+  // copia ausente o enlazada fuera del árbol no se sustituye por otra local.
+  const canonicalReader = path.join(mainRoot, "scripts", "artifact-review.mjs");
+  if (lstatOrNull(canonicalReader) === null) {
+    reject(`falta el lector canónico en ${canonicalReader}`);
+  }
+  const readerReal = safeRealpath(canonicalReader);
+  if (!isInsidePath(readerReal, mainRoot)) {
+    reject(`la ruta real del lector (${readerReal}) sale del árbol del repositorio (${mainRoot})`);
+  }
+
   // Mismo repositorio por directorio común normalizado, no por prefijo de ruta.
   const cwd = process.cwd();
   const cwdTop = runCommandIn(cwd, "git", ["rev-parse", "--show-toplevel"]);
@@ -622,6 +633,22 @@ function assertCanonicalStatus() {
   const isVersioned = (relPath) =>
     runCommandIn(mainRoot, "git", ["ls-files", "--error-unmatch", "--", relPath]) !== null ||
     runCommandIn(mainRoot, "git", ["cat-file", "-e", `HEAD:${relPath}`]) !== null;
+  // El lector también debe estar versionado y limpio; no hay fallback a la
+  // copia del worktree. La comprobación es puntual (no transaccional): no
+  // congela el árbol frente a escrituras concurrentes posteriores.
+  if (!isVersioned("scripts/artifact-review.mjs")) {
+    reject("scripts/artifact-review.mjs no está versionado en el árbol principal");
+  }
+  const readerDirty = runCommandIn(mainRoot, "git", [
+    "status",
+    "--porcelain",
+    "--",
+    "scripts/artifact-review.mjs",
+  ]);
+  if (readerDirty === null) reject("no se pudo consultar el estado del lector en el árbol principal");
+  if (readerDirty !== "") {
+    reject(`lector con cambios locales: ${readerDirty.replace(/\n/g, "; ")}`);
+  }
   const cleanPaths = ["scripts/docs-sync.mjs"];
   if (configOnDisk || isVersioned("harness.config.json")) {
     cleanPaths.push("harness.config.json");
@@ -634,6 +661,7 @@ function assertCanonicalStatus() {
   if (dirty !== "") {
     reject(`motor o configuración con cambios locales: ${dirty.replace(/\n/g, "; ")}`);
   }
+  return canonicalReader;
 }
 
 function ghOutput(args) {
@@ -1237,6 +1265,17 @@ function nextTaskCommand(row, plan) {
 }
 
 function rowCommand(row, plan) {
+  // La puerta de artefactos manda: `Ahora` o una tabla ilegible detienen la
+  // recomendación; una corrección pendiente exige re-revisión aunque el
+  // veredicto anterior estuviera aprobado.
+  const gateState = row.artifactsGate?.state ?? "clear";
+  if (gateState === "invalid" || gateState === "blocked") return "—";
+  if (gateState === "pending-review") {
+    // D4/D5: si el contador automático de rondas exige decisión humana, la
+    // re-revisión no se recomienda; humano, JSON y decisor comparten la parada.
+    if (row.reviewBlock) return "—";
+    return `/openspec-review ${row.change}`;
+  }
   // El archivo exige la revisión de artefactos aprobada: un cambio completo sin
   // `APROBADO` vuelve a revisión en vez de saltar al archivo.
   if (row.review.status !== "approved") return `/openspec-review ${row.change}`;
@@ -1257,6 +1296,9 @@ function rowCommand(row, plan) {
 function commandReason(row, plan) {
   if (row.estado === "bloqueado" || row.estado === "esperando" || row.estado === "mergear") {
     return row.motivo;
+  }
+  if (row.artifactsGate?.state === "pending-review") {
+    return `hallazgos de artefactos corregidos: pendiente de re-revisión (${formatArtifactFindings(row.artifactsGate.pendingReviewFindings)})`;
   }
   if (row.estado === "aparcado") return "sin tarea lista: revisa dependencias o divide la tarea";
   if (row.review.status !== "approved") {
@@ -1310,11 +1352,17 @@ function userSequence(row, plan) {
   const nextBlock = next?.bloque;
   const unmergedBlocks = row.unmergedBlocks ?? [];
   const blockPrs = row.blockPrs ?? new Map();
+  const reviewCommand = `/openspec-review ${row.change}`;
+  // Una revisión aprobada solo cierra su paso cuando la puerta de artefactos
+  // está clara: con `Ahora`, corrección pendiente o tabla ilegible, el paso de
+  // revisión vuelve a quedar pendiente.
+  const reviewClear =
+    row.review.status === "approved" && (row.artifactsGate?.state ?? "clear") === "clear";
   const steps = [
     {
-      command: `/openspec-review ${row.change}`,
-      done: row.review.status === "approved",
-      isNext: row.review.status !== "approved" && row.command === `/openspec-review ${row.change}`,
+      command: reviewCommand,
+      done: reviewClear,
+      isNext: !reviewClear && row.command === reviewCommand,
     },
   ];
   for (const block of blocks) {
@@ -1421,26 +1469,45 @@ function curationPending(memory) {
   return match ? match[1].trim() : null;
 }
 
-// `/openspec-review` deja su veredicto en la tabla `## Revisiones` de tasks.md
-// como una fila con alcance `artefactos`. El estado usa la última fila: solo
-// `APROBADO` deja avanzar; `CAMBIOS NECESARIOS` mantiene la revisión como
-// siguiente paso. Sin fila, la revisión sigue pendiente.
-function readArtifactReview(tasksText) {
-  const lines = tasksText.replace(/\r\n/g, "\n").split("\n");
-  let inRevisiones = false;
-  let verdict = null;
-  for (const line of lines) {
-    if (/^##\s+Revisiones\b/.test(line)) {
-      inRevisiones = true;
-      continue;
-    }
-    if (inRevisiones && /^##\s+/.test(line)) break;
-    if (!inRevisiones) continue;
-    const match = /^\|\s*artefactos\s*\|\s*([^|]+?)\s*\|/.exec(line);
-    if (match) verdict = match[1].trim();
+// Lector compartido de la puerta de artefactos. Se carga una sola vez: la
+// entrada canónica lo importa después de validarlo (H13) y los modos locales
+// usan la copia de su propio motor. No se duplica el parser ni hay fallback a
+// otra copia cuando la canónica falla.
+let artifactGateModule = null;
+
+async function ensureArtifactGate(readerPath = path.join(ROOT, "scripts", "artifact-review.mjs")) {
+  if (artifactGateModule) return artifactGateModule;
+  try {
+    artifactGateModule = await import(pathToFileURL(readerPath).href);
+  } catch (error) {
+    console.error(`no se pudo cargar el lector de artefactos (${readerPath}): ${error.message}`);
+    process.exit(2);
   }
-  if (verdict === null) return { status: "missing", verdict: null };
-  return { status: /^aprobado\b/i.test(verdict) ? "approved" : "changes", verdict };
+  return artifactGateModule;
+}
+
+// Identifica los hallazgos bloqueantes. Un ID repetido en varias filas o rondas
+// se distingue con la ronda cuando consta y, si no, con la posición de la fila.
+function formatArtifactFindings(findings) {
+  const counts = new Map();
+  for (const finding of findings) counts.set(finding.id, (counts.get(finding.id) ?? 0) + 1);
+  return findings
+    .map((finding) => {
+      if ((counts.get(finding.id) ?? 0) === 1) return finding.id;
+      if (finding.round) return `${finding.id} (ronda ${finding.round})`;
+      return `${finding.id} (fila ${finding.position})`;
+    })
+    .join(", ");
+}
+
+function artifactGateSummary(gate) {
+  if (!gate) return null;
+  return {
+    state: gate.state,
+    blockIds: gate.blockIds ?? [],
+    pendingIds: gate.pendingIds ?? [],
+    problem: gate.problem ?? null,
+  };
 }
 
 // Lee la tabla `## Revisiones` para comprobar el último veredicto de cada tarea
@@ -1642,6 +1709,7 @@ function formatEstadoJson(state) {
     command: row.command ?? "—",
     reason: row.reason ?? "—",
     sequence: row.sequence ?? [],
+    artifacts: artifactGateSummary(row.artifactsGate),
   });
   return `${JSON.stringify(
     {
@@ -1680,6 +1748,9 @@ function exitScopeError(message, candidates = []) {
 }
 
 async function buildEstado(historico = false, options = {}) {
+  // La entrada canónica ya validó e importó su lector; aquí solo se consume. En
+  // los modos locales se carga la copia del propio motor.
+  const gateReader = await ensureArtifactGate();
   const requestedScope = options.scope ?? "auto";
   const requestedChange = options.laneChange ?? null;
   const requestedBlock = options.laneBlock ?? null;
@@ -1806,7 +1877,16 @@ async function buildEstado(historico = false, options = {}) {
       (await readFile(path.join(currentChangesDir, change, "tasks.md"), "utf8").catch(() => null));
     if (raw === null) continue;
     const plan = parseTaskPlan(raw, change);
-    const review = readArtifactReview(raw);
+    const gate = gateReader.readArtifactGate(raw);
+    const review = { status: gate.review.status, verdict: gate.review.verdict };
+    const artifactsGate = {
+      state: gate.state,
+      blockIds: gate.findings.blockIds,
+      pendingIds: gate.findings.pendingIds,
+      problem: gate.findings.problem,
+      blockedFindings: gate.findings.blockedFindings,
+      pendingReviewFindings: gate.findings.pendingReviewFindings,
+    };
     const taskReviews = readTaskReviews(raw, plan);
     const {
       done,
@@ -1887,6 +1967,12 @@ async function buildEstado(historico = false, options = {}) {
       estado = "mergeado";
       motivo = `carril ya mergeado (cierra el worktree desde ${MAIN_BRANCH})`;
       if (externas.length > 0) motivo = `${motivo}; ${externalPendingReason(externas)}`;
+    } else if (artifactsGate.state === "invalid") {
+      estado = "bloqueado";
+      motivo = `tabla de hallazgos ilegible: ${artifactsGate.problem ?? "no permite identificar alcance y disposición"}`;
+    } else if (artifactsGate.state === "blocked") {
+      estado = "bloqueado";
+      motivo = `hallazgos de artefactos «Ahora» pendientes de corrección (${formatArtifactFindings(artifactsGate.blockedFindings)})`;
     } else if (reviewBlock) {
       estado = "bloqueado";
       motivo =
@@ -1949,6 +2035,8 @@ async function buildEstado(historico = false, options = {}) {
       mergeBlock,
       blockPrs,
       review,
+      reviewBlock,
+      artifactsGate,
       pendingHardReview,
       blockLane,
       needsLane,
@@ -2493,7 +2581,20 @@ const jsonFlag = process.argv.includes("--json");
 if (estadoFlag !== -1) {
   // La entrada canónica valida antes de `buildEstado`, de cualquier consulta
   // remota/PR y de `--fetch`; si falla, no hay JSON de éxito ni recomendación.
-  if (canonicalStatusFlag) assertCanonicalStatus();
+  // El lector se importa solo después de esa validación: una copia alterada no
+  // llega a evaluarse (H13). Su decisión se consume después en `buildEstado`,
+  // compartida por la consulta y el decisor, sin adelantar la carga.
+  if (canonicalStatusFlag) {
+    const canonicalReader = assertCanonicalStatus();
+    try {
+      artifactGateModule = await import(pathToFileURL(canonicalReader).href);
+    } catch (error) {
+      console.error(
+        `--canonical-status rechazado: no se pudo cargar el lector canónico: ${error.message}`,
+      );
+      process.exit(2);
+    }
+  }
   const scopeOptions = {
     ...parseScopeOptions(process.argv),
     // La consulta conserva el directorio desde el que se invocó el motor, no la
@@ -2622,6 +2723,7 @@ function buildDecision(state) {
     reason: state.reason,
     command: state.command,
     automation,
+    artifacts: null,
   };
 
   if (state.rows.length === 0) {
@@ -2655,6 +2757,7 @@ function buildDecision(state) {
     block: activeBlock,
     command: row.command,
     reason: row.reason,
+    artifacts: artifactGateSummary(row.artifactsGate),
     ...patch,
   });
 
@@ -2670,6 +2773,16 @@ function buildDecision(state) {
       action: row.remoteOnly ? "noop" : "wait-ci",
       reason: row.motivo,
       command: "—",
+    });
+  }
+  if (row.artifactsGate?.state === "pending-review") {
+    return withRow({
+      state: "artifacts-pending",
+      action: "review-artifacts",
+      level: "HARD",
+      model: modelForLevel("review", "HARD"),
+      command: `/openspec-review ${row.change}`,
+      reason: `hallazgos de artefactos corregidos: pendiente de re-revisión (${formatArtifactFindings(row.artifactsGate.pendingReviewFindings)})`,
     });
   }
   if (row.review.status !== "approved") {

@@ -10,9 +10,11 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readArtifactGate } from "./artifact-review.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, "docs-sync.mjs");
+const READER = path.join(HERE, "artifact-review.mjs");
 const CHANGE = "cambio-prueba";
 
 const LONG_RESULT = `texto de resultado muy largo ${"que se repite ".repeat(40)}`.trim();
@@ -383,6 +385,7 @@ async function makeEstadoProject() {
   await mkdir(path.join(root, "openspec", "changes", "completo"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes", "pendiente"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "MEMORY.md"), ESTADO_MEMORY, "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
@@ -526,6 +529,7 @@ async function makeEstadoProjectSoloCura() {
   await mkdir(path.join(root, "docs"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(
     path.join(root, "MEMORY.md"),
@@ -558,6 +562,7 @@ async function makeEstadoProjectNuevo() {
   await mkdir(path.join(root, "docs"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes", "nuevo"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(
     path.join(root, "MEMORY.md"),
@@ -764,6 +769,7 @@ async function makeEstadoProjectVacio() {
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   await writeFile(path.join(root, "MEMORY.md"), "# Memoria\n", "utf8");
   spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
   return root;
@@ -1646,6 +1652,7 @@ async function makeParallelLanesProject({ mainBranch = "main" } = {}) {
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   if (mainBranch !== "main") {
     await writeFile(
       path.join(root, "harness.config.json"),
@@ -3478,11 +3485,16 @@ test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", a
 // Proyecto mínimo con rama principal configurable (`docs.mainBranch`), un carril
 // en una ruta con espacios, dos cambios activos y un archivado para
 // `--historial`. El motor del árbol principal es la copia real del script.
-async function makeCanonicalProject({ mainBranch = "trunk", config = undefined } = {}) {
+async function makeCanonicalProject({
+  mainBranch = "trunk",
+  config = undefined,
+  includeReader = true,
+} = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  if (includeReader) await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   if (config === undefined) {
@@ -4159,4 +4171,1677 @@ test("E08 la configuración enlazada fuera del repositorio se rechaza por ruta r
   assert.match(linked.stderr, /la ruta real de la configuración .* sale del árbol del repositorio/);
   assert.equal(linked.stdout, "");
   assert.equal(runGit(["symbolic-ref", "--short", "HEAD"]), "trunk");
+});
+
+// ------------------------------------------- 2.1a lector canónico (H13)
+test("H13 la entrada canónica verifica el lector antes de evaluarlo", async (t) => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const readerPath = path.join(root, "scripts", "artifact-review.mjs");
+  const laneReaderPath = path.join(laneDir, "scripts", "artifact-review.mjs");
+  const marker = path.join(root, "lector-evaluado.txt");
+  const laneMarker = path.join(root, "lector-carril-evaluado.txt");
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [engine, ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const markerSeen = () => readFile(marker, "utf8").catch(() => null);
+  const fakeReader = (target) =>
+    [
+      'import { writeFileSync } from "node:fs";',
+      `writeFileSync(${JSON.stringify(target)}, "evaluado", "utf8");`,
+      'export function readArtifactGate() { return { state: "clear", findings: { status: "missing", blockIds: [], pendingIds: [], blockedFindings: [], pendingReviewFindings: [], problem: null }, review: { status: "approved", verdict: "APROBADO" } }; }',
+      "",
+    ].join("\n");
+
+  // Copia distinta en el carril: un fallback a ella dejaría su propia señal.
+  await writeFile(laneReaderPath, fakeReader(laneMarker), "utf8");
+
+  // Control positivo: lector versionado y limpio. La señal prueba que la carga
+  // dinámica ocurre después de la validación; la consulta sigue siendo canónica.
+  await writeFile(readerPath, fakeReader(marker), "utf8");
+  runGit(["add", "scripts/artifact-review.mjs"]);
+  runGit(["commit", "-m", "test: lector canónico con señal"]);
+  // Idempotencia: dos consultas limpias producen el mismo resultado.
+  for (let run = 0; run < 2; run += 1) {
+    await rm(marker, { force: true });
+    const clean = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.equal(JSON.parse(clean.stdout).engine.mode, "canonical");
+    assert.equal(await markerSeen(), "evaluado", "el lector limpio se evalúa tras validar");
+  }
+
+  // Lector modificado sin preparar: se rechaza antes de evaluarlo.
+  await writeFile(readerPath, `${fakeReader(marker)}\n// alterado sin preparar\n`, "utf8");
+  await rm(marker, { force: true });
+  await rm(laneMarker, { force: true });
+  const unstaged = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(unstaged.status, 2, unstaged.stderr);
+  assert.match(unstaged.stderr, /lector con cambios locales/);
+  assert.equal(unstaged.stdout, "");
+  assert.equal(await markerSeen(), null, "una copia alterada no llega a evaluarse");
+  assert.equal(await readFile(laneMarker, "utf8").catch(() => null), null);
+  runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+
+  // Lector modificado y preparado: mismo rechazo sin señal.
+  await writeFile(readerPath, `${fakeReader(marker)}\n// alterado preparado\n`, "utf8");
+  runGit(["add", "scripts/artifact-review.mjs"]);
+  await rm(marker, { force: true });
+  const staged = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(staged.status, 2, staged.stderr);
+  assert.match(staged.stderr, /lector con cambios locales/);
+  assert.equal(staged.stdout, "");
+  assert.equal(await markerSeen(), null, "una copia preparada no llega a evaluarse");
+  runGit(["reset", "--", "scripts/artifact-review.mjs"]);
+  runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+
+  // Lector ausente: falla cerrado y no carga la copia del carril.
+  await rm(readerPath);
+  await rm(marker, { force: true });
+  const missing = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.match(missing.stderr, /falta el lector canónico/);
+  assert.equal(missing.stdout, "");
+  assert.equal(await markerSeen(), null);
+  assert.equal(await readFile(laneMarker, "utf8").catch(() => null), null);
+  runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+
+  // Lector presente pero no versionado: se rechaza por la variante del índice.
+  // Se usa un proyecto donde el lector nunca estuvo en HEAD (git rm --cached no
+  // basta: HEAD conserva la versión y el guard la considera versionada).
+  const loose = await makeCanonicalProject({ includeReader: false });
+  await writeFile(path.join(loose.root, "scripts", "artifact-review.mjs"), fakeReader(marker), "utf8");
+  await rm(marker, { force: true });
+  const untracked = spawnSync(
+    process.execPath,
+    [path.join(loose.root, "scripts", "docs-sync.mjs"), "--estado", "--canonical-status", "--json"],
+    {
+      cwd: loose.laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(untracked.status, 2, untracked.stderr);
+  assert.match(untracked.stderr, /scripts\/artifact-review\.mjs no está versionado en el árbol principal/);
+  assert.equal(untracked.stdout, "");
+  assert.equal(await markerSeen(), null, "una copia no versionada no llega a evaluarse");
+
+  // Lector enlazado fuera de la raíz permitida: no se sigue el enlace. En
+  // Windows sin privilegio de enlace de fichero queda cubierto en POSIX/CI.
+  await t.test("lector enlazado fuera del árbol", async (sub) => {
+    const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-lector-externo-"));
+    const externalReader = path.join(externalDir, "artifact-review.mjs");
+    await writeFile(externalReader, fakeReader(marker), "utf8");
+    await rm(readerPath);
+    try {
+      await symlink(externalReader, readerPath, "file");
+    } catch (error) {
+      if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) {
+        sub.skip(
+          `Windows sin privilegio de enlace simbólico de fichero (${error.code}): el guard de ruta real del lector queda cubierto en POSIX/CI`,
+        );
+        runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+        return;
+      }
+      throw error;
+    }
+    await rm(marker, { force: true });
+    const linked = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+    assert.equal(linked.status, 2, linked.stderr);
+    assert.match(linked.stderr, /la ruta real del lector .* sale del árbol del repositorio/);
+    assert.equal(linked.stdout, "");
+    assert.equal(await markerSeen(), null, "no se sigue el enlace ni se evalúa la copia externa");
+    await rm(readerPath, { force: true });
+    runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
+  });
+});
+
+// --- Lector puro de la puerta de artefactos (scripts/artifact-review.mjs) ---
+
+const FINDINGS_HEADER = `| ID | Alcance | Severidad | Dónde | Disposición | Dueño | Ronda |
+|---|---|---|---|---|---|---|`;
+const REVIEWS_HEADER = `| Alcance | Veredicto | Agente | Coste | Fecha y hora |
+|---|---|---|---|---|`;
+
+const APPROVED_REVIEW = `| artefactos | APROBADO · 0 C · 0 W · 1 S | Test/Modelo (high) | ~1k tok | 2026-12-11 18:00 |`;
+const CHANGES_REVIEW = `| artefactos | CAMBIOS NECESARIOS · causa: alcance | Test/Modelo (high) | ~1k tok | 2026-12-11 18:00 |`;
+const DELTA_APPROVED_REVIEW = `| artefactos (delta) | APROBADO · 0 C · 0 W · 0 S | Test/Modelo (high) | ~1k tok | 2026-12-11 19:00 |`;
+const DELTA_CHANGES_REVIEW = `| artefactos (delta) | CAMBIOS NECESARIOS · causa: test | Test/Modelo (high) | ~1k tok | 2026-12-11 19:00 |`;
+
+function tasksForGate({ findings = null, reviews = null } = {}) {
+  const parts = ["# Tareas", ""];
+  if (findings !== null) {
+    parts.push("## Hallazgos", "", FINDINGS_HEADER, ...findings, "");
+  }
+  if (reviews !== null) {
+    parts.push("## Revisiones", "", REVIEWS_HEADER, ...reviews, "");
+  }
+  return parts.join("\n");
+}
+
+function tasksWithFindings(section, reviews = [APPROVED_REVIEW]) {
+  return `# Tareas
+
+## Hallazgos
+
+${section}
+
+## Revisiones
+
+${REVIEWS_HEADER}
+${reviews.join("\n")}
+`;
+}
+
+const VALID_AHORA_FINDINGS = `| ID | Alcance | Disposición |
+|---|---|---|
+| W1 | artefactos | Ahora: pendiente |`;
+const VALID_NON_BLOCKING_FINDINGS = `| ID | Alcance | Disposición |
+|---|---|---|
+| S1 | artefactos | corregido (ronda 1) |`;
+const ILLEGIBLE_FINDINGS = `| ID | Alcance | Severidad | Dónde | Dueño | Ronda |
+|---|---|---|---|---|---|
+| W9 | artefactos | WARNING | tasks.md:10 | coordinador | 1 |`;
+
+// Cinco «Ahora» de alcance exacto y un hallazgo diferido al bloque 2, todos
+// con filas legibles.
+const AHORA_FINDINGS = [
+  "| W1 | artefactos | WARNING | tasks.md:14-16 | Ahora: declarar la cobertura escenario → tarea. | coordinador | 1 |",
+  "| W2 | artefactos | WARNING | tasks.md:14 | Ahora: comprobar los criterios de tamaño de la tarea. | coordinador | 1 |",
+  "| W3 | artefactos | WARNING | specs/ejemplo/spec.md, design.md | Ahora: precisar el escenario de carga. | coordinador | 1 |",
+  "| S1 | artefactos | SUGGESTION | specs/ejemplo/spec.md | Ahora: precisar el aviso en el texto normativo. | coordinador | 1 |",
+  "| S2 | artefactos | SUGGESTION | design.md, tasks.md:7 | Ahora: fijar el inventario vacío válido. | coordinador | 1 |",
+  "| W5 | artefactos | WARNING | specs/ejemplo/spec.md:7-20 | Bloque 2 | implementer bloque 2 | 1 |",
+];
+
+test("artifact-review H01: un «Ahora» bloquea aunque la revisión exacta esté aprobada", () => {
+  const gate = readArtifactGate(tasksForGate({ findings: AHORA_FINDINGS, reviews: [APPROVED_REVIEW] }));
+
+  assert.equal(gate.review.status, "approved");
+  assert.equal(gate.findings.status, "blocked");
+  assert.deepEqual(gate.findings.blockIds, ["W1", "W2", "W3", "S1", "S2"]);
+  assert.deepEqual(gate.findings.pendingIds, []);
+  assert.equal(gate.state, "blocked");
+});
+
+test("artifact-review H02: una corrección pendiente exige re-revisión", () => {
+  const gate = readArtifactGate(
+    tasksForGate({
+      findings: [
+        "| W1 | artefactos | WARNING | design.md:15 | corregido (pendiente de revisión) | coordinador | 1 |",
+        "| W2 | artefactos | WARNING | tasks.md:16 | Corregido (Pendiente de Revisión): queda la re-revisión | coordinador | 1 |",
+        "| W3 | artefactos | WARNING | tasks.md:17 | corregido (revisión aprobada): ya cerrado | coordinador | 2 |",
+      ],
+      reviews: [APPROVED_REVIEW],
+    }),
+  );
+
+  assert.equal(gate.findings.status, "pending-review");
+  assert.deepEqual(gate.findings.pendingIds, ["W1", "W2"]);
+  assert.deepEqual(gate.findings.blockIds, []);
+  assert.equal(gate.state, "pending-review");
+});
+
+test("artifact-review H03: la corrección aprobada y cerrada deja la puerta clara", () => {
+  const gate = readArtifactGate(
+    tasksForGate({
+      findings: [
+        "| W1 | artefactos | WARNING | design.md:15 | corregido (revisión aprobada): fila conservada | coordinador | 2 |",
+        "| W2 | artefactos | WARNING | tasks.md:16 | CORREGIDO (REVISIÓN APROBADA): sin pendientes | coordinador | 2 |",
+      ],
+      reviews: [CHANGES_REVIEW, APPROVED_REVIEW],
+    }),
+  );
+
+  assert.equal(gate.findings.status, "clear");
+  assert.equal(gate.review.status, "approved");
+  assert.deepEqual(gate.findings.blockIds, []);
+  assert.deepEqual(gate.findings.pendingIds, []);
+  assert.equal(gate.state, "clear");
+});
+
+test("artifact-review H04: revisión ausente o CAMBIOS NECESARIOS conserva su puerta", () => {
+  const absent = readArtifactGate(tasksForGate());
+  assert.equal(absent.review.status, "missing");
+  assert.equal(absent.findings.status, "missing");
+  assert.equal(absent.state, "review-required");
+
+  const changes = readArtifactGate(tasksForGate({ findings: [], reviews: [CHANGES_REVIEW] }));
+  assert.equal(changes.review.status, "changes");
+  assert.equal(changes.findings.status, "empty");
+  assert.equal(changes.state, "review-required");
+});
+
+test("artifact-review H05/H17: otros alcances y disposiciones no bloqueantes no inventan bloqueo", () => {
+  const gate = readArtifactGate(
+    tasksForGate({
+      findings: [
+        "| W1 | artefactos | WARNING | tasks.md:18 | corregido (ronda 1) | coordinador | 1 |",
+        "| W2 | artefactos | WARNING | tasks.md:18 | corregido (ronda 12): explicación posterior | coordinador | 2 |",
+        "| W3 | artefactos | WARNING | tasks.md:10-17 | Bloque 2 | implementer bloque 2 | 1 |",
+        "| W4 | artefactos | WARNING | tasks.md:11 | Después | coordinador | 1 |",
+        "| W5 | artefactos | WARNING | tasks.md:12 | Fuera (sin riesgo demostrado) | coordinador | 1 |",
+        "| W6 | artefactos | WARNING | tasks.md:13 | en curso | coordinador | 1 |",
+        "| W7 | artefactos | WARNING | tasks.md:14 | desconocida | coordinador | 1 |",
+        "| S1 | 1.1 | SUGGESTION | x | Ahora: de otro alcance | coordinador | 1 |",
+        "| S2 | implementación | SUGGESTION | tasks.md:20 | Ahora: de otro alcance | coordinador | 1 |",
+        "| S3 | artefactos (delta) | SUGGESTION | tasks.md:21 | Ahora: no es alcance exacto | coordinador | 1 |",
+        "| S4 | 1.2 | SUGGESTION | tasks.md:22 |  | coordinador | 1 |",
+      ],
+      reviews: [APPROVED_REVIEW],
+    }),
+  );
+
+  assert.equal(gate.findings.status, "clear");
+  assert.deepEqual(gate.findings.blockIds, []);
+  assert.deepEqual(gate.findings.pendingIds, []);
+  assert.equal(gate.state, "clear");
+});
+
+test("artifact-review H06: la revisión exacta aprobada manda frente a un delta posterior", () => {
+  const approvedThenDelta = readArtifactGate(
+    tasksForGate({ reviews: [APPROVED_REVIEW, DELTA_CHANGES_REVIEW] }),
+  );
+  assert.equal(approvedThenDelta.review.status, "approved");
+  assert.equal(approvedThenDelta.state, "clear");
+
+  const changesThenDelta = readArtifactGate(
+    tasksForGate({ reviews: [CHANGES_REVIEW, DELTA_APPROVED_REVIEW] }),
+  );
+  assert.equal(changesThenDelta.review.status, "changes");
+  assert.equal(changesThenDelta.state, "review-required");
+
+  const onlyDelta = readArtifactGate(tasksForGate({ reviews: [DELTA_APPROVED_REVIEW] }));
+  assert.equal(onlyDelta.review.status, "missing");
+  assert.equal(onlyDelta.state, "review-required");
+});
+
+test("artifact-review H06: una traza histórica sin tabla de hallazgos conserva su criterio", () => {
+  const gate = readArtifactGate(tasksForGate({ reviews: [APPROVED_REVIEW] }));
+  assert.equal(gate.findings.status, "missing");
+  assert.equal(gate.state, "clear");
+});
+
+test("artifact-review H11: un «Ahora» prevalece sobre revisión ausente o CAMBIOS NECESARIOS", () => {
+  const absent = readArtifactGate(tasksForGate({ findings: AHORA_FINDINGS }));
+  assert.equal(absent.state, "blocked");
+  assert.equal(absent.review.status, "missing");
+
+  const changes = readArtifactGate(
+    tasksForGate({ findings: AHORA_FINDINGS, reviews: [CHANGES_REVIEW] }),
+  );
+  assert.equal(changes.state, "blocked");
+  assert.equal(changes.review.status, "changes");
+});
+
+test("artifact-review H12: tabla ilegible o fila de artefactos sin disposición falla cerrada", () => {
+  const unreadableHeader = `# Tareas
+
+## Hallazgos
+
+| ID | Alcance | Severidad | Dónde | Dueño | Ronda |
+|---|---|---|---|---|---|
+| W1 | artefactos | WARNING | tasks.md:10 | coordinador | 1 |
+
+## Revisiones
+
+${REVIEWS_HEADER}
+${APPROVED_REVIEW}
+`;
+  const unreadable = readArtifactGate(unreadableHeader);
+  assert.equal(unreadable.findings.status, "invalid");
+  assert.match(unreadable.findings.problem, /no permite identificar alcance y disposición/);
+  assert.equal(unreadable.state, "invalid");
+
+  const emptyDisposition = readArtifactGate(
+    tasksForGate({
+      findings: ["| W1 | artefactos | WARNING | tasks.md:10 |  | coordinador | 1 |"],
+      reviews: [APPROVED_REVIEW],
+    }),
+  );
+  assert.equal(emptyDisposition.findings.status, "invalid");
+  assert.match(emptyDisposition.findings.problem, /fila W1 de artefactos no declara disposición/);
+  assert.equal(emptyDisposition.state, "invalid");
+});
+
+test("artifact-review H12: ausencia de tabla y tabla válida sin filas no bloquean", () => {
+  const absent = readArtifactGate(tasksForGate({ reviews: [APPROVED_REVIEW] }));
+  assert.equal(absent.findings.status, "missing");
+  assert.equal(absent.state, "clear");
+
+  const empty = readArtifactGate(tasksForGate({ findings: [], reviews: [APPROVED_REVIEW] }));
+  assert.equal(empty.findings.status, "empty");
+  assert.equal(empty.state, "clear");
+});
+
+test("artifact-review W1: una tabla aislada sin separador válido falla cerrada", () => {
+  const noSeparator = readArtifactGate(
+    tasksWithFindings(`| ID | Alcance | Disposición |
+| W1 | artefactos | Ahora: pendiente |`),
+  );
+  assert.equal(noSeparator.findings.status, "invalid");
+  assert.notEqual(noSeparator.findings.status, "missing");
+  assert.notEqual(noSeparator.findings.status, "clear");
+  assert.match(noSeparator.findings.problem, /no permite identificar alcance y disposición/);
+  assert.equal(noSeparator.state, "invalid");
+
+  const invalidSeparator = readArtifactGate(
+    tasksWithFindings(`| ID | Alcance | Disposición |
+| --- | nope | --- |
+| W1 | artefactos | Ahora: pendiente |`),
+  );
+  assert.equal(invalidSeparator.findings.status, "invalid");
+  assert.notEqual(invalidSeparator.findings.status, "missing");
+  assert.notEqual(invalidSeparator.findings.status, "clear");
+  assert.equal(invalidSeparator.state, "invalid");
+});
+
+test("artifact-review D2: «Ahora» se reconoce al inicio, como palabra completa y sin distinguir mayúsculas", () => {
+  const gate = readArtifactGate(
+    tasksForGate({
+      findings: [
+        "| S1 | artefactos | SUGGESTION | x | AHORA: mayúsculas | coordinador | 1 |",
+        "| S2 | artefactos | SUGGESTION | x | Ahoras: prefijo de otra palabra | coordinador | 1 |",
+        "| S3 | artefactos | SUGGESTION | x | corregido (Pendiente de Revisión): re-revisión | coordinador | 1 |",
+        "| S4 | artefactos | SUGGESTION | x | pendiente Ahora: no está al inicio | coordinador | 1 |",
+      ],
+      reviews: [APPROVED_REVIEW],
+    }),
+  );
+
+  assert.deepEqual(gate.findings.blockIds, ["S1"]);
+  assert.deepEqual(gate.findings.pendingIds, ["S3"]);
+  assert.equal(gate.state, "blocked");
+});
+
+test("artifact-review D3: una revisión histórica sin cabecera reconocible conserva su veredicto", () => {
+  const legacy = `# Tareas
+
+## Revisiones
+
+| artefactos | APROBADO · 0 C · 0 W · 1 S | Test/Modelo (high) | ~1k tok | 2026-12-01 23:30 |
+`;
+  const gate = readArtifactGate(legacy);
+  assert.equal(gate.review.status, "approved");
+  assert.equal(gate.state, "clear");
+});
+
+test("artifact-review W1: reconoce la revisión en una segunda tabla con cabecera", () => {
+  const text = `# Tareas
+
+## Revisiones
+
+| Alcance | Veredicto | Agente |
+|---|---|---|
+| 1.1 | CAMBIOS NECESARIOS · causa: test | Test/Modelo (high) |
+
+| Alcance | Veredicto | Agente |
+|---|---|---|
+| artefactos (delta) | CAMBIOS NECESARIOS · causa: test | Test/Modelo (high) |
+| artefactos | APROBADO · 0 C · 0 W · 1 S | Test/Modelo (high) |
+`;
+  const gate = readArtifactGate(text);
+
+  assert.equal(gate.review.status, "approved");
+  assert.equal(gate.review.verdict, "APROBADO · 0 C · 0 W · 1 S");
+  assert.equal(gate.state, "clear");
+});
+
+test("artifact-review W1: reconoce filas de artefactos en una segunda tabla sin cabecera", () => {
+  const text = `# Tareas
+
+## Revisiones
+
+| Alcance | Veredicto | Agente |
+|---|---|---|
+| 1.1 | APROBADO · 0 C · 0 W · 1 S | Test/Modelo (high) |
+
+| artefactos | CAMBIOS NECESARIOS · causa: alcance |
+`;
+  const gate = readArtifactGate(text);
+
+  assert.equal(gate.review.status, "changes");
+  assert.equal(gate.review.verdict, "CAMBIOS NECESARIOS · causa: alcance");
+  assert.equal(gate.state, "review-required");
+});
+
+test("artifact-review W1: un delta en una tabla posterior no sustituye la revisión exacta", () => {
+  const approvedThenDelta = readArtifactGate(`# Tareas
+
+## Revisiones
+
+| Alcance | Veredicto |
+|---|---|
+| artefactos | APROBADO · 0 C · 0 W · 1 S |
+
+| Alteración | Valor |
+|---|---|
+| artefactos (delta) | APROBADO · 0 C · 0 W · 0 S |
+`);
+  assert.equal(approvedThenDelta.review.status, "approved");
+  assert.equal(approvedThenDelta.state, "clear");
+
+  const changesThenDelta = readArtifactGate(`# Tareas
+
+## Revisiones
+
+| Alcance | Veredicto |
+|---|---|
+| artefactos | CAMBIOS NECESARIOS · causa: alcance |
+
+| Alteración | Valor |
+|---|---|
+| artefactos (delta) | APROBADO · 0 C · 0 W · 0 S |
+`);
+  assert.equal(changesThenDelta.review.status, "changes");
+  assert.equal(changesThenDelta.state, "review-required");
+});
+
+test("artifact-review S1: IDs repetidos en distintas rondas conservan ronda y posición", () => {
+  const gate = readArtifactGate(
+    tasksForGate({
+      findings: [
+        "| W1 | artefactos | WARNING | x | Ahora: ronda 1 | coordinador | 1 |",
+        "| S1 | artefactos | SUGGESTION | x | corregido (pendiente de revisión) | coordinador | 1 |",
+        "| W1 | artefactos | WARNING | x | Ahora: ronda 2 | coordinador | 2 |",
+        "| S1 | artefactos | SUGGESTION | x | corregido (pendiente de revisión): ronda 2 | coordinador | 2 |",
+      ],
+      reviews: [APPROVED_REVIEW],
+    }),
+  );
+
+  assert.deepEqual(gate.findings.blockIds, ["W1", "W1"]);
+  assert.deepEqual(gate.findings.blockedFindings, [
+    { id: "W1", round: "1", position: 1 },
+    { id: "W1", round: "2", position: 3 },
+  ]);
+  assert.deepEqual(gate.findings.pendingIds, ["S1", "S1"]);
+  assert.deepEqual(gate.findings.pendingReviewFindings, [
+    { id: "S1", round: "1", position: 2 },
+    { id: "S1", round: "2", position: 4 },
+  ]);
+});
+
+test("artifact-review S1: los IDs únicos conservan su comportamiento", () => {
+  const gate = readArtifactGate(
+    tasksForGate({
+      findings: ["| W1 | artefactos | WARNING | x | Ahora: única | coordinador | 1 |"],
+      reviews: [APPROVED_REVIEW],
+    }),
+  );
+
+  assert.deepEqual(gate.findings.blockIds, ["W1"]);
+  assert.deepEqual(gate.findings.blockedFindings, [
+    { id: "W1", round: "1", position: 1 },
+  ]);
+  assert.deepEqual(gate.findings.pendingIds, []);
+  assert.deepEqual(gate.findings.pendingReviewFindings, []);
+  assert.equal(gate.state, "blocked");
+});
+
+test("artifact-review C1-A: una tabla válida con Ahora bloquea (control)", () => {
+  const gate = readArtifactGate(
+    tasksWithFindings(`| Disposición | Alcance | ID |
+|---|---|---|
+| Ahora: pendiente | artefactos | W1 |`),
+  );
+
+  assert.equal(gate.findings.status, "blocked");
+  assert.deepEqual(gate.findings.blockIds, ["W1"]);
+  assert.deepEqual(gate.findings.blockedFindings, [{ id: "W1", round: null, position: 1 }]);
+  assert.equal(gate.state, "blocked");
+});
+
+test("artifact-review C1-B: una segunda tabla válida con Ahora bloquea y agrega IDs y rondas", () => {
+  const section = `| ID | Alcance | Disposición | Ronda |
+|---|---|---|---|
+| S1 | artefactos | corregido (pendiente de revisión) | 1 |
+
+| Disposición | Ronda | ID | Alcance |
+|---|---|---|---|
+| Ahora: pendiente | 2 | W1 | artefactos |`;
+  const gate = readArtifactGate(tasksWithFindings(section));
+
+  assert.equal(gate.findings.status, "blocked");
+  assert.deepEqual(gate.findings.blockIds, ["W1"]);
+  assert.deepEqual(gate.findings.pendingIds, ["S1"]);
+  assert.deepEqual(gate.findings.blockedFindings, [{ id: "W1", round: "2", position: 2 }]);
+  assert.deepEqual(gate.findings.pendingReviewFindings, [{ id: "S1", round: "1", position: 1 }]);
+  assert.equal(gate.state, "blocked");
+});
+
+test("artifact-review C1-C/D/E/F: cualquier tabla de hallazgos ilegible falla cerrada", () => {
+  const illegibleThenAhora = readArtifactGate(
+    tasksWithFindings(`${ILLEGIBLE_FINDINGS}\n\n${VALID_AHORA_FINDINGS}`),
+  );
+  assert.equal(illegibleThenAhora.findings.status, "invalid");
+  assert.match(illegibleThenAhora.findings.problem, /no permite identificar alcance y disposición/);
+  assert.equal(illegibleThenAhora.state, "invalid");
+
+  const illegibleThenClear = readArtifactGate(
+    tasksWithFindings(`${ILLEGIBLE_FINDINGS}\n\n${VALID_NON_BLOCKING_FINDINGS}`),
+  );
+  assert.equal(illegibleThenClear.findings.status, "invalid");
+  assert.equal(illegibleThenClear.state, "invalid");
+
+  const clearThenIllegible = readArtifactGate(
+    tasksWithFindings(`${VALID_NON_BLOCKING_FINDINGS}\n\n${ILLEGIBLE_FINDINGS}`),
+  );
+  assert.equal(clearThenIllegible.findings.status, "invalid");
+  assert.equal(clearThenIllegible.state, "invalid");
+
+  const onlyIllegible = readArtifactGate(tasksWithFindings(ILLEGIBLE_FINDINGS));
+  assert.equal(onlyIllegible.findings.status, "invalid");
+  assert.equal(onlyIllegible.state, "invalid");
+
+  const malformedThenClear = readArtifactGate(
+    tasksWithFindings(`| ID | Alcance | Disposición |
+| W1 | artefactos | Ahora: sin separador |
+
+${VALID_NON_BLOCKING_FINDINGS}`),
+  );
+  assert.equal(malformedThenClear.findings.status, "invalid");
+  assert.equal(malformedThenClear.state, "invalid");
+});
+
+test("artifact-review C1: agrega tablas con cabeceras reordenadas y sin filas", () => {
+  const emptyThenAhora = readArtifactGate(
+    tasksWithFindings(`| Disposición | ID | Alcance |
+|---|---|---|
+
+| ID | Alcance | Disposición |
+|---|---|---|
+| W1 | artefactos | Ahora: segunda tabla |`),
+  );
+  assert.equal(emptyThenAhora.findings.status, "blocked");
+  assert.deepEqual(emptyThenAhora.findings.blockIds, ["W1"]);
+  assert.equal(emptyThenAhora.state, "blocked");
+
+  const allEmpty = readArtifactGate(
+    tasksWithFindings(`| Disposición | ID | Alcance |
+|---|---|---|
+
+| Disposición | Ronda | Alcance | ID |
+|---|---|---|---|`),
+  );
+  assert.equal(allEmpty.findings.status, "empty");
+  assert.equal(allEmpty.state, "clear");
+
+  const emptyDispositionInSecond = readArtifactGate(
+    tasksWithFindings(`${VALID_NON_BLOCKING_FINDINGS}
+
+| ID | Alcance | Disposición |
+|---|---|---|
+| W2 | artefactos |  |`),
+  );
+  assert.equal(emptyDispositionInSecond.findings.status, "invalid");
+  assert.match(emptyDispositionInSecond.findings.problem, /fila W2 de artefactos no declara disposición/);
+});
+
+test("artifact-review W2: una segunda tabla de revisiones se lee por cabecera reordenada", () => {
+  const text = `# Tareas
+
+## Revisiones
+
+| Alcance | Veredicto |
+|---|---|
+| 1.1 | APROBADO · 0 C · 0 W · 1 S |
+
+| Fecha | Veredicto | Alcance |
+|---|---|---|
+| 2026-12-11 | APROBADO · 0 C · 1 W · 0 S | artefactos |
+| 2026-12-11 | CAMBIOS NECESARIOS · causa: test | artefactos (delta) |
+`;
+  const gate = readArtifactGate(text);
+
+  assert.equal(gate.review.status, "approved");
+  assert.equal(gate.review.verdict, "APROBADO · 0 C · 1 W · 0 S");
+  assert.equal(gate.state, "clear");
+});
+
+test("artifact-review D1: las columnas se leen por cabecera y no por posición", () => {
+  const reordered = `# Tareas
+
+## Hallazgos
+
+| Disposición | Severidad | ID | Alcance |
+|---|---|---|---|
+| Ahora: pendiente | WARNING | W9 | artefactos |
+| Fuera | SUGGESTION | S9 | 1.1 |
+
+## Revisiones
+
+| Fecha y hora | ALCANCE | Coste | Veredicto |
+|---|---|---|---|
+| 2026-12-11 18:00 | artefactos | ~1k tok | APROBADO · 0 C · 0 W · 0 S |
+`;
+  const gate = readArtifactGate(reordered);
+
+  assert.deepEqual(gate.findings.blockIds, ["W9"]);
+  assert.equal(gate.findings.status, "blocked");
+  assert.equal(gate.review.status, "approved");
+  assert.equal(gate.state, "blocked");
+});
+
+
+// --- Puerta de artefactos en la consulta y el decisor (tarea 2.2) ---
+// Integración real del motor con el lector compartido: estado humano/JSON y
+// `--decide` sobre trazas con `## Hallazgos` y `## Revisiones`. Los fixtures no
+// son Git: el motor los trata como árbol principal y permite el alcance múltiple.
+
+const GATE_FINDINGS_HEADER = `| ID | Alcance | Severidad | Dónde | Disposición | Dueño | Ronda |
+|---|---|---|---|---|---|---|`;
+const GATE_REVIEWS_HEADER = `| Alcance | Veredicto | Agente | Coste | Fecha y hora |
+|---|---|---|---|---|`;
+const GATE_APPROVED = "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-11 10:00 |";
+const GATE_CHANGES = "| artefactos | CAMBIOS NECESARIOS · causa: test | Test/Modelo | ~1k tok | 2026-12-11 09:00 |";
+const GATE_AHORA = "| H1 | artefactos | BLOCKER | tasks.md | Ahora: corrige la tabla | dueño | 1 |";
+const GATE_PENDING = "| H1 | artefactos | BLOCKER | tasks.md | corregido (pendiente de revisión) | dueño | 1 |";
+
+function gateTasks({ done = " ", findings = [], reviews = [] } = {}) {
+  const lines = [
+    "# Tareas",
+    "",
+    "## 1. Núcleo",
+    "> Entrega: base · Dominios: api",
+    "",
+    `- [${done}] 1.1 Primera (test: unit)`,
+    "- [ ] 1.2 Segunda (test: unit)",
+  ];
+  if (findings !== null) {
+    lines.push("", "## Hallazgos", "", GATE_FINDINGS_HEADER, ...findings);
+  }
+  if (reviews !== null) {
+    lines.push("", "## Revisiones", "", GATE_REVIEWS_HEADER, ...reviews);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function makeArtifactGateProject(changes) {
+  const root = await mkdtemp(path.join(tmpdir(), "docs-sync-gate-"));
+  await mkdir(path.join(root, "scripts"), { recursive: true });
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
+  await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
+  const names = Object.keys(changes);
+  await writeFile(
+    path.join(root, "MEMORY.md"),
+    [
+      "# Memoria",
+      "",
+      "| Cambio | Hechas/Total | Estado |",
+      "|---|---|---|",
+      ...names.map((name) => `| \`${name}\` | 0/2 | en curso |`),
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  for (const [name, tasks] of Object.entries(changes)) {
+    const dir = path.join(root, "openspec", "changes", name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "tasks.md"), tasks, "utf8");
+  }
+  return root;
+}
+
+function runGateDocs(root, args) {
+  const env = { ...process.env };
+  delete env.GITHUB_REF_NAME;
+  return spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+    cwd: root,
+    encoding: "utf8",
+    env,
+  });
+}
+
+test("puerta de artefactos H01/H11: «Ahora» bloquea estado humano/JSON y detiene --decide", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: [GATE_AHORA], reviews: [GATE_APPROVED] }),
+  });
+
+  const json = runGateDocs(root, ["--estado", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(json.stderr, "");
+  const state = JSON.parse(json.stdout);
+  assert.equal(state.rows[0].estado, "bloqueado");
+  assert.equal(state.rows[0].command, "—");
+  assert.match(state.rows[0].motivo, /«Ahora».*H1/);
+  assert.equal(state.rows[0].artifacts.state, "blocked");
+  assert.deepEqual(state.rows[0].artifacts.blockIds, ["H1"]);
+  // Las claves y tipos existentes se conservan; `artifacts` es aditivo.
+  for (const key of [
+    "change",
+    "done",
+    "total",
+    "block",
+    "lane",
+    "pr",
+    "prUnknown",
+    "ci",
+    "estado",
+    "motivo",
+    "command",
+    "reason",
+    "sequence",
+  ]) {
+    assert.ok(Object.hasOwn(state.rows[0], key), `clave ${key} conservada`);
+  }
+
+  const human = runGateDocs(root, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  const out = normalizeEstado(human.stdout);
+  assert.match(out, /^COMANDO: —$/m);
+  assert.match(out, /^MOTIVO: .*«Ahora».*H1.*$/m);
+  assert.ok(!/^\[siguiente\].*(\/coordinar|\/opsx-archive)/m.test(out));
+
+  const decide = runGateDocs(root, ["--decide"]);
+  assert.equal(decide.status, 0, decide.stderr);
+  const decision = JSON.parse(decide.stdout);
+  assert.equal(decision.state, "blocked");
+  assert.equal(decision.action, "stop");
+  assert.equal(decision.command, "—");
+  assert.deepEqual(decision.tasks, []);
+  assert.deepEqual(decision.artifacts.blockIds, ["H1"]);
+
+  // H11: con revisión ausente o CAMBIOS NECESARIOS prevalece la corrección y
+  // no se propone revisar antes de corregir.
+  for (const reviews of [null, [GATE_CHANGES]]) {
+    await writeFile(
+      path.join(root, "openspec", "changes", "cambio-a", "tasks.md"),
+      gateTasks({ findings: [GATE_AHORA], reviews }),
+      "utf8",
+    );
+    const h11Human = runGateDocs(root, ["--estado"]);
+    assert.equal(h11Human.status, 0, h11Human.stderr);
+    const h11Out = normalizeEstado(h11Human.stdout);
+    assert.match(h11Out, /^COMANDO: —$/m);
+    assert.match(h11Out, /^MOTIVO: .*«Ahora».*H1.*$/m);
+    assert.ok(!/^\[siguiente\].*\/openspec-review/m.test(h11Out));
+    const h11Json = runGateDocs(root, ["--estado", "--json"]);
+    assert.equal(JSON.parse(h11Json.stdout).rows[0].estado, "bloqueado");
+    const h11Decide = runGateDocs(root, ["--decide"]);
+    const h11Decision = JSON.parse(h11Decide.stdout);
+    assert.equal(h11Decision.state, "blocked");
+    assert.equal(h11Decision.action, "stop");
+    assert.equal(h11Decision.command, "—");
+  }
+});
+
+test("puerta de artefactos: los IDs repetidos se distinguen por ronda o posición", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({
+      findings: [
+        "| H1 | artefactos | BLOCKER | tasks.md | Ahora: primera | dueño | 1 |",
+        "| H1 | artefactos | BLOCKER | tasks.md | Ahora: segunda | dueño | 2 |",
+      ],
+      reviews: [GATE_APPROVED],
+    }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+
+  const human = runGateDocs(root, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(normalizeEstado(human.stdout), /H1 \(ronda 1\), H1 \(ronda 2\)/);
+  const json = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.deepEqual(json.rows[0].artifacts.blockIds, ["H1", "H1"]);
+  assert.equal(json.rows[0].estado, "bloqueado");
+
+  // Sin columna de ronda, la posición de la fila desambigua.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: [
+        "| H1 | artefactos | BLOCKER | tasks.md | Ahora: primera | dueño |  |",
+        "| H1 | artefactos | BLOCKER | tasks.md | Ahora: segunda | dueño |  |",
+      ],
+      reviews: [GATE_APPROVED],
+    }),
+    "utf8",
+  );
+  const byPosition = runGateDocs(root, ["--estado"]);
+  assert.equal(byPosition.status, 0, byPosition.stderr);
+  assert.match(normalizeEstado(byPosition.stdout), /H1 \(fila 1\), H1 \(fila 2\)/);
+});
+
+test("puerta de artefactos H02/H03: corrección pendiente exige re-revisión y la aprobada desbloquea", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: [GATE_PENDING], reviews: [GATE_APPROVED] }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+
+  const human = runGateDocs(root, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  const out = normalizeEstado(human.stdout);
+  assert.match(out, /^COMANDO: \/openspec-review cambio-a$/m);
+  assert.match(out, /^MOTIVO: hallazgos de artefactos corregidos: pendiente de re-revisión \(H1\)$/m);
+
+  const json = runGateDocs(root, ["--estado", "--json"]);
+  const row = JSON.parse(json.stdout).rows[0];
+  assert.equal(row.command, "/openspec-review cambio-a");
+  assert.equal(row.artifacts.state, "pending-review");
+  assert.deepEqual(row.artifacts.pendingIds, ["H1"]);
+  assert.ok(!row.command.includes("/opsx-archive"));
+
+  const decide = runGateDocs(root, ["--decide"]);
+  const decision = JSON.parse(decide.stdout);
+  assert.equal(decision.state, "artifacts-pending");
+  assert.equal(decision.action, "review-artifacts");
+  assert.equal(decision.command, "/openspec-review cambio-a");
+  assert.deepEqual(decision.tasks, []);
+
+  // H03: la re-revisión aprobada cierra el hallazgo y devuelve la acción normal.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: [GATE_PENDING.replace("pendiente de revisión", "revisión aprobada")],
+      reviews: [GATE_APPROVED, GATE_APPROVED],
+    }),
+    "utf8",
+  );
+  const unlockedHuman = runGateDocs(root, ["--estado"]);
+  assert.equal(unlockedHuman.status, 0, unlockedHuman.stderr);
+  const unlockedOut = normalizeEstado(unlockedHuman.stdout);
+  assert.match(unlockedOut, /^COMANDO: \/coordinar cambio-a 1$/m);
+  assert.ok(!/^\[siguiente\].*\/openspec-review/m.test(unlockedOut));
+  const unlockedDecide = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(unlockedDecide.state, "lane-missing");
+  assert.equal(unlockedDecide.action, "open-lane");
+  assert.equal(unlockedDecide.artifacts.state, "clear");
+});
+
+test("puerta de artefactos H04: sin aprobación y sin «Ahora» conserva la revisión", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: null, reviews: null }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+
+  for (const [reviews, expectedState] of [
+    [null, "artifacts-pending"],
+    [[GATE_CHANGES], "artifacts-changes"],
+  ]) {
+    await writeFile(tasksPath, gateTasks({ findings: [], reviews }), "utf8");
+    const human = runGateDocs(root, ["--estado"]);
+    assert.equal(human.status, 0, human.stderr);
+    const out = normalizeEstado(human.stdout);
+    assert.match(out, /^COMANDO: \/openspec-review cambio-a$/m);
+    const json = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+    assert.equal(json.rows[0].artifacts.state, "review-required");
+    const decision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+    assert.equal(decision.state, expectedState);
+    assert.equal(decision.action, "review-artifacts");
+    assert.equal(decision.command, "/openspec-review cambio-a");
+  }
+});
+
+test("puerta de artefactos H05/H17: disposiciones no bloqueantes no inventan bloqueo", async () => {
+  const findings = [
+    "| B1 | artefactos | WARNING | tasks.md | Bloque 2 | dueño | 1 |",
+    "| D1 | artefactos | SUGGESTION | tasks.md | Después | dueño | 1 |",
+    "| F1 | artefactos | SUGGESTION | tasks.md | Fuera | dueño | 1 |",
+    "| R1 | artefactos | SUGGESTION | tasks.md | corregido (ronda 3) | dueño | 3 |",
+    "| X1 | artefactos | SUGGESTION | tasks.md | En curso | dueño | 1 |",
+    "| A1 | api | BLOCKER | tasks.md | Ahora: otro alcance | dueño | 1 |",
+  ];
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings, reviews: [GATE_APPROVED] }),
+  });
+
+  const human = runGateDocs(root, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  const out = normalizeEstado(human.stdout);
+  assert.match(out, /^COMANDO: \/coordinar cambio-a 1$/m);
+  assert.ok(!/^\[siguiente\].*\/openspec-review/m.test(out));
+  const json = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(json.rows[0].artifacts.state, "clear");
+  assert.deepEqual(json.rows[0].artifacts.blockIds, []);
+  const decision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(decision.action, "open-lane");
+  assert.notEqual(decision.action, "review-artifacts");
+});
+
+test("puerta de artefactos H06: la revisión exacta manda frente a un delta posterior", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({
+      findings: [],
+      reviews: [
+        GATE_APPROVED,
+        "| artefactos (delta) | CAMBIOS NECESARIOS · causa: test | Test/Modelo | ~1k tok | 2026-12-11 11:00 |",
+      ],
+    }),
+  });
+
+  const human = runGateDocs(root, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(normalizeEstado(human.stdout), /^COMANDO: \/coordinar cambio-a 1$/m);
+  const json = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(json.rows[0].artifacts.state, "clear");
+  assert.equal(json.rows[0].command, "/coordinar cambio-a 1");
+  const decision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(decision.action, "open-lane");
+});
+
+test("puerta de artefactos H12: tabla ilegible falla cerrada y la ausencia no bloquea", async () => {
+  const malformed = [
+    "# Tareas",
+    "",
+    "## 1. Núcleo",
+    "",
+    "- [ ] 1.1 Primera (test: unit)",
+    "",
+    "## Hallazgos",
+    "",
+    "| ID | Alcance | Severidad |",
+    "|---|---|---|",
+    "| W1 | artefactos | BLOCKER |",
+    "",
+    "## Revisiones",
+    "",
+    GATE_REVIEWS_HEADER,
+    GATE_APPROVED,
+    "",
+  ].join("\n");
+  const root = await makeArtifactGateProject({ "cambio-a": malformed });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+
+  const human = runGateDocs(root, ["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  const out = normalizeEstado(human.stdout);
+  assert.match(out, /^COMANDO: —$/m);
+  assert.match(out, /^MOTIVO: tabla de hallazgos ilegible:/m);
+  const json = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(json.rows[0].estado, "bloqueado");
+  assert.equal(json.rows[0].artifacts.state, "invalid");
+  assert.match(json.rows[0].artifacts.problem, /no permite identificar alcance y disposición/);
+  const decision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(decision.state, "blocked");
+  assert.equal(decision.action, "stop");
+  assert.equal(decision.command, "—");
+
+  // Una fila de artefactos con disposición vacía también falla cerrada.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: ["| H2 | artefactos | BLOCKER | tasks.md |  | dueño | 1 |"],
+      reviews: [GATE_APPROVED],
+    }),
+    "utf8",
+  );
+  const emptyDisposition = runGateDocs(root, ["--estado"]);
+  assert.match(normalizeEstado(emptyDisposition.stdout), /^COMANDO: —$/m);
+  assert.match(emptyDisposition.stdout, /H2.*no declara disposición/);
+  assert.equal(JSON.parse(runGateDocs(root, ["--decide"]).stdout).state, "blocked");
+
+  // Ausencia de tabla y tabla válida sin filas no bloquean por sí solas.
+  for (const findings of [null, []]) {
+    await writeFile(tasksPath, gateTasks({ findings, reviews: [GATE_APPROVED] }), "utf8");
+    const clear = runGateDocs(root, ["--estado"]);
+    assert.equal(clear.status, 0, clear.stderr);
+    assert.match(normalizeEstado(clear.stdout), /^COMANDO: \/coordinar cambio-a 1$/m);
+    assert.equal(JSON.parse(runGateDocs(root, ["--decide"]).stdout).state, "lane-missing");
+  }
+});
+
+test("puerta de artefactos H09: el bloqueo de A no cruza al foco explícito en B", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: [GATE_AHORA], reviews: [GATE_APPROVED] }),
+    "cambio-b": gateTasks({ findings: [], reviews: [GATE_APPROVED] }),
+  });
+
+  const all = runGateDocs(root, ["--estado", "--all"]);
+  assert.equal(all.status, 0, all.stderr);
+  const allOut = normalizeEstado(all.stdout);
+  assert.match(allOut, /^COMANDO: \/coordinar cambio-b 1$/m);
+  assert.match(allOut, /^MOTIVO: siguiente tarea lista del bloque 1 \(abrirá el carril\)$/m);
+  assert.ok(!/^MOTIVO: .*H1/m.test(allOut), "el motivo elegido no es el de A");
+  assert.match(allOut, /\| `cambio-a`\s+\|\s+0\/2\s+\|\s+1\s+\|\s+—\s+\|\s+—\s+\|\s+—\s+\|\s+bloqueado\s+\|\s+.*H1/);
+
+  const laneB = runGateDocs(root, ["--estado", "--lane", "cambio-b"]);
+  assert.equal(laneB.status, 0, laneB.stderr);
+  const laneOut = normalizeEstado(laneB.stdout);
+  assert.match(laneOut, /^COMANDO: \/coordinar cambio-b 1$/m);
+  assert.ok(!/^MOTIVO: .*H1/m.test(laneOut), "el foco en B no hereda el motivo de A");
+  assert.match(laneOut, /^OTROS CARRILES$/m);
+  assert.match(laneOut, /- cambio-a .*bloqueado .*H1/);
+
+  const decideB = JSON.parse(runGateDocs(root, ["--decide", "--lane", "cambio-b"]).stdout);
+  assert.equal(decideB.change, "cambio-b");
+  assert.equal(decideB.action, "open-lane");
+  assert.equal(decideB.artifacts.state, "clear");
+
+  // El alcance múltiple conserva la ambigüedad existente y no mezcla motivos.
+  const decideAll = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(decideAll.state, "ambiguous");
+  assert.deepEqual(decideAll.candidates, ["cambio-a", "cambio-b"]);
+  assert.equal(decideAll.action, "stop");
+});
+
+// --- Puerta de artefactos en el siguiente paso y su registro (tarea 2.2a) ---
+// `--siguiente` y `--cierre` consumen la misma señal que la vista y el decisor:
+// un cambio completo no se archiva sin la puerta clara y `--cierre` no anota
+// como `pendiente` una recomendación bloqueada.
+
+const gateDelta = (cause) =>
+  `| artefactos (delta) | CAMBIOS NECESARIOS · causa: ${cause} · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-11 12:00 |`;
+
+function gateCompleteTasks(options = {}) {
+  return gateTasks({ ...options, done: "x" }).replace("- [ ] 1.2", "- [x] 1.2");
+}
+
+const gateMalformedComplete = [
+  "# Tareas",
+  "",
+  "## 1. Núcleo",
+  "> Entrega: base · Dominios: api",
+  "",
+  "- [x] 1.1 Primera (test: unit)",
+  "- [x] 1.2 Segunda (test: unit)",
+  "",
+  "## Hallazgos",
+  "",
+  "| ID | Alcance | Severidad |",
+  "|---|---|---|",
+  "| W1 | artefactos | BLOCKER |",
+  "",
+  "## Revisiones",
+  "",
+  GATE_REVIEWS_HEADER,
+  GATE_APPROVED,
+  "",
+].join("\n");
+
+const trailingSiguiente = (stdout) => stdout.trimEnd().split("\n").slice(-2);
+
+const readGateCommandLog = (root, change = "cambio-a") =>
+  readFile(path.join(root, "openspec", "changes", change, "comandos.md"), "utf8").catch(() => "");
+
+test("puerta de artefactos H01/H11/H12/2.2a: --siguiente y --cierre no proponen archivo con el cambio completo", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateCompleteTasks({ findings: [GATE_AHORA], reviews: [GATE_APPROVED] }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const bloqueoAhora = "hallazgos de artefactos «Ahora» pendientes de corrección (H1)";
+
+  const siguiente = runGateDocs(root, ["--siguiente"]);
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.equal(siguiente.stdout, `SIGUIENTE: —\nMOTIVO: ${bloqueoAhora}\n`);
+  assert.ok(!/SIGUIENTE: .*(\/opsx-archive|\/coordinar)/.test(siguiente.stdout));
+
+  const cierre = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "coordinar cambio-a 1",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "puerta: Ahora",
+  ]);
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.deepEqual(trailingSiguiente(cierre.stdout), ["SIGUIENTE: —", `MOTIVO: ${bloqueoAhora}`]);
+  let log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C1 \| .* \| \/coordinar cambio-a 1 \| bloqueado \| usuario \| Test \| puerta: Ahora \|$/m,
+  );
+  assert.ok(!/\| pendiente \|/.test(log), "no registra recomendación bloqueada");
+  assert.ok(!/\/opsx-archive/.test(log), "no propone archivo pese a estar completo");
+
+  // H11: «Ahora» prevalece sobre una revisión con CAMBIOS NECESARIOS.
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({ findings: [GATE_AHORA], reviews: [GATE_CHANGES] }),
+    "utf8",
+  );
+  const h11 = runGateDocs(root, ["--siguiente"]);
+  assert.equal(h11.status, 0, h11.stderr);
+  assert.deepEqual(trailingSiguiente(h11.stdout), ["SIGUIENTE: —", `MOTIVO: ${bloqueoAhora}`]);
+  assert.ok(!/SIGUIENTE: .*\/openspec-review/.test(h11.stdout), "no propone revisar antes de corregir");
+
+  // H12: una tabla ilegible falla cerrada también en el siguiente paso y su registro.
+  await writeFile(tasksPath, gateMalformedComplete, "utf8");
+  const h12 = runGateDocs(root, ["--siguiente"]);
+  assert.equal(h12.status, 0, h12.stderr);
+  const [h12Command, h12Reason] = trailingSiguiente(h12.stdout);
+  assert.equal(h12Command, "SIGUIENTE: —");
+  assert.match(h12Reason, /^MOTIVO: tabla de hallazgos ilegible: /);
+  const h12Cierre = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "tabla ilegible",
+  ]);
+  assert.equal(h12Cierre.status, 0, h12Cierre.stderr);
+  assert.deepEqual(trailingSiguiente(h12Cierre.stdout), [h12Command, h12Reason]);
+  log = await readGateCommandLog(root);
+  assert.ok(!/\| pendiente \|/.test(log), "la tabla ilegible no registra recomendación");
+  assert.ok(!/\/opsx-archive/.test(log));
+});
+
+test("puerta de artefactos H04/H02/H03/2.2a: sin aprobación o corrección pendiente no archivan; la aprobación desbloquea", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateCompleteTasks({ findings: null, reviews: null }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const revisar = "SIGUIENTE: /openspec-review cambio-a";
+
+  // H04: cambio completo sin revisión de artefactos: revisa, no archiva.
+  const sinAprobar = runGateDocs(root, ["--siguiente"]);
+  assert.equal(sinAprobar.status, 0, sinAprobar.stderr);
+  assert.deepEqual(trailingSiguiente(sinAprobar.stdout), [revisar, "MOTIVO: artefactos sin revisar"]);
+  const cierreSinAprobar = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "coordinar cambio-a 1",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "sin aprobación",
+  ]);
+  assert.equal(cierreSinAprobar.status, 0, cierreSinAprobar.stderr);
+  assert.deepEqual(trailingSiguiente(cierreSinAprobar.stdout), [revisar, "MOTIVO: artefactos sin revisar"]);
+  let log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C\d+ \| .* \| \/openspec-review cambio-a \| pendiente \| propuesto \| Test \| artefactos sin revisar \|$/m,
+  );
+  assert.ok(!/\/opsx-archive/.test(log), "no propone archivo sin aprobación");
+
+  // H02: corrección pendiente de re-revisión: revisa, no archiva.
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({ findings: [GATE_PENDING], reviews: [GATE_APPROVED] }),
+    "utf8",
+  );
+  const pendiente = runGateDocs(root, ["--siguiente"]);
+  assert.equal(pendiente.status, 0, pendiente.stderr);
+  assert.deepEqual(trailingSiguiente(pendiente.stdout), [
+    revisar,
+    "MOTIVO: hallazgos de artefactos corregidos: pendiente de re-revisión (H1)",
+  ]);
+  const cierrePendiente = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "ejecutado", "--autor", "Test", "--nota", "pendiente de re-revisión",
+  ]);
+  assert.equal(cierrePendiente.status, 0, cierrePendiente.stderr);
+  assert.deepEqual(trailingSiguiente(cierrePendiente.stdout), [
+    revisar,
+    "MOTIVO: hallazgos de artefactos corregidos: pendiente de re-revisión (H1)",
+  ]);
+  log = await readGateCommandLog(root);
+  assert.ok(!/\/opsx-archive/.test(log), "no propone archivo con corrección pendiente");
+
+  // H03: la re-revisión aprobada devuelve la acción válida (archivar).
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({
+      findings: [GATE_PENDING.replace("pendiente de revisión", "revisión aprobada")],
+      reviews: [GATE_APPROVED, GATE_APPROVED],
+    }),
+    "utf8",
+  );
+  const aprobada = runGateDocs(root, ["--siguiente"]);
+  assert.equal(aprobada.status, 0, aprobada.stderr);
+  assert.deepEqual(trailingSiguiente(aprobada.stdout), [
+    "SIGUIENTE: /opsx-archive cambio-a",
+    "MOTIVO: todas las tareas están hechas",
+  ]);
+  const cierreAprobada = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "ejecutado", "--autor", "Test", "--nota", "APROBADO",
+  ]);
+  assert.equal(cierreAprobada.status, 0, cierreAprobada.stderr);
+  assert.deepEqual(trailingSiguiente(cierreAprobada.stdout), [
+    "SIGUIENTE: /opsx-archive cambio-a",
+    "MOTIVO: todas las tareas están hechas",
+  ]);
+  log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C\d+ \| .* \| \/opsx-archive cambio-a \| pendiente \| propuesto \| Test \| todas las tareas están hechas \|$/m,
+  );
+});
+
+test("puerta de artefactos H02/H07/2.2a: re-revisión pendiente con límite de rondas para siguiente y cierre", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateCompleteTasks({
+      findings: [GATE_PENDING],
+      reviews: [GATE_APPROVED, gateDelta("test"), gateDelta("test")],
+    }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const causaRepetida = "misma Review-Causa (test) en 2 rondas de artefactos";
+
+  const siguiente = runGateDocs(root, ["--siguiente"]);
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.equal(siguiente.stdout, `SIGUIENTE: —\nMOTIVO: ${causaRepetida}\n`);
+
+  const cierre = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "tope de rondas",
+  ]);
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.deepEqual(trailingSiguiente(cierre.stdout), ["SIGUIENTE: —", `MOTIVO: ${causaRepetida}`]);
+  let log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C1 \| .* \| \/openspec-review cambio-a \| bloqueado \| usuario \| Test \| tope de rondas \|$/m,
+  );
+  assert.ok(!/\| pendiente \|/.test(log), "no registra la revisión recomendada mientras para");
+  assert.ok(!/\/opsx-archive/.test(log), "tampoco propone archivo");
+
+  // La tercera ronda produce la misma parada compartida.
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({
+      findings: [GATE_PENDING],
+      reviews: [GATE_APPROVED, gateDelta("brief"), gateDelta("test"), gateDelta("alcance")],
+    }),
+    "utf8",
+  );
+  const tercera = runGateDocs(root, ["--siguiente"]);
+  assert.equal(tercera.status, 0, tercera.stderr);
+  assert.deepEqual(trailingSiguiente(tercera.stdout), [
+    "SIGUIENTE: —",
+    "MOTIVO: tope de 3 rondas en revisión de artefactos",
+  ]);
+  const cierreTercera = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "tope de 3 rondas",
+  ]);
+  assert.equal(cierreTercera.status, 0, cierreTercera.stderr);
+  assert.deepEqual(trailingSiguiente(cierreTercera.stdout), [
+    "SIGUIENTE: —",
+    "MOTIVO: tope de 3 rondas en revisión de artefactos",
+  ]);
+  log = await readGateCommandLog(root);
+  assert.ok(!/\| pendiente \|/.test(log), "tampoco registra recomendación con tope de rondas");
+});
+
+test("puerta de artefactos: la consulta canónica consume el lector cargado tras la guarda", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const readerPath = path.join(root, "scripts", "artifact-review.mjs");
+  const fakeReader = `export function readArtifactGate() {
+  return {
+    state: "blocked",
+    findings: {
+      status: "blocked",
+      blockIds: ["R1"],
+      pendingIds: [],
+      blockedFindings: [{ id: "R1", round: "1", position: 1 }],
+      pendingReviewFindings: [],
+      problem: null,
+    },
+    review: { status: "approved", verdict: "APROBADO" },
+  };
+}
+`;
+  await writeFile(readerPath, fakeReader, "utf8");
+  runGit(["add", "scripts/artifact-review.mjs"]);
+  runGit(["commit", "-m", "test: lector canónico bloqueante"]);
+  // La copia del carril conserva el lector real: si el motor no consumiera el
+  // lector canónico cargado, la consulta saldría clara y el test sería rojo.
+  const runDocs = makeFixDocsRunner(root, await makeFixGh({ prs: [] }));
+
+  const json = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  const row = JSON.parse(json.stdout).rows[0];
+  assert.equal(row.estado, "bloqueado");
+  assert.equal(row.command, "—");
+  assert.match(row.motivo, /R1/);
+  assert.deepEqual(row.artifacts.blockIds, ["R1"]);
+  const human = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(normalizeEstado(human.stdout), /^COMANDO: —$/m);
+  assert.match(human.stdout, /^MOTIVO: .*R1.*$/m);
+});
+
+test("puerta de artefactos W1: el JSON de estado y decisión conserva claves y tipos", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: [GATE_AHORA], reviews: [GATE_APPROVED] }),
+    "cambio-b": gateTasks({ findings: [], reviews: [GATE_APPROVED] }),
+  });
+  const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+  const stateRun = runGateDocs(root, ["--estado", "--lane", "cambio-b", "--json"]);
+  assert.equal(stateRun.status, 0, stateRun.stderr);
+  assert.equal(stateRun.stderr, "", "el JSON de estado no mezcla diagnósticos");
+  const state = JSON.parse(stateRun.stdout);
+  assert.deepEqual(
+    Object.keys(state).sort(),
+    [
+      "scope",
+      "current",
+      "engine",
+      "contextStatus",
+      "warnings",
+      "automation",
+      "rows",
+      "others",
+      "command",
+      "reason",
+      "hint",
+      "curation",
+    ].sort(),
+  );
+  assert.deepEqual(
+    Object.keys(state.current).sort(),
+    ["kind", "change", "block", "branch", "worktree"].sort(),
+  );
+  assert.equal(typeof state.current.kind, "string");
+  assert.equal(state.current.change, "cambio-b");
+  assert.equal(state.current.block, 1);
+  assert.equal(state.current.branch, null);
+  assert.equal(state.current.worktree, null);
+  assert.deepEqual(Object.keys(state.engine).sort(), ["mode", "root"].sort());
+  assert.equal(state.engine.mode, "local");
+  assert.equal(typeof state.engine.root, "string");
+  assert.equal(state.contextStatus, null);
+  assert.ok(Array.isArray(state.warnings));
+  assert.ok(isObject(state.automation));
+  assert.deepEqual(
+    Object.keys(state.automation).sort(),
+    ["openPr", "merge", "pauseAfterHard", "ambiguity", "domainCollision"].sort(),
+  );
+  assert.equal(state.hint, null);
+  assert.equal(state.curation, null);
+  assert.equal(typeof state.command, "string");
+  assert.equal(typeof state.reason, "string");
+
+  assert.ok(Array.isArray(state.rows));
+  assert.equal(state.rows.length, 1);
+  const row = state.rows[0];
+  assert.deepEqual(
+    Object.keys(row).sort(),
+    [
+      "change",
+      "done",
+      "total",
+      "block",
+      "lane",
+      "pr",
+      "prUnknown",
+      "ci",
+      "estado",
+      "motivo",
+      "command",
+      "reason",
+      "sequence",
+      "artifacts",
+    ].sort(),
+  );
+  assert.equal(typeof row.change, "string");
+  assert.ok(Number.isInteger(row.done));
+  assert.ok(Number.isInteger(row.total));
+  assert.equal(typeof row.block, "string");
+  assert.equal(row.lane, null);
+  assert.equal(row.pr, null);
+  assert.equal(typeof row.prUnknown, "boolean");
+  assert.equal(typeof row.ci, "string");
+  assert.equal(typeof row.estado, "string");
+  assert.equal(typeof row.motivo, "string");
+  assert.equal(typeof row.command, "string");
+  assert.equal(typeof row.reason, "string");
+  assert.ok(Array.isArray(row.sequence) && row.sequence.length > 0);
+  for (const step of row.sequence) {
+    assert.deepEqual(Object.keys(step).sort(), ["command", "done", "status"].sort());
+    assert.equal(typeof step.command, "string");
+    assert.equal(typeof step.done, "boolean");
+    assert.equal(typeof step.status, "string");
+  }
+  assert.deepEqual(
+    Object.keys(row.artifacts).sort(),
+    ["state", "blockIds", "pendingIds", "problem"].sort(),
+  );
+  assert.equal(row.artifacts.state, "clear");
+  assert.ok(Array.isArray(row.artifacts.blockIds));
+  assert.ok(Array.isArray(row.artifacts.pendingIds));
+
+  assert.ok(Array.isArray(state.others));
+  assert.equal(state.others.length, 1);
+  assert.deepEqual(
+    Object.keys(state.others[0]).sort(),
+    ["change", "block", "lane", "pr", "estado", "motivo", "remoteOnly"].sort(),
+  );
+  assert.equal(state.others[0].change, "cambio-a");
+  assert.equal(state.others[0].lane, null);
+  assert.equal(state.others[0].pr, null);
+  assert.equal(typeof state.others[0].remoteOnly, "boolean");
+
+  const decisionRun = runGateDocs(root, ["--decide", "--lane", "cambio-b"]);
+  assert.equal(decisionRun.status, 0, decisionRun.stderr);
+  assert.equal(decisionRun.stderr, "", "el JSON de decisión no mezcla diagnósticos");
+  const decision = JSON.parse(decisionRun.stdout);
+  assert.deepEqual(
+    Object.keys(decision).sort(),
+    [
+      "scope",
+      "change",
+      "block",
+      "state",
+      "action",
+      "tasks",
+      "reviewScope",
+      "level",
+      "model",
+      "prompt",
+      "candidates",
+      "reason",
+      "command",
+      "automation",
+      "artifacts",
+    ].sort(),
+  );
+  assert.equal(decision.scope, "lane");
+  assert.equal(decision.change, "cambio-b");
+  assert.equal(decision.block, 1);
+  assert.equal(typeof decision.state, "string");
+  assert.equal(typeof decision.action, "string");
+  assert.ok(Array.isArray(decision.tasks));
+  assert.equal(decision.reviewScope, null);
+  assert.equal(decision.level, null);
+  assert.equal(decision.model, null);
+  assert.equal(decision.prompt, null);
+  assert.ok(Array.isArray(decision.candidates));
+  assert.equal(typeof decision.reason, "string");
+  assert.equal(typeof decision.command, "string");
+  assert.ok(isObject(decision.automation));
+  assert.ok(isObject(decision.artifacts));
+
+  // `artifacts` es el único añadido a las claves previas de fila y decisión.
+  const previousRowKeys = [
+    "change",
+    "done",
+    "total",
+    "block",
+    "lane",
+    "pr",
+    "prUnknown",
+    "ci",
+    "estado",
+    "motivo",
+    "command",
+    "reason",
+    "sequence",
+  ];
+  const previousDecisionKeys = [
+    "scope",
+    "change",
+    "block",
+    "state",
+    "action",
+    "tasks",
+    "reviewScope",
+    "level",
+    "model",
+    "prompt",
+    "candidates",
+    "reason",
+    "command",
+    "automation",
+  ];
+  assert.deepEqual(Object.keys(row).sort(), [...previousRowKeys, "artifacts"].sort());
+  assert.deepEqual(Object.keys(decision).sort(), [...previousDecisionKeys, "artifacts"].sort());
+
+  // La salida humana no es JSON y el JSON no contiene la ficha humana.
+  const human = runGateDocs(root, ["--estado", "--lane", "cambio-b"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^COMANDO: /m);
+  assert.throws(() => JSON.parse(human.stdout));
+  assert.ok(!stateRun.stdout.includes("COMANDO:"));
+  assert.ok(!decisionRun.stdout.includes("| CAMBIO |"));
+});
+
+test("puerta de artefactos W2: los delta alimentan el contador y las revisiones exactas no", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: [], reviews: [GATE_APPROVED] }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const delta = (cause) =>
+    `| artefactos (delta) | CAMBIOS NECESARIOS · causa: ${cause} · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-11 12:00 |`;
+  const exact = (cause) =>
+    `| artefactos | CAMBIOS NECESARIOS · causa: ${cause} · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-11 12:00 |`;
+
+  // Dos delta con la misma causa: el contador existente detiene estado y decisor.
+  await writeFile(
+    tasksPath,
+    gateTasks({ findings: [], reviews: [GATE_APPROVED, delta("test"), delta("test")] }),
+    "utf8",
+  );
+  const twoHuman = runGateDocs(root, ["--estado"]);
+  assert.equal(twoHuman.status, 0, twoHuman.stderr);
+  const twoOut = normalizeEstado(twoHuman.stdout);
+  assert.match(twoOut, /^COMANDO: —$/m);
+  assert.match(twoOut, /^MOTIVO: misma Review-Causa \(test\) en 2 rondas de artefactos$/m);
+  const twoJson = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(twoJson.rows[0].estado, "bloqueado");
+  assert.equal(twoJson.rows[0].command, "—");
+  const twoDecision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(twoDecision.state, "blocked");
+  assert.equal(twoDecision.action, "stop");
+  assert.equal(twoDecision.command, "—");
+  assert.match(twoDecision.reason, /misma Review-Causa \(test\) en 2 rondas de artefactos/);
+
+  // Tres delta con causas distintas: tope de 3 rondas.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: [],
+      reviews: [GATE_APPROVED, delta("brief"), delta("test"), delta("alcance")],
+    }),
+    "utf8",
+  );
+  const threeHuman = runGateDocs(root, ["--estado"]);
+  assert.equal(threeHuman.status, 0, threeHuman.stderr);
+  const threeOut = normalizeEstado(threeHuman.stdout);
+  assert.match(threeOut, /^COMANDO: —$/m);
+  assert.match(threeOut, /^MOTIVO: tope de 3 rondas en revisión de artefactos$/m);
+  const threeJson = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(threeJson.rows[0].estado, "bloqueado");
+  assert.match(threeJson.rows[0].motivo, /tope de 3 rondas en revisión de artefactos/);
+  const threeDecision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(threeDecision.state, "blocked");
+  assert.equal(threeDecision.action, "stop");
+  assert.match(threeDecision.reason, /tope de 3 rondas en revisión de artefactos/);
+
+  // Revisiones `artefactos` exactas repetidas no entran al contador: su puerta normal.
+  await writeFile(
+    tasksPath,
+    gateTasks({ findings: [], reviews: [GATE_APPROVED, exact("test"), exact("test")] }),
+    "utf8",
+  );
+  const exactHuman = runGateDocs(root, ["--estado"]);
+  assert.equal(exactHuman.status, 0, exactHuman.stderr);
+  const exactOut = normalizeEstado(exactHuman.stdout);
+  assert.match(exactOut, /^COMANDO: \/openspec-review cambio-a$/m);
+  assert.match(
+    exactOut,
+    /^MOTIVO: revisión con CAMBIOS NECESARIOS: corrige los artefactos y repite \/openspec-review$/m,
+  );
+  assert.ok(!/^MOTIVO: .*Review-Causa/m.test(exactOut));
+  const exactJson = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(exactJson.rows[0].estado, "listo");
+  assert.equal(exactJson.rows[0].command, "/openspec-review cambio-a");
+  assert.equal(exactJson.rows[0].artifacts.state, "review-required");
+  const exactDecision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(exactDecision.state, "artifacts-changes");
+  assert.equal(exactDecision.action, "review-artifacts");
+});
+
+test("puerta de artefactos W2: precedencia de «Ahora» y parada por límite con re-revisión pendiente", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateTasks({ findings: [GATE_AHORA], reviews: [GATE_APPROVED] }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const delta = (cause) =>
+    `| artefactos (delta) | CAMBIOS NECESARIOS · causa: ${cause} · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-11 12:00 |`;
+
+  // `Ahora` + contador bloqueado: prevalece la corrección (H11) con sus IDs.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: [GATE_AHORA],
+      reviews: [GATE_APPROVED, delta("test"), delta("test")],
+    }),
+    "utf8",
+  );
+  const ahoraHuman = runGateDocs(root, ["--estado"]);
+  assert.equal(ahoraHuman.status, 0, ahoraHuman.stderr);
+  const ahoraOut = normalizeEstado(ahoraHuman.stdout);
+  assert.match(ahoraOut, /^COMANDO: —$/m);
+  assert.match(
+    ahoraOut,
+    /^MOTIVO: hallazgos de artefactos «Ahora» pendientes de corrección \(H1\)$/m,
+  );
+  assert.ok(!/Review-Causa/.test(ahoraOut), "el motivo visible es la corrección, no el contador");
+  const ahoraJson = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(ahoraJson.rows[0].estado, "bloqueado");
+  assert.equal(ahoraJson.rows[0].artifacts.state, "blocked");
+  const ahoraDecision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(ahoraDecision.state, "blocked");
+  assert.equal(ahoraDecision.action, "stop");
+  assert.match(ahoraDecision.reason, /«Ahora».*H1/);
+  assert.ok(!/Review-Causa/.test(ahoraDecision.reason));
+
+  // Corrección pendiente + contador: H02 exige parada compartida en las tres
+  // vistas, con el motivo del límite y sin recomendar la revisión.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: [GATE_PENDING],
+      reviews: [GATE_APPROVED, delta("test"), delta("test")],
+    }),
+    "utf8",
+  );
+  const pendHuman = runGateDocs(root, ["--estado"]);
+  assert.equal(pendHuman.status, 0, pendHuman.stderr);
+  const pendOut = normalizeEstado(pendHuman.stdout);
+  assert.match(pendOut, /^COMANDO: —$/m);
+  assert.match(pendOut, /^MOTIVO: misma Review-Causa \(test\) en 2 rondas de artefactos$/m);
+  assert.ok(!/^\[siguiente\].*\/openspec-review/m.test(pendOut));
+  assert.ok(!/^\[siguiente\].*(\/coordinar|\/opsx-archive)/m.test(pendOut));
+  const pendJson = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(pendJson.rows[0].estado, "bloqueado");
+  assert.equal(pendJson.rows[0].artifacts.state, "pending-review");
+  assert.equal(pendJson.rows[0].command, "—");
+  assert.match(pendJson.rows[0].motivo, /misma Review-Causa \(test\) en 2 rondas de artefactos/);
+  const pendDecision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(pendDecision.state, "blocked");
+  assert.equal(pendDecision.action, "stop");
+  assert.equal(pendDecision.command, "—");
+  assert.deepEqual(pendDecision.tasks, []);
+  assert.match(pendDecision.reason, /misma Review-Causa \(test\) en 2 rondas de artefactos/);
+
+  // La otra forma del límite (tercera ronda) produce la misma parada.
+  await writeFile(
+    tasksPath,
+    gateTasks({
+      findings: [GATE_PENDING],
+      reviews: [GATE_APPROVED, delta("brief"), delta("test"), delta("alcance")],
+    }),
+    "utf8",
+  );
+  const thirdOut = normalizeEstado(runGateDocs(root, ["--estado"]).stdout);
+  assert.match(thirdOut, /^COMANDO: —$/m);
+  assert.match(thirdOut, /^MOTIVO: tope de 3 rondas en revisión de artefactos$/m);
+  assert.ok(!/^\[siguiente\].*\/openspec-review/m.test(thirdOut));
+  const thirdJson = JSON.parse(runGateDocs(root, ["--estado", "--json"]).stdout);
+  assert.equal(thirdJson.rows[0].command, "—");
+  assert.equal(thirdJson.rows[0].artifacts.state, "pending-review");
+  assert.match(thirdJson.rows[0].motivo, /tope de 3 rondas/);
+  const thirdDecision = JSON.parse(runGateDocs(root, ["--decide"]).stdout);
+  assert.equal(thirdDecision.state, "blocked");
+  assert.equal(thirdDecision.command, "—");
+  assert.match(thirdDecision.reason, /tope de 3 rondas/);
 });
