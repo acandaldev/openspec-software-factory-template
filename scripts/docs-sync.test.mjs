@@ -5220,6 +5220,235 @@ test("puerta de artefactos H09: el bloqueo de A no cruza al foco explícito en B
   assert.equal(decideAll.action, "stop");
 });
 
+// --- Puerta de artefactos en el siguiente paso y su registro (tarea 2.2a) ---
+// `--siguiente` y `--cierre` consumen la misma señal que la vista y el decisor:
+// un cambio completo no se archiva sin la puerta clara y `--cierre` no anota
+// como `pendiente` una recomendación bloqueada.
+
+const gateDelta = (cause) =>
+  `| artefactos (delta) | CAMBIOS NECESARIOS · causa: ${cause} · 1 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-11 12:00 |`;
+
+function gateCompleteTasks(options = {}) {
+  return gateTasks({ ...options, done: "x" }).replace("- [ ] 1.2", "- [x] 1.2");
+}
+
+const gateMalformedComplete = [
+  "# Tareas",
+  "",
+  "## 1. Núcleo",
+  "> Entrega: base · Dominios: api",
+  "",
+  "- [x] 1.1 Primera (test: unit)",
+  "- [x] 1.2 Segunda (test: unit)",
+  "",
+  "## Hallazgos",
+  "",
+  "| ID | Alcance | Severidad |",
+  "|---|---|---|",
+  "| W1 | artefactos | BLOCKER |",
+  "",
+  "## Revisiones",
+  "",
+  GATE_REVIEWS_HEADER,
+  GATE_APPROVED,
+  "",
+].join("\n");
+
+const trailingSiguiente = (stdout) => stdout.trimEnd().split("\n").slice(-2);
+
+const readGateCommandLog = (root, change = "cambio-a") =>
+  readFile(path.join(root, "openspec", "changes", change, "comandos.md"), "utf8").catch(() => "");
+
+test("puerta de artefactos H01/H11/H12/2.2a: --siguiente y --cierre no proponen archivo con el cambio completo", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateCompleteTasks({ findings: [GATE_AHORA], reviews: [GATE_APPROVED] }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const bloqueoAhora = "hallazgos de artefactos «Ahora» pendientes de corrección (H1)";
+
+  const siguiente = runGateDocs(root, ["--siguiente"]);
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.equal(siguiente.stdout, `SIGUIENTE: —\nMOTIVO: ${bloqueoAhora}\n`);
+  assert.ok(!/SIGUIENTE: .*(\/opsx-archive|\/coordinar)/.test(siguiente.stdout));
+
+  const cierre = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "coordinar cambio-a 1",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "puerta: Ahora",
+  ]);
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.deepEqual(trailingSiguiente(cierre.stdout), ["SIGUIENTE: —", `MOTIVO: ${bloqueoAhora}`]);
+  let log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C1 \| .* \| \/coordinar cambio-a 1 \| bloqueado \| usuario \| Test \| puerta: Ahora \|$/m,
+  );
+  assert.ok(!/\| pendiente \|/.test(log), "no registra recomendación bloqueada");
+  assert.ok(!/\/opsx-archive/.test(log), "no propone archivo pese a estar completo");
+
+  // H11: «Ahora» prevalece sobre una revisión con CAMBIOS NECESARIOS.
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({ findings: [GATE_AHORA], reviews: [GATE_CHANGES] }),
+    "utf8",
+  );
+  const h11 = runGateDocs(root, ["--siguiente"]);
+  assert.equal(h11.status, 0, h11.stderr);
+  assert.deepEqual(trailingSiguiente(h11.stdout), ["SIGUIENTE: —", `MOTIVO: ${bloqueoAhora}`]);
+  assert.ok(!/SIGUIENTE: .*\/openspec-review/.test(h11.stdout), "no propone revisar antes de corregir");
+
+  // H12: una tabla ilegible falla cerrada también en el siguiente paso y su registro.
+  await writeFile(tasksPath, gateMalformedComplete, "utf8");
+  const h12 = runGateDocs(root, ["--siguiente"]);
+  assert.equal(h12.status, 0, h12.stderr);
+  const [h12Command, h12Reason] = trailingSiguiente(h12.stdout);
+  assert.equal(h12Command, "SIGUIENTE: —");
+  assert.match(h12Reason, /^MOTIVO: tabla de hallazgos ilegible: /);
+  const h12Cierre = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "tabla ilegible",
+  ]);
+  assert.equal(h12Cierre.status, 0, h12Cierre.stderr);
+  assert.deepEqual(trailingSiguiente(h12Cierre.stdout), [h12Command, h12Reason]);
+  log = await readGateCommandLog(root);
+  assert.ok(!/\| pendiente \|/.test(log), "la tabla ilegible no registra recomendación");
+  assert.ok(!/\/opsx-archive/.test(log));
+});
+
+test("puerta de artefactos H04/H02/H03/2.2a: sin aprobación o corrección pendiente no archivan; la aprobación desbloquea", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateCompleteTasks({ findings: null, reviews: null }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const revisar = "SIGUIENTE: /openspec-review cambio-a";
+
+  // H04: cambio completo sin revisión de artefactos: revisa, no archiva.
+  const sinAprobar = runGateDocs(root, ["--siguiente"]);
+  assert.equal(sinAprobar.status, 0, sinAprobar.stderr);
+  assert.deepEqual(trailingSiguiente(sinAprobar.stdout), [revisar, "MOTIVO: artefactos sin revisar"]);
+  const cierreSinAprobar = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "coordinar cambio-a 1",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "sin aprobación",
+  ]);
+  assert.equal(cierreSinAprobar.status, 0, cierreSinAprobar.stderr);
+  assert.deepEqual(trailingSiguiente(cierreSinAprobar.stdout), [revisar, "MOTIVO: artefactos sin revisar"]);
+  let log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C\d+ \| .* \| \/openspec-review cambio-a \| pendiente \| propuesto \| Test \| artefactos sin revisar \|$/m,
+  );
+  assert.ok(!/\/opsx-archive/.test(log), "no propone archivo sin aprobación");
+
+  // H02: corrección pendiente de re-revisión: revisa, no archiva.
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({ findings: [GATE_PENDING], reviews: [GATE_APPROVED] }),
+    "utf8",
+  );
+  const pendiente = runGateDocs(root, ["--siguiente"]);
+  assert.equal(pendiente.status, 0, pendiente.stderr);
+  assert.deepEqual(trailingSiguiente(pendiente.stdout), [
+    revisar,
+    "MOTIVO: hallazgos de artefactos corregidos: pendiente de re-revisión (H1)",
+  ]);
+  const cierrePendiente = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "ejecutado", "--autor", "Test", "--nota", "pendiente de re-revisión",
+  ]);
+  assert.equal(cierrePendiente.status, 0, cierrePendiente.stderr);
+  assert.deepEqual(trailingSiguiente(cierrePendiente.stdout), [
+    revisar,
+    "MOTIVO: hallazgos de artefactos corregidos: pendiente de re-revisión (H1)",
+  ]);
+  log = await readGateCommandLog(root);
+  assert.ok(!/\/opsx-archive/.test(log), "no propone archivo con corrección pendiente");
+
+  // H03: la re-revisión aprobada devuelve la acción válida (archivar).
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({
+      findings: [GATE_PENDING.replace("pendiente de revisión", "revisión aprobada")],
+      reviews: [GATE_APPROVED, GATE_APPROVED],
+    }),
+    "utf8",
+  );
+  const aprobada = runGateDocs(root, ["--siguiente"]);
+  assert.equal(aprobada.status, 0, aprobada.stderr);
+  assert.deepEqual(trailingSiguiente(aprobada.stdout), [
+    "SIGUIENTE: /opsx-archive cambio-a",
+    "MOTIVO: todas las tareas están hechas",
+  ]);
+  const cierreAprobada = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "ejecutado", "--autor", "Test", "--nota", "APROBADO",
+  ]);
+  assert.equal(cierreAprobada.status, 0, cierreAprobada.stderr);
+  assert.deepEqual(trailingSiguiente(cierreAprobada.stdout), [
+    "SIGUIENTE: /opsx-archive cambio-a",
+    "MOTIVO: todas las tareas están hechas",
+  ]);
+  log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C\d+ \| .* \| \/opsx-archive cambio-a \| pendiente \| propuesto \| Test \| todas las tareas están hechas \|$/m,
+  );
+});
+
+test("puerta de artefactos H02/H07/2.2a: re-revisión pendiente con límite de rondas para siguiente y cierre", async () => {
+  const root = await makeArtifactGateProject({
+    "cambio-a": gateCompleteTasks({
+      findings: [GATE_PENDING],
+      reviews: [GATE_APPROVED, gateDelta("test"), gateDelta("test")],
+    }),
+  });
+  const tasksPath = path.join(root, "openspec", "changes", "cambio-a", "tasks.md");
+  const causaRepetida = "misma Review-Causa (test) en 2 rondas de artefactos";
+
+  const siguiente = runGateDocs(root, ["--siguiente"]);
+  assert.equal(siguiente.status, 0, siguiente.stderr);
+  assert.equal(siguiente.stdout, `SIGUIENTE: —\nMOTIVO: ${causaRepetida}\n`);
+
+  const cierre = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "tope de rondas",
+  ]);
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.deepEqual(trailingSiguiente(cierre.stdout), ["SIGUIENTE: —", `MOTIVO: ${causaRepetida}`]);
+  let log = await readGateCommandLog(root);
+  assert.match(
+    log,
+    /^\| C1 \| .* \| \/openspec-review cambio-a \| bloqueado \| usuario \| Test \| tope de rondas \|$/m,
+  );
+  assert.ok(!/\| pendiente \|/.test(log), "no registra la revisión recomendada mientras para");
+  assert.ok(!/\/opsx-archive/.test(log), "tampoco propone archivo");
+
+  // La tercera ronda produce la misma parada compartida.
+  await writeFile(
+    tasksPath,
+    gateCompleteTasks({
+      findings: [GATE_PENDING],
+      reviews: [GATE_APPROVED, gateDelta("brief"), gateDelta("test"), gateDelta("alcance")],
+    }),
+    "utf8",
+  );
+  const tercera = runGateDocs(root, ["--siguiente"]);
+  assert.equal(tercera.status, 0, tercera.stderr);
+  assert.deepEqual(trailingSiguiente(tercera.stdout), [
+    "SIGUIENTE: —",
+    "MOTIVO: tope de 3 rondas en revisión de artefactos",
+  ]);
+  const cierreTercera = runGateDocs(root, [
+    "--cierre", "cambio-a", "--comando", "openspec-review cambio-a",
+    "--estado-registro", "bloqueado", "--autor", "Test", "--nota", "tope de 3 rondas",
+  ]);
+  assert.equal(cierreTercera.status, 0, cierreTercera.stderr);
+  assert.deepEqual(trailingSiguiente(cierreTercera.stdout), [
+    "SIGUIENTE: —",
+    "MOTIVO: tope de 3 rondas en revisión de artefactos",
+  ]);
+  log = await readGateCommandLog(root);
+  assert.ok(!/\| pendiente \|/.test(log), "tampoco registra recomendación con tope de rondas");
+});
+
 test("puerta de artefactos: la consulta canónica consume el lector cargado tras la guarda", async () => {
   const { root, laneDir, runGit } = await makeCanonicalProject();
   const readerPath = path.join(root, "scripts", "artifact-review.mjs");
