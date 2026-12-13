@@ -420,3 +420,145 @@ test("worktree canónico con trunk consulta el motor principal y conserva el foc
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// --------------------------------------------------------------------------
+// H10: proyecto generado desde el Template con principal distinta de `main`.
+// El motor, la configuración y el lector viajan en la copia del proyecto: la
+// misma traza bloqueante (`APROBADO` + hallazgo «Ahora») detiene la consulta y
+// la apertura de carril, y una re-revisión aprobada la desbloquea sin depender
+// de rutas ni nombres del Proyecto.
+
+function h10Tasks({ blocked }) {
+  const findings = blocked
+    ? "| H1 | artefactos | 1 | Ahora |"
+    : "| H1 | artefactos | 1 | corregido (revisión aprobada) |";
+  const reviews = ["| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-12-12 12:00 |"];
+  if (!blocked) {
+    reviews.push("| artefactos | APROBADO | Test/Modelo | ~1k tok | 2026-12-13 09:00 |");
+  }
+  return [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "",
+    "> Entrega: demo · Dominios: harness",
+    "",
+    "- [ ] 1.1 Pendiente",
+    "",
+    "## Hallazgos",
+    "",
+    "| ID | Alcance | Ronda | Disposición |",
+    "|---|---|---|---|",
+    findings,
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    ...reviews,
+    "",
+  ].join("\n");
+}
+
+test("H10: proyecto generado con trunk bloquea consulta y apertura hasta la re-revisión", async () => {
+  const dir = await makeProject();
+  const trunkFlags = [...FLAGS];
+  trunkFlags[trunkFlags.indexOf("--main-branch") + 1] = "trunk";
+  try {
+    const bootstrap = runBootstrap(dir, trunkFlags);
+    assert.equal(bootstrap.status, 0, bootstrap.stderr || bootstrap.stdout);
+
+    const config = JSON.parse(await readFile(path.join(dir, "harness.config.json"), "utf8"));
+    assert.equal(config.docs.mainBranch, "trunk", "el bootstrap debe fijar docs.mainBranch en trunk");
+    for (const rel of ["scripts/docs-sync.mjs", "scripts/worktree-deps.mjs", "scripts/artifact-review.mjs"]) {
+      assert.ok(await exists(path.join(dir, rel)), `la copia generada debe incluir ${rel}`);
+    }
+
+    git(["init", "-b", "trunk"], dir);
+    git(["config", "user.name", "Test"], dir);
+    git(["config", "user.email", "test@example.com"], dir);
+
+    const changeDir = path.join(dir, "openspec/changes/demo");
+    await mkdir(changeDir, { recursive: true });
+    const tasksPath = path.join(changeDir, "tasks.md");
+    await writeFile(tasksPath, h10Tasks({ blocked: true }), "utf8");
+    git(["add", "-A"], dir);
+    git(["commit", "-m", "traza bloqueante"], dir);
+
+    const engine = path.join(dir, "scripts/docs-sync.mjs");
+    const worktreeDeps = path.join(dir, "scripts/worktree-deps.mjs");
+    const estadoArgs = ["--estado", "--lane", "demo", "--canonical-status", "--json"];
+
+    // Consulta: el motor canónico del proyecto generado evalúa la puerta con su
+    // propio lector, respeta `trunk` y se detiene explicando los hallazgos.
+    const blocked = spawnSync(process.execPath, [engine, ...estadoArgs], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(blocked.status, 0, blocked.stderr || blocked.stdout);
+    const blockedState = JSON.parse(blocked.stdout);
+    assert.equal(blockedState.engine.mode, "canonical", "la consulta debe validar la entrada canónica");
+    assert.equal(await realpath(blockedState.engine.root), await realpath(dir));
+    assert.equal(blockedState.scope, "lane");
+    assert.equal(blockedState.command, "—");
+    const blockedRow = blockedState.rows.find((row) => row.change === "demo");
+    assert.ok(blockedRow, "la consulta debe incluir el cambio bloqueado");
+    assert.equal(blockedRow.estado, "bloqueado");
+    assert.equal(blockedRow.artifacts.state, "blocked");
+    assert.deepEqual(blockedRow.artifacts.blockIds, ["H1"]);
+    assert.match(blockedRow.motivo, /hallazgos de artefactos «Ahora» pendientes de corrección \(H1\)/);
+
+    // Apertura: rechazo local antes de crear rama o worktree, sin depender de main.
+    assert.equal(git(["symbolic-ref", "--short", "HEAD"], dir).trim(), "trunk");
+    const rejected = spawnSync(
+      process.execPath,
+      [worktreeDeps, "open", "demo", "1", "--root", dir, "--no-fetch", "--no-codegraph"],
+      { cwd: dir, encoding: "utf8" },
+    );
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, /hallazgos «Ahora» pendientes de corrección \(H1\)/);
+    assert.doesNotMatch(rejected.stdout, /OPEN/);
+    assert.equal(await exists(path.join(dir, "paralelo", "demo-1")), false);
+    assert.equal(git(["branch", "--list", "feat/demo-1"], dir).trim(), "");
+
+    // Corrección revisada: se conserva la fila previa y se añade una nueva
+    // re-revisión `APROBADO`; el hallazgo pasa a `corregido (revisión aprobada)`.
+    await writeFile(tasksPath, h10Tasks({ blocked: false }), "utf8");
+    git(["add", "-A"], dir);
+    git(["commit", "-m", "re-revisión aprobada"], dir);
+    const preserved = await readFile(tasksPath, "utf8");
+    assert.match(preserved, /\| artefactos \| APROBADO \| Test\/Modelo \| ~1k tok \| 2026-12-12 12:00 \|/);
+    assert.equal((preserved.match(/^\| artefactos \| APROBADO /gm) ?? []).length, 2);
+
+    const unlocked = spawnSync(process.execPath, [engine, ...estadoArgs], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(unlocked.status, 0, unlocked.stderr || unlocked.stdout);
+    const unlockedState = JSON.parse(unlocked.stdout);
+    const unlockedRow = unlockedState.rows.find((row) => row.change === "demo");
+    assert.ok(unlockedRow);
+    assert.notEqual(unlockedRow.estado, "bloqueado", "la corrección aprobada debe desbloquear la consulta");
+    assert.notEqual(unlockedState.command, "—", "la consulta debe proponer la siguiente acción");
+    assert.equal(unlockedRow.artifacts.state, "clear");
+
+    const opened = spawnSync(
+      process.execPath,
+      [worktreeDeps, "open", "demo", "1", "--root", dir, "--no-fetch", "--no-codegraph"],
+      { cwd: dir, encoding: "utf8" },
+    );
+    assert.equal(opened.status, 0, opened.stderr || opened.stdout);
+    assert.match(opened.stdout, /OPEN feat\/demo-1/);
+    assert.equal(await exists(path.join(dir, "paralelo", "demo-1")), true);
+    const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", "trunk", "feat/demo-1"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(ancestor.status, 0, "el carril debe nacer de la rama configurada trunk");
+  } finally {
+    spawnSync("git", ["worktree", "remove", "--force", path.join(dir, "paralelo", "demo-1")], {
+      cwd: dir,
+    });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
