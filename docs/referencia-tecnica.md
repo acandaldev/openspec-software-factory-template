@@ -66,6 +66,8 @@ La ejecución directa `node scripts/docs-sync.mjs --estado` usa explícitamente 
 
 La opción A se limita a `/estado`: `--plan`, `--siguiente`, `--decide` y `--cierre` mantienen su motor y sus acciones. La consulta es de solo lectura; solo `--fetch` puede actualizar referencias remotas y un fallo de refresco se declara en stderr y en la ficha sin simular información actualizada ni hacer un fetch implícito. La rama principal se toma de `docs.mainBranch` (por defecto `main`), por lo que un valor distinto como `trunk` también resuelve el árbol principal y la selección de datos.
 
+Si la principal local del árbol principal va por detrás de `origin/<docs.mainBranch>`, la consulta canónica no evalúa el estado con datos viejos: muestra `COMANDO: —` y el motivo `principal local desfasada: N commit(s) por detrás de origin/<rama>; ejecuta git pull --ff-only en el árbol principal`. En `--json`, añade de forma aditiva `freshness: { state: "stale-main", behind, remote }`. Sin `--fetch` la comprobación refleja el último fetch; no hay fetch implícito.
+
 ### Detección de bloqueos en `--estado` / `--decide`
 
 - **2 rondas seguidas con la misma `Review-Causa`** o **3 rondas totales** en `CAMBIOS NECESARIOS` → estado `bloqueado` (requiere intervención humana).
