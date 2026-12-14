@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  findDaemonPid,
+  findDaemonPids,
   parseCodegraphDaemons,
   removeLanePathWithRetry,
+  rollbackLaneWorktree,
   stopCodegraphDaemonForPath,
 } from "./worktree-deps.mjs";
 
@@ -1027,7 +1028,7 @@ test("detiene solo el daemon de CodeGraph de la ruta del worktree", () => {
     log: (m) => logs.push(m),
   });
 
-  assert.equal(pid, 4812);
+  assert.deepEqual(pid, [4812]);
   assert.deepEqual(
     calls.filter(([cmd]) => cmd !== "codegraph"),
     [["taskkill", ["/PID", "4812", "/F"]]],
@@ -1054,7 +1055,7 @@ test("en POSIX detiene el daemon con SIGTERM", () => {
     log: () => {},
   });
 
-  assert.equal(pid, 77);
+  assert.deepEqual(pid, [77]);
   assert.deepEqual(calls[calls.length - 1], ["kill", ["-TERM", "77"]]);
 });
 
@@ -1074,7 +1075,7 @@ test("no detiene ningún daemon si la ruta no aparece, no hay comando o la consu
     commandExists: () => true,
     log: (m) => logs.push(m),
   });
-  assert.equal(sinCoincidencia, null);
+  assert.deepEqual(sinCoincidencia, []);
   assert.deepEqual(calls.filter(([cmd]) => cmd !== "codegraph"), []);
   assert.deepEqual(logs, []);
 
@@ -1088,7 +1089,7 @@ test("no detiene ningún daemon si la ruta no aparece, no hay comando o la consu
     commandExists: () => false,
     log: (m) => logs.push(m),
   });
-  assert.equal(sinComando, null);
+  assert.deepEqual(sinComando, []);
 
   const conFallo = stopCodegraphDaemonForPath({
     worktreePath: LANE_PATH,
@@ -1098,8 +1099,25 @@ test("no detiene ningún daemon si la ruta no aparece, no hay comando o la consu
     commandExists: () => true,
     log: (m) => logs.push(m),
   });
-  assert.equal(conFallo, null);
+  assert.deepEqual(conFallo, []);
   assert.match(logs.join("\n"), /WARN no se pudo consultar `codegraph daemons`/);
+
+  // Una excepción del ejecutor se avisa y no bloquea.
+  const conExcepcion = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec: () => {
+      throw new Error("spawnSync codegraph EACCES");
+    },
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+  assert.deepEqual(conExcepcion, []);
+  assert.match(
+    logs.join("\n"),
+    /WARN no se pudo consultar `codegraph daemons`: spawnSync codegraph EACCES; se continúa/,
+  );
 
   // Sin `rootPath` no puede garantizarse la protección del árbol principal.
   assert.throws(
@@ -1130,7 +1148,7 @@ test("no detiene el daemon si la ruta a retirar es la raíz del árbol principal
     log: (m) => logs.push(m),
   });
 
-  assert.equal(pid, null);
+  assert.deepEqual(pid, []);
   assert.deepEqual(calls, []);
   assert.deepEqual(logs, []);
 });
@@ -1153,7 +1171,7 @@ test("si la parada falla avisa, no bloquea y la retirada del carril continúa", 
     log: (m) => logs.push(m),
   });
 
-  assert.equal(pid, null);
+  assert.deepEqual(pid, []);
   assert.deepEqual(calls[calls.length - 1], ["taskkill", ["/PID", "4812", "/F"]]);
   assert.match(logs.join("\n"), /WARN no se pudo detener el daemon de CodeGraph \(pid 4812\)/);
   assert.doesNotMatch(logs.join("\n"), /STOP \.codegraph daemon/);
@@ -1186,13 +1204,137 @@ test("si la parada falla avisa, no bloquea y la retirada del carril continúa", 
 
 test("empareja la ruta del daemon con otro separador, mayúsculas o barra final (win32)", () => {
   const lane = "C:\\work\\openspec-software-factory-template\\paralelo\\fix-X-1";
-  assert.equal(
-    findDaemonPid([{ pid: 7, path: "c:/WORK/openspec-software-factory-template/PARALELO/fix-x-1" }], lane, "win32"),
-    7,
+  assert.deepEqual(
+    findDaemonPids([{ pid: 7, path: "c:/WORK/openspec-software-factory-template/PARALELO/fix-x-1" }], lane, "win32"),
+    [7],
   );
-  assert.equal(findDaemonPid([{ pid: 7, path: `${lane}\\` }], lane, "win32"), 7);
-  assert.equal(findDaemonPid([{ pid: 7, path: MAIN_PATH }], lane, "win32"), null);
-  assert.equal(findDaemonPid([{ pid: 7, path: "c:/work/openspec-software-factory-template" }], MAIN_PATH, "win32"), 7);
+  assert.deepEqual(findDaemonPids([{ pid: 7, path: `${lane}\\` }], lane, "win32"), [7]);
+  assert.deepEqual(findDaemonPids([{ pid: 7, path: MAIN_PATH }], lane, "win32"), []);
+  assert.deepEqual(
+    findDaemonPids([{ pid: 7, path: "c:/work/openspec-software-factory-template" }], MAIN_PATH, "win32"),
+    [7],
+  );
+});
+
+test("empareja el daemon cuyo fichero está directamente en el worktree, no hermanos ni prefijos", () => {
+  const fileInLane = `${LANE_PATH}\\.codegraph\\index.db`;
+  // `path.dirname` del fichero es el worktree: se acepta.
+  assert.deepEqual(
+    findDaemonPids([{ pid: 9, path: `${LANE_PATH}\\codegraph-init.txt` }], LANE_PATH, "win32"),
+    [9],
+    "un fichero directamente dentro del worktree debe emparejar por su directorio",
+  );
+  // Un fichero en un subdirectorio no es el worktree ni su directorio padre.
+  assert.deepEqual(findDaemonPids([{ pid: 9, path: fileInLane }], LANE_PATH, "win32"), []);
+  // Un hermano o un prefijo de la ruta del worktree no deben emparejar.
+  assert.deepEqual(
+    findDaemonPids(
+      [{ pid: 9, path: `${MAIN_PATH}\\paralelo\\fix-x-2\\file.txt` }],
+      LANE_PATH,
+      "win32",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    findDaemonPids([{ pid: 9, path: `${LANE_PATH}-otro\\file.txt` }], LANE_PATH, "win32"),
+    [],
+  );
+});
+
+test("detiene todos los daemons de la ruta y ninguno de otra ruta", () => {
+  const output = [
+    `pid 30200  v1.6.2  up 2738m 29s  ${MAIN_PATH}`,
+    `pid 4812  v1.6.2  up 12m 3s  ${LANE_PATH}`,
+    `pid 4813  v1.6.2  up 12m 2s  ${LANE_PATH}`,
+    `pid 4814  v1.6.2  up 12m 1s  ${MAIN_PATH}\\paralelo\\fix-x-2`,
+    "",
+  ].join("\n");
+  const calls = [];
+  const logs = [];
+  const exec = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "codegraph") return { status: 0, stdout: output, stderr: "" };
+    return { status: 0, stdout: "", stderr: "" };
+  };
+
+  const stopped = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec,
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+
+  assert.deepEqual(stopped, [4812, 4813]);
+  assert.deepEqual(
+    calls.filter(([cmd]) => cmd !== "codegraph"),
+    [
+      ["taskkill", ["/PID", "4812", "/F"]],
+      ["taskkill", ["/PID", "4813", "/F"]],
+    ],
+  );
+  assert.equal((logs.join("\n").match(/STOP \.codegraph daemon/g) ?? []).length, 2);
+  assert.doesNotMatch(logs.join("\n"), /30200|4814/);
+});
+
+test("si una parada lanza, avisa y continúa con el resto de PIDs", () => {
+  const output = [
+    `pid 4812  v1.6.2  up 12m 3s  ${LANE_PATH}`,
+    `pid 4813  v1.6.2  up 12m 2s  ${LANE_PATH}`,
+    "",
+  ].join("\n");
+  const logs = [];
+  const exec = (cmd, args) => {
+    if (cmd === "codegraph") return { status: 0, stdout: output, stderr: "" };
+    if (args[1] === "4812") throw new Error("EPERM: no se puede terminar el proceso");
+    return { status: 0, stdout: "", stderr: "" };
+  };
+
+  const stopped = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec,
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+
+  assert.deepEqual(stopped, [4813]);
+  assert.match(
+    logs.join("\n"),
+    /WARN no se pudo detener el daemon de CodeGraph \(pid 4812\): EPERM: no se puede terminar el proceso/,
+  );
+  assert.match(logs.join("\n"), /STOP \.codegraph daemon \(pid 4813\)/);
+});
+
+test("el rollback de open detiene el daemon antes de retirar y avisa si la parada lanza", () => {
+  const events = [];
+  const logs = [];
+
+  const result = rollbackLaneWorktree({
+    wtPath: LANE_PATH,
+    root: MAIN_PATH,
+    stopDaemon: ({ worktreePath, rootPath }) => {
+      events.push(["stop", worktreePath, rootPath]);
+      throw new Error("EACCES: no se puede terminar el proceso");
+    },
+    remove: () => {
+      events.push("remove");
+      return true;
+    },
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(result, true);
+  assert.deepEqual(events, [
+    ["stop", LANE_PATH, MAIN_PATH],
+    "remove",
+  ]);
+  assert.match(
+    logs.join("\n"),
+    /WARN no se pudo detener el daemon de CodeGraph al revertir el carril: EACCES: no se puede terminar el proceso/,
+  );
 });
 
 test("detiene el daemon de la ruta del carril antes de retirar", () => {

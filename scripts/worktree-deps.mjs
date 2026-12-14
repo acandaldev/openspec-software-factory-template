@@ -315,10 +315,11 @@ function canIgnoreLockedEmptyDir(wtPath, error) {
 // --- Daemon de CodeGraph por carril -----------------------------------------
 // En Windows el daemon que CodeGraph arranca dentro de un carril mantiene la
 // carpeta abierta y `git worktree remove` falla con "Invalid argument" /
-// "Device or resource busy". Antes de retirar el carril se detiene SOLO el
-// daemon cuya ruta coincide exactamente con la del worktree (nunca el del árbol
-// principal ni el de otro carril) y se reintenta la retirada. Todo error de la
-// consulta o de la parada se ignora con aviso: nunca bloquea el cierre.
+// "Device or resource busy". Antes de retirar el carril se detienen TODOS los
+// daemons cuya ruta es el worktree o un fichero directamente contenido en él
+// (nunca el del árbol principal, el de un hermano ni el de otro carril) y se
+// reintenta la retirada. Todo error de la consulta o de la parada se ignora con
+// aviso: nunca bloquea el cierre.
 
 export const REMOVE_LANE_ATTEMPTS = 3;
 const REMOVE_LANE_DELAY_MS = 300;
@@ -355,11 +356,27 @@ function normalizeDaemonPath(value, platform) {
   return platform === "win32" ? trimmed.toLowerCase().replace(/\//g, "\\") : trimmed;
 }
 
-export function findDaemonPid(daemons, worktreePath, platform = process.platform) {
+function daemonParentPath(value, platform) {
+  const normalized = normalizeDaemonPath(value, platform);
+  const sep = platform === "win32" ? "\\" : "/";
+  const index = normalized.lastIndexOf(sep);
+  // `index <= 0` cubre la raíz y las rutas sin separador.
+  return index <= 0 ? "" : normalized.slice(0, index);
+}
+
+export function findDaemonPids(daemons, worktreePath, platform = process.platform) {
   const target = normalizeDaemonPath(worktreePath, platform);
-  if (!target) return null;
-  const hit = daemons.find((d) => normalizeDaemonPath(d.path, platform) === target);
-  return hit ? hit.pid : null;
+  if (!target) return [];
+  return daemons
+    .filter((d) => {
+      const reported = normalizeDaemonPath(d.path, platform);
+      return reported === target || daemonParentPath(d.path, platform) === target;
+    })
+    .map((d) => d.pid);
+}
+
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 export function stopCodegraphDaemonForPath({
@@ -375,37 +392,56 @@ export function stopCodegraphDaemonForPath({
   if (!rootPath) {
     throw new Error("stopCodegraphDaemonForPath requiere rootPath para proteger el árbol principal.");
   }
-  if (!worktreePath) return null;
+  if (!worktreePath) return [];
   // Nunca se detiene el daemon del árbol principal: si la ruta a retirar es la
   // raíz, se conserva (protege el índice de la sesión principal).
-  if (samePath(worktreePath, rootPath)) return null;
-  if (!commandExists("codegraph")) return null;
-  const res = exec("codegraph", ["daemons"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-    shell: platform === "win32",
-  });
-  if (res?.error?.code === "ENOENT") return null;
+  if (samePath(worktreePath, rootPath)) return [];
+  if (!commandExists("codegraph")) return [];
+  let res;
+  try {
+    res = exec("codegraph", ["daemons"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      shell: platform === "win32",
+    });
+  } catch (error) {
+    log(
+      `WARN no se pudo consultar \`codegraph daemons\`: ${errorMessage(error)}; se continúa sin detener el daemon`,
+    );
+    return [];
+  }
+  if (res?.error?.code === "ENOENT") return [];
   if (!res || res.status !== 0) {
     log("WARN no se pudo consultar `codegraph daemons`; se continúa sin detener el daemon");
-    return null;
+    return [];
   }
-  const pid = findDaemonPid(parseCodegraphDaemons(res.stdout), worktreePath, platform);
-  if (pid === null) return null;
-  const kill =
-    platform === "win32"
-      ? exec("taskkill", ["/PID", String(pid), "/F"], {
-          encoding: "utf8",
-          stdio: "ignore",
-          shell: true,
-        })
-      : exec("kill", ["-TERM", String(pid)], { encoding: "utf8", stdio: "ignore" });
-  if (!kill || kill.status !== 0) {
-    log(`WARN no se pudo detener el daemon de CodeGraph (pid ${pid}); se continúa`);
-    return null;
+  const pids = findDaemonPids(parseCodegraphDaemons(res.stdout), worktreePath, platform);
+  const stopped = [];
+  for (const pid of pids) {
+    let kill;
+    try {
+      kill =
+        platform === "win32"
+          ? exec("taskkill", ["/PID", String(pid), "/F"], {
+              encoding: "utf8",
+              stdio: "ignore",
+              shell: true,
+            })
+          : exec("kill", ["-TERM", String(pid)], { encoding: "utf8", stdio: "ignore" });
+    } catch (error) {
+      log(
+        `WARN no se pudo detener el daemon de CodeGraph (pid ${pid}): ${errorMessage(error)}; se continúa`,
+      );
+      continue;
+    }
+    if (!kill || kill.status !== 0) {
+      log(`WARN no se pudo detener el daemon de CodeGraph (pid ${pid}); se continúa`);
+      continue;
+    }
+    log(`STOP .codegraph daemon (pid ${pid})`);
+    stopped.push(pid);
   }
-  log(`STOP .codegraph daemon (pid ${pid})`);
-  return pid;
+  return stopped;
 }
 
 // Retira la carpeta de un carril deteniendo antes su daemon y reintentando un
@@ -445,6 +481,26 @@ export function removeLanePathWithRetry({
     return false;
   }
   return true;
+}
+
+// Rollback de `open`: detiene best-effort el daemon del carril antes de retirar
+// su worktree. Una excepción de la parada se avisa y nunca impide la retirada.
+export function rollbackLaneWorktree({
+  wtPath,
+  root,
+  stopDaemon = ({ worktreePath, rootPath }) =>
+    stopCodegraphDaemonForPath({ worktreePath, rootPath }),
+  remove,
+  log = console.log,
+}) {
+  try {
+    stopDaemon({ worktreePath: wtPath, rootPath: root });
+  } catch (error) {
+    log(
+      `WARN no se pudo detener el daemon de CodeGraph al revertir el carril: ${errorMessage(error)}`,
+    );
+  }
+  return remove();
 }
 
 function git(cwd, args) {
@@ -931,16 +987,14 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
     } catch {
       // Continúa el rollback aunque falle unlink parcial.
     }
-    // Windows: el daemon de CodeGraph del carril recién creado mantiene la
-    // carpeta abierta y `git worktree remove --force` falla. Se detiene SOLO el
-    // daemon de esta ruta (nunca el de la raíz); si la parada falla, el rollback
-    // se completa igual que antes.
-    try {
-      stopCodegraphDaemonForPath({ worktreePath: wtPath, rootPath: root });
-    } catch {
-      // Best-effort: la parada no debe impedir revertir rama y registro.
-    }
-    git(root, ["worktree", "remove", "--force", wtPath]);
+    // El daemon del carril recién creado mantiene la carpeta abierta en Windows
+    // y `git worktree remove --force` fallaría. Se detiene SOLO el de esta ruta
+    // (nunca el de la raíz); si la parada lanza, se avisa y el rollback sigue.
+    rollbackLaneWorktree({
+      wtPath,
+      root,
+      remove: () => git(root, ["worktree", "remove", "--force", wtPath]),
+    });
     git(root, ["worktree", "prune"]);
     git(root, ["branch", "-D", branchName]);
     try {
