@@ -1828,11 +1828,6 @@ async function buildEstado(historico = false, options = {}) {
     const staleness = mainBranchBehindOrigin(gitCtx.mainRoot);
     if (staleness !== null) return staleMainState(staleness, requestedScope, gitCtx);
   }
-  // D2: la consulta canónica lee el checkout del árbol principal; con esa copia
-  // por detrás de su referencia remota no se evalúa nada (ni filas, ni PRs, ni
-  // comando) y se explica la parada. Sin refs frescas la comprobación refleja
-  // el último fetch (solo `--fetch` actualiza refs; no hay fetch implícito). Los
-  // modos locales no pasan `engineMode` y conservan su comportamiento.
   const mainChangesDir = path.join(gitCtx.mainRoot, DOCS_CONFIG.changesDir);
   const currentChangesDir = path.join(gitCtx.currentWorktree, DOCS_CONFIG.changesDir);
   const mainMemoryPath = path.join(gitCtx.mainRoot, DOCS_CONFIG.memoryFile);
