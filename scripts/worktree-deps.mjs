@@ -312,6 +312,141 @@ function canIgnoreLockedEmptyDir(wtPath, error) {
   }
 }
 
+// --- Daemon de CodeGraph por carril -----------------------------------------
+// En Windows el daemon que CodeGraph arranca dentro de un carril mantiene la
+// carpeta abierta y `git worktree remove` falla con "Invalid argument" /
+// "Device or resource busy". Antes de retirar el carril se detiene SOLO el
+// daemon cuya ruta coincide exactamente con la del worktree (nunca el del árbol
+// principal ni el de otro carril) y se reintenta la retirada. Todo error de la
+// consulta o de la parada se ignora con aviso: nunca bloquea el cierre.
+
+export const REMOVE_LANE_ATTEMPTS = 3;
+const REMOVE_LANE_DELAY_MS = 300;
+
+function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // Sin SharedArrayBuffer disponible: se reintenta sin espera.
+  }
+}
+
+// `codegraph daemons` imprime una línea por daemon con el formato
+// `pid <pid>  v<versión>  up <uptime>  <ruta>`.
+export function parseCodegraphDaemons(output) {
+  const daemons = [];
+  for (const rawLine of String(output ?? "").split(/\r?\n/)) {
+    const m = /^\s*pid\s+(\d+)\s+(.*)$/i.exec(rawLine);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const pathMatch = /(?:^|\s)((?:[A-Za-z]:[\\/]|\/|\\\\)[^\n]*)$/.exec(m[2]);
+    if (!pid || !pathMatch) continue;
+    daemons.push({ pid, path: pathMatch[1].trim() });
+  }
+  return daemons;
+}
+
+function normalizeDaemonPath(value, platform) {
+  const trimmed = String(value ?? "")
+    .trim()
+    .replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  return platform === "win32" ? trimmed.toLowerCase().replace(/\//g, "\\") : trimmed;
+}
+
+export function findDaemonPid(daemons, worktreePath, platform = process.platform) {
+  const target = normalizeDaemonPath(worktreePath, platform);
+  if (!target) return null;
+  const hit = daemons.find((d) => normalizeDaemonPath(d.path, platform) === target);
+  return hit ? hit.pid : null;
+}
+
+export function stopCodegraphDaemonForPath({
+  worktreePath,
+  rootPath,
+  exec = spawnSync,
+  platform = process.platform,
+  commandExists = hasCommand,
+  log = console.log,
+}) {
+  // `rootPath` es obligatorio: sin él no puede garantizarse que no se detenga el
+  // daemon del árbol principal.
+  if (!rootPath) {
+    throw new Error("stopCodegraphDaemonForPath requiere rootPath para proteger el árbol principal.");
+  }
+  if (!worktreePath) return null;
+  // Nunca se detiene el daemon del árbol principal: si la ruta a retirar es la
+  // raíz, se conserva (protege el índice de la sesión principal).
+  if (samePath(worktreePath, rootPath)) return null;
+  if (!commandExists("codegraph")) return null;
+  const res = exec("codegraph", ["daemons"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    shell: platform === "win32",
+  });
+  if (res?.error?.code === "ENOENT") return null;
+  if (!res || res.status !== 0) {
+    log("WARN no se pudo consultar `codegraph daemons`; se continúa sin detener el daemon");
+    return null;
+  }
+  const pid = findDaemonPid(parseCodegraphDaemons(res.stdout), worktreePath, platform);
+  if (pid === null) return null;
+  const kill =
+    platform === "win32"
+      ? exec("taskkill", ["/PID", String(pid), "/F"], {
+          encoding: "utf8",
+          stdio: "ignore",
+          shell: true,
+        })
+      : exec("kill", ["-TERM", String(pid)], { encoding: "utf8", stdio: "ignore" });
+  if (!kill || kill.status !== 0) {
+    log(`WARN no se pudo detener el daemon de CodeGraph (pid ${pid}); se continúa`);
+    return null;
+  }
+  log(`STOP .codegraph daemon (pid ${pid})`);
+  return pid;
+}
+
+// Retira la carpeta de un carril deteniendo antes su daemon y reintentando un
+// número acotado de veces. Un error que no sea de bloqueo (permisos, ficheros
+// sin registrar) sigue abortando; si tras los reintentos la carpeta está vacía
+// pero bloqueada, se avisa y se deja para el próximo open/close.
+export function removeLanePathWithRetry({
+  wtPath,
+  root,
+  remove,
+  stopDaemon = ({ worktreePath, rootPath }) =>
+    stopCodegraphDaemonForPath({ worktreePath, rootPath }),
+  attempts = REMOVE_LANE_ATTEMPTS,
+  delayMs = REMOVE_LANE_DELAY_MS,
+  sleep = sleepSync,
+  log = console.log,
+}) {
+  stopDaemon({ worktreePath: wtPath, rootPath: root });
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      remove();
+      return true;
+    } catch (error) {
+      // El clasificador decide primero: un error no bloqueante aborta aunque la
+      // carpeta ya no exista; un bloqueo con la carpeta ya retirada es éxito.
+      if (!canIgnoreLockedEmptyDir(wtPath, error)) throw error;
+      if (!fs.existsSync(wtPath)) return true;
+      lastError = error;
+      if (attempt < attempts) sleep(delayMs);
+    }
+  }
+  if (lastError) {
+    log(
+      `WARN no se pudo borrar ${wtPath} (carpeta vacía bloqueada); se reintentará en el próximo open/close`,
+    );
+    return false;
+  }
+  return true;
+}
+
 function git(cwd, args) {
   return spawnSync("git", args, { cwd, encoding: "utf8" });
 }
@@ -796,6 +931,15 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
     } catch {
       // Continúa el rollback aunque falle unlink parcial.
     }
+    // Windows: el daemon de CodeGraph del carril recién creado mantiene la
+    // carpeta abierta y `git worktree remove --force` falla. Se detiene SOLO el
+    // daemon de esta ruta (nunca el de la raíz); si la parada falla, el rollback
+    // se completa igual que antes.
+    try {
+      stopCodegraphDaemonForPath({ worktreePath: wtPath, rootPath: root });
+    } catch {
+      // Best-effort: la parada no debe impedir revertir rama y registro.
+    }
     git(root, ["worktree", "remove", "--force", wtPath]);
     git(root, ["worktree", "prune"]);
     git(root, ["branch", "-D", branchName]);
@@ -907,16 +1051,17 @@ function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) 
     }
 
     if (registeredWtPath) {
-      try {
-        gitMust(root, ["worktree", "remove", registeredWtPath], "git worktree remove");
-      } catch (error) {
-        // Windows: un watcher vivo puede impedir borrar la carpeta aunque el
-        // worktree ya esté desregistrado y no quede nada propio dentro. No
-        // bloquea el carril siguiente: se avisa y se reintenta en el próximo
-        // open/close (la carpeta huérfana sigue en `paralelo/` hasta entonces).
-        if (!canIgnoreLockedEmptyDir(wtPath, error)) throw error;
-        console.log(`WARN no se pudo borrar ${wtPath} (carpeta vacía bloqueada); se reintentará en el próximo open/close`);
-      }
+      // Windows: un watcher vivo puede impedir borrar la carpeta aunque el
+      // worktree ya esté desregistrado y no quede nada propio dentro. Se detiene
+      // el daemon de CodeGraph de ESTA ruta (nunca el de la raíz) y se reintenta;
+      // si sigue bloqueada, no bloquea el carril siguiente (la carpeta huérfana
+      // se reintenta en el próximo open/close).
+      removeLanePathWithRetry({
+        wtPath,
+        root,
+        remove: () =>
+          gitMust(root, ["worktree", "remove", registeredWtPath], "git worktree remove"),
+      });
     } else {
       const remainingFiles = findRemainingFiles(wtPath);
       if (remainingFiles.length > 0) {
@@ -924,12 +1069,11 @@ function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) 
           `El directorio huérfano ${wtPath} contiene ficheros sin registrar (${remainingFiles.slice(0, 5).join(", ")}); revísalo manualmente.`,
         );
       }
-      try {
-        fs.rmSync(wtPath, { recursive: true, force: true });
-      } catch (error) {
-        if (!canIgnoreLockedEmptyDir(wtPath, error)) throw error;
-        console.log(`WARN no se pudo borrar ${wtPath} (carpeta vacía bloqueada); se reintentará en el próximo open/close`);
-      }
+      removeLanePathWithRetry({
+        wtPath,
+        root,
+        remove: () => fs.rmSync(wtPath, { recursive: true, force: true }),
+      });
     }
   }
 
@@ -999,22 +1143,37 @@ function closeAllChangeLanes({ root, change, dryRun, noFetch }) {
   }
 }
 
-try {
-  const parsed = parseArgs(process.argv.slice(2));
-  if (parsed.action === "link") {
-    const { sharedDirs } = loadHarnessConfig(parsed.root);
-    linkSharedDirs(parsed.root, parsed.worktree, sharedDirs, { strict: parsed.strict });
-  } else if (parsed.action === "unlink") {
-    const { sharedDirs } = loadHarnessConfig(parsed.root);
-    unlinkSharedDirs(parsed.root, parsed.worktree, sharedDirs);
-  } else if (parsed.action === "open") {
-    openLane(parsed);
-  } else if (parsed.block === null) {
-    closeAllChangeLanes(parsed);
-  } else {
-    closeLane(parsed);
+function main(argv) {
+  try {
+    const parsed = parseArgs(argv);
+    if (parsed.action === "link") {
+      const { sharedDirs } = loadHarnessConfig(parsed.root);
+      linkSharedDirs(parsed.root, parsed.worktree, sharedDirs, { strict: parsed.strict });
+    } else if (parsed.action === "unlink") {
+      const { sharedDirs } = loadHarnessConfig(parsed.root);
+      unlinkSharedDirs(parsed.root, parsed.worktree, sharedDirs);
+    } else if (parsed.action === "open") {
+      openLane(parsed);
+    } else if (parsed.block === null) {
+      closeAllChangeLanes(parsed);
+    } else {
+      closeLane(parsed);
+    }
+  } catch (err) {
+    console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   }
-} catch (err) {
-  console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
 }
+
+// Permite importar las funciones puras desde los tests sin ejecutar el CLI.
+const invokedDirectly = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return samePath(path.resolve(entry), fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) main(process.argv.slice(2));

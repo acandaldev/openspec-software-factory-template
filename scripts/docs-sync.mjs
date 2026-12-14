@@ -664,6 +664,65 @@ function assertCanonicalStatus() {
   return canonicalReader;
 }
 
+// Frescura de la principal local: el estado canónico se construye con el
+// checkout del árbol principal y, si esa copia va por detrás de su referencia
+// remota, decide con datos viejos (llega a proponer trabajo ya mergeado). Se
+// mide antes de evaluar y con las refs disponibles: solo `--fetch` actualiza
+// refs, así que sin él la comprobación refleja el último fetch, y sin
+// `origin/<rama>` no hay referencia que comparar. Solo un número positivo de
+// commits ausentes detiene la consulta; el resto conserva el comportamiento.
+function mainBranchBehindOrigin(mainRoot) {
+  const remote = `origin/${MAIN_BRANCH}`;
+  const resolved = runCommandIn(mainRoot, "git", [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${remote}^{commit}`,
+  ]);
+  if (resolved === null) return null;
+  const count = runCommandIn(mainRoot, "git", ["rev-list", "--count", `HEAD..${remote}`]);
+  const behind = Number.parseInt(count ?? "", 10);
+  if (!Number.isInteger(behind) || behind <= 0) return null;
+  return { behind, remote };
+}
+
+function engineRootPath() {
+  try {
+    return realpathSync(ROOT);
+  } catch {
+    return ROOT;
+  }
+}
+
+// Parada de la consulta canónica sin evaluar filas ni PRs: `COMANDO: —`, motivo
+// accionable y estado aditivo `freshness.state = "stale-main"`. Se conservan
+// claves y tipos del resto de la salida; `scope` refleja lo pedido (no se
+// resolvió el alcance) y `current` solo aporta rama y worktree reales.
+function staleMainState(staleness, scope, gitCtx) {
+  const commits = staleness.behind === 1 ? "commit" : "commits";
+  return {
+    scope,
+    current: {
+      kind: "stale-main",
+      change: null,
+      block: null,
+      branch: gitCtx.branch,
+      worktree: gitCtx.currentWorktree,
+    },
+    engine: { mode: "canonical", root: engineRootPath() },
+    contextStatus: null,
+    warnings: [],
+    headerLine: null,
+    rows: [],
+    others: [],
+    command: "—",
+    reason: `principal local desfasada: ${staleness.behind} ${commits} por detrás de ${staleness.remote}; ejecuta git pull --ff-only en el árbol principal`,
+    hint: null,
+    curation: null,
+    freshness: { state: "stale-main", behind: staleness.behind, remote: staleness.remote },
+  };
+}
+
 function ghOutput(args) {
   const bin = process.env.OPENSPEC_GH_BIN || "gh";
   const result = spawnSync(bin, args, {
@@ -1725,6 +1784,9 @@ function formatEstadoJson(state) {
       reason: state.reason,
       hint: state.hint,
       curation: state.curation,
+      // Aditivo y solo en la parada canónica: el resto de la salida conserva
+      // exactamente sus claves.
+      ...(state.freshness ? { freshness: state.freshness } : {}),
     },
     null,
     2,
@@ -1757,6 +1819,15 @@ async function buildEstado(historico = false, options = {}) {
   // Procedencia de las refs Git compartida por la ficha humana y `warnings`.
   const fetchState = options.fetchState ?? "not-requested";
   const gitCtx = resolveGitContext(options.cwd ?? process.cwd());
+  // D2: la consulta canónica lee el checkout del árbol principal; con esa copia
+  // por detrás de su referencia remota no se evalúa nada (ni filas, ni PRs, ni
+  // comando) y se explica la parada. Sin refs frescas la comprobación refleja
+  // el último fetch (solo `--fetch` actualiza refs; no hay fetch implícito). Los
+  // modos locales no pasan `engineMode` y conservan su comportamiento.
+  if (options.engineMode === "canonical") {
+    const staleness = mainBranchBehindOrigin(gitCtx.mainRoot);
+    if (staleness !== null) return staleMainState(staleness, requestedScope, gitCtx);
+  }
   const mainChangesDir = path.join(gitCtx.mainRoot, DOCS_CONFIG.changesDir);
   const currentChangesDir = path.join(gitCtx.currentWorktree, DOCS_CONFIG.changesDir);
   const mainMemoryPath = path.join(gitCtx.mainRoot, DOCS_CONFIG.memoryFile);
@@ -2182,17 +2253,11 @@ async function buildEstado(historico = false, options = {}) {
   // adaptador invocó el motor del árbol principal con `--canonical-status`.
   // Las advertencias reutilizan las mismas frases que la ficha humana para que
   // ambas representaciones coincidan.
-  let engineRoot = ROOT;
-  try {
-    engineRoot = realpathSync(ROOT);
-  } catch {
-    engineRoot = ROOT;
-  }
   const warnings = contextStatus ? fixContextWarnings(contextStatus, fetchState) : [];
   return {
     scope: effectiveScope,
     current,
-    engine: { mode: options.engineMode === "canonical" ? "canonical" : "local", root: engineRoot },
+    engine: { mode: options.engineMode === "canonical" ? "canonical" : "local", root: engineRootPath() },
     contextStatus,
     warnings,
     headerLine,

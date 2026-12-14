@@ -6,14 +6,21 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  findDaemonPid,
+  parseCodegraphDaemons,
+  removeLanePathWithRetry,
+  stopCodegraphDaemonForPath,
+} from "./worktree-deps.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, "worktree-deps.mjs");
 const DOCS_SYNC = path.join(HERE, "docs-sync.mjs");
 
-function runScript(args) {
+function runScript(args, { env } = {}) {
   return spawnSync(process.execPath, [SCRIPT, ...args], {
     encoding: "utf8",
+    ...(env ? { env } : {}),
   });
 }
 
@@ -984,4 +991,551 @@ test("open rechaza traza ausente con principal adelantada antes de empujar", asy
   assert.match(git(root, ["branch", "--list", "feat/demo-1"]).stdout, /feat\/demo-1/);
   assert.equal(fs.existsSync(path.join(root, "paralelo", "demo-2")), false);
   assert.equal(git(root, ["branch", "--list", "feat/demo-2"]).stdout.trim(), "");
+});
+
+// --- Daemon de CodeGraph por carril -----------------------------------------
+// `codegraph daemons` imprime `pid <pid>  v<versión>  up <uptime>  <ruta>`.
+const MAIN_PATH = "C:\\work\\openspec-software-factory-template";
+const LANE_PATH = `${MAIN_PATH}\\paralelo\\fix-x-1`;
+const DAEMONS_OUTPUT = [
+  `pid 30200  v1.6.2  up 2738m 29s  ${MAIN_PATH}`,
+  `pid 4812  v1.6.2  up 12m 3s  ${LANE_PATH}`,
+  "",
+].join("\n");
+
+test("detiene solo el daemon de CodeGraph de la ruta del worktree", () => {
+  assert.deepEqual(parseCodegraphDaemons(DAEMONS_OUTPUT), [
+    { pid: 30200, path: MAIN_PATH },
+    { pid: 4812, path: LANE_PATH },
+  ]);
+  assert.deepEqual(parseCodegraphDaemons("no daemons running\n"), []);
+
+  const calls = [];
+  const exec = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "codegraph") return { status: 0, stdout: DAEMONS_OUTPUT, stderr: "" };
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const logs = [];
+
+  const pid = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec,
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(pid, 4812);
+  assert.deepEqual(
+    calls.filter(([cmd]) => cmd !== "codegraph"),
+    [["taskkill", ["/PID", "4812", "/F"]]],
+  );
+  assert.match(logs.join("\n"), /STOP \.codegraph daemon \(pid 4812\)/);
+});
+
+test("en POSIX detiene el daemon con SIGTERM", () => {
+  const calls = [];
+  const exec = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "codegraph") {
+      return { status: 0, stdout: `pid 77  v1.6.2  up 1m 1s  /work/tpl/paralelo/fix-x-1`, stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+
+  const pid = stopCodegraphDaemonForPath({
+    worktreePath: "/work/tpl/paralelo/fix-x-1",
+    rootPath: "/work/tpl",
+    exec,
+    platform: "linux",
+    commandExists: () => true,
+    log: () => {},
+  });
+
+  assert.equal(pid, 77);
+  assert.deepEqual(calls[calls.length - 1], ["kill", ["-TERM", "77"]]);
+});
+
+test("no detiene ningún daemon si la ruta no aparece, no hay comando o la consulta falla", () => {
+  const calls = [];
+  const logs = [];
+  const execOk = (cmd, args) => {
+    calls.push([cmd, args]);
+    return { status: 0, stdout: DAEMONS_OUTPUT, stderr: "" };
+  };
+
+  const sinCoincidencia = stopCodegraphDaemonForPath({
+    worktreePath: "C:\\work\\otro-carril-2",
+    rootPath: MAIN_PATH,
+    exec: execOk,
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(sinCoincidencia, null);
+  assert.deepEqual(calls.filter(([cmd]) => cmd !== "codegraph"), []);
+  assert.deepEqual(logs, []);
+
+  const sinComando = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec: () => {
+      throw new Error("no debería ejecutarse sin `codegraph` en el PATH");
+    },
+    platform: "win32",
+    commandExists: () => false,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(sinComando, null);
+
+  const conFallo = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec: () => ({ status: 1, stdout: "", stderr: "boom" }),
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(conFallo, null);
+  assert.match(logs.join("\n"), /WARN no se pudo consultar `codegraph daemons`/);
+
+  // Sin `rootPath` no puede garantizarse la protección del árbol principal.
+  assert.throws(
+    () =>
+      stopCodegraphDaemonForPath({
+        worktreePath: LANE_PATH,
+        exec: () => {
+          throw new Error("no debería ejecutarse sin rootPath");
+        },
+        commandExists: () => true,
+      }),
+    /requiere rootPath/,
+  );
+});
+
+test("no detiene el daemon si la ruta a retirar es la raíz del árbol principal", () => {
+  const calls = [];
+  const logs = [];
+  const pid = stopCodegraphDaemonForPath({
+    worktreePath: MAIN_PATH,
+    rootPath: MAIN_PATH,
+    exec: (...args) => {
+      calls.push(args);
+      return { status: 0, stdout: DAEMONS_OUTPUT, stderr: "" };
+    },
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(pid, null);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(logs, []);
+});
+
+test("si la parada falla avisa, no bloquea y la retirada del carril continúa", () => {
+  const calls = [];
+  const logs = [];
+  const exec = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "codegraph") return { status: 0, stdout: DAEMONS_OUTPUT, stderr: "" };
+    return { status: 1, stdout: "", stderr: "El proceso no se puede terminar." };
+  };
+
+  const pid = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec,
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(pid, null);
+  assert.deepEqual(calls[calls.length - 1], ["taskkill", ["/PID", "4812", "/F"]]);
+  assert.match(logs.join("\n"), /WARN no se pudo detener el daemon de CodeGraph \(pid 4812\)/);
+  assert.doesNotMatch(logs.join("\n"), /STOP \.codegraph daemon/);
+
+  // El fallo de la parada no aborta la retirada: se reintenta y se completa.
+  const events = [];
+  const removed = removeLanePathWithRetry({
+    wtPath: LANE_PATH,
+    root: MAIN_PATH,
+    stopDaemon: ({ worktreePath, rootPath }) =>
+      stopCodegraphDaemonForPath({
+        worktreePath,
+        rootPath,
+        exec,
+        platform: "win32",
+        commandExists: () => true,
+        log: (m) => events.push(m),
+      }),
+    remove: () => events.push("remove"),
+    log: (m) => events.push(m),
+  });
+
+  assert.equal(removed, true);
+  assert.deepEqual(
+    events.filter((e) => e === "remove"),
+    ["remove"],
+  );
+  assert.match(events.join("\n"), /WARN no se pudo detener el daemon de CodeGraph/);
+});
+
+test("empareja la ruta del daemon con otro separador, mayúsculas o barra final (win32)", () => {
+  const lane = "C:\\work\\openspec-software-factory-template\\paralelo\\fix-X-1";
+  assert.equal(
+    findDaemonPid([{ pid: 7, path: "c:/WORK/openspec-software-factory-template/PARALELO/fix-x-1" }], lane, "win32"),
+    7,
+  );
+  assert.equal(findDaemonPid([{ pid: 7, path: `${lane}\\` }], lane, "win32"), 7);
+  assert.equal(findDaemonPid([{ pid: 7, path: MAIN_PATH }], lane, "win32"), null);
+  assert.equal(findDaemonPid([{ pid: 7, path: "c:/work/openspec-software-factory-template" }], MAIN_PATH, "win32"), 7);
+});
+
+test("detiene el daemon de la ruta del carril antes de retirar", () => {
+  const events = [];
+  const removed = removeLanePathWithRetry({
+    wtPath: LANE_PATH,
+    root: MAIN_PATH,
+    stopDaemon: (args) => events.push(["stop", args]),
+    remove: () => events.push(["remove"]),
+  });
+
+  assert.equal(removed, true);
+  assert.deepEqual(events, [
+    ["stop", { worktreePath: LANE_PATH, rootPath: MAIN_PATH }],
+    ["remove"],
+  ]);
+});
+
+test("reintenta la retirada y conserva el WARN si la carpeta sigue bloqueada", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "worktree-deps-retry-"));
+  t.after(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+  const wtPath = path.join(base, "fix-x-1");
+  await mkdir(wtPath, { recursive: true });
+
+  const events = [];
+  const logs = [];
+  const lockedError = () => {
+    const err = new Error("EBUSY: resource busy or locked, rmdir");
+    err.code = "EBUSY";
+    return err;
+  };
+
+  const removed = removeLanePathWithRetry({
+    wtPath,
+    root: MAIN_PATH,
+    stopDaemon: () => events.push("stop"),
+    remove: () => {
+      events.push("remove");
+      throw lockedError();
+    },
+    attempts: 3,
+    delayMs: 10,
+    sleep: () => events.push("sleep"),
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(removed, false);
+  assert.deepEqual(events, ["stop", "remove", "sleep", "remove", "sleep", "remove"]);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /WARN no se pudo borrar/);
+  assert.match(logs[0], /se reintentará en el próximo open\/close/);
+});
+
+test("un error no bloqueante aborta aunque la carpeta ya no exista", () => {
+  const missing = path.join(tmpdir(), `worktree-deps-missing-${process.pid}-${Date.now()}`);
+  assert.equal(fs.existsSync(missing), false);
+
+  const ioError = Object.assign(new Error("EIO: i/o error, unlink"), { code: "EIO" });
+  assert.throws(
+    () =>
+      removeLanePathWithRetry({
+        wtPath: missing,
+        root: MAIN_PATH,
+        stopDaemon: () => {},
+        remove: () => {
+          throw ioError;
+        },
+        attempts: 3,
+        sleep: () => {},
+        log: () => {},
+      }),
+    /EIO: i\/o error, unlink/,
+  );
+
+  const lockedError = Object.assign(new Error("EBUSY: resource busy or locked"), {
+    code: "EBUSY",
+  });
+  const removed = removeLanePathWithRetry({
+    wtPath: missing,
+    root: MAIN_PATH,
+    stopDaemon: () => {},
+    remove: () => {
+      throw lockedError;
+    },
+    attempts: 3,
+    sleep: () => {},
+    log: () => {},
+  });
+  assert.equal(removed, true);
+});
+
+// Binarios falsos al frente del PATH: `codegraph` anuncia un daemon con la ruta
+// del carril y `taskkill`/`kill` solo registran la invocación (nunca matan un
+// proceso real). `lane=present` prueba que la carpeta aún existía al detener el
+// daemon, es decir, que la parada ocurrió antes de retirar el worktree. Con
+// `initUntracked` el `codegraph init` falso deja ese fichero dentro del worktree
+// para forzar el rollback de `open`.
+async function setupFakeDaemonBins(base, lane, pid, { initUntracked = null } = {}) {
+  const fakeDir = path.join(base, "fakes");
+  const logFile = path.join(base, "fakes.log");
+  await mkdir(fakeDir, { recursive: true });
+
+  if (process.platform === "win32") {
+    const script = ["@echo off", 'if /I "%~1"=="daemons" goto daemons'];
+    if (initUntracked) script.push('if /I "%~1"=="init" goto init');
+    script.push(
+      'echo other %*>>"%WD_FAKE_LOG%"',
+      "exit /b 0",
+      ":daemons",
+      'echo daemons>>"%WD_FAKE_LOG%"',
+      `echo pid ${pid}  v1.6.2  up 1m 1s  %WD_FAKE_LANE%`,
+      "exit /b 0",
+    );
+    if (initUntracked) {
+      script.push(
+        ":init",
+        'echo init>>"%WD_FAKE_LOG%"',
+        'echo x>"%WD_FAKE_INIT_FILE%"',
+        "exit /b 0",
+      );
+    }
+    script.push("");
+    await writeFile(path.join(fakeDir, "codegraph.cmd"), script.join("\r\n"), "utf8");
+    await writeFile(
+      path.join(fakeDir, "taskkill.cmd"),
+      [
+        "@echo off",
+        'set "LANE_STATE=absent"',
+        'if exist "%WD_FAKE_LANE%" set "LANE_STATE=present"',
+        'echo stop %* lane=%LANE_STATE%>>"%WD_FAKE_LOG%"',
+        "exit /b 0",
+        "",
+      ].join("\r\n"),
+      "utf8",
+    );
+  } else {
+    const script = ["#!/bin/sh", 'if [ "$1" = "daemons" ]; then'];
+    script.push(
+      `  printf 'daemons\\n' >> "$WD_FAKE_LOG"`,
+      `  printf 'pid ${pid}  v1.6.2  up 1m 1s  %s\\n' "$WD_FAKE_LANE"`,
+    );
+    if (initUntracked) {
+      script.push(
+        'elif [ "$1" = "init" ]; then',
+        `  printf 'init\\n' >> "$WD_FAKE_LOG"`,
+        '  printf "x\\n" > "$WD_FAKE_INIT_FILE"',
+      );
+    }
+    script.push(
+      "else",
+      `  printf 'other %s\\n' "$*" >> "$WD_FAKE_LOG"`,
+      "fi",
+      "exit 0",
+      "",
+    );
+    await writeFile(path.join(fakeDir, "codegraph"), script.join("\n"), "utf8");
+    await writeFile(
+      path.join(fakeDir, "kill"),
+      [
+        "#!/bin/sh",
+        "state=absent",
+        '[ -d "$WD_FAKE_LANE" ] && state=present',
+        `printf 'stop %s lane=%s\\n' "$*" "$state" >> "$WD_FAKE_LOG"`,
+        "exit 0",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    for (const name of ["codegraph", "kill"]) {
+      fs.chmodSync(path.join(fakeDir, name), 0o755);
+    }
+  }
+
+  const env = {
+    ...process.env,
+    PATH: `${fakeDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    WD_FAKE_LANE: lane,
+    WD_FAKE_LOG: logFile,
+    ...(initUntracked ? { WD_FAKE_INIT_FILE: initUntracked } : {}),
+  };
+
+  // Los fakes deben resolver como PRIMER resultado del PATH, dentro del
+  // directorio temporal: si no, el test podría invocar el `codegraph` real o un
+  // `taskkill`/`kill` real y no debe ni ejecutarse.
+  const probe = process.platform === "win32" ? "where" : "which";
+  const normalized = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const fakeDirNorm = normalized(path.resolve(fakeDir));
+  for (const cmd of ["codegraph", process.platform === "win32" ? "taskkill" : "kill"]) {
+    const res = spawnSync(probe, [cmd], { encoding: "utf8", env });
+    assert.equal(res.status, 0, `el PATH falso no resuelve ${cmd}: ${(res.stderr ?? "").trim()}`);
+    const first = String(res.stdout ?? "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)[0];
+    assert.ok(first, `el PATH falso no devuelve ningún ${cmd}`);
+    assert.ok(
+      normalized(path.resolve(first)).startsWith(fakeDirNorm),
+      `${cmd} resuelto fuera del directorio temporal (${first}); se aborta para no matar procesos reales`,
+    );
+  }
+
+  return { fakeDir, logFile, env };
+}
+
+// PID que no existe (ESRCH) para que ningún `taskkill`/`kill` real pueda tener
+// efecto aunque la resolución del fake fallara.
+function findDeadPid(start = 424242) {
+  for (let pid = start; pid < start + 1000; pid++) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err.code === "ESRCH") return pid;
+    }
+  }
+  throw new Error("no se encontró un PID libre para el e2e de binarios falsos");
+}
+
+test("close real detiene el daemon del carril con binarios falsos antes de retirar", async (t) => {
+  const { root, lane } = await setupLaneFixture(t);
+  const pid = findDeadPid();
+  const { logFile, env } = await setupFakeDaemonBins(path.dirname(root), lane, pid);
+
+  const opened = runScript(["open", "demo", "1", "--root", root, "--no-fetch", "--no-codegraph"], {
+    env,
+  });
+  assert.equal(opened.status, 0, opened.stderr);
+  assert.equal(fs.existsSync(lane), true);
+
+  await writeFile(path.join(lane, "work.txt"), "x\n", "utf8");
+  assert.equal(git(lane, ["add", "work.txt"]).status, 0);
+  assert.equal(commit(lane, "work").status, 0);
+  const merged = git(root, ["merge", "--no-ff", "feat/demo-1", "-m", "merge"]);
+  assert.equal(merged.status, 0, merged.stderr);
+
+  // Envenenar el entorno del propio runner no basta: se aborta si el PID de
+  // prueba estuviera vivo, para que un `taskkill`/`kill` real no tenga efecto.
+  assert.throws(
+    () => process.kill(pid, 0),
+    (err) => err.code === "ESRCH",
+    `el PID ${pid} está vivo; el e2e no puede arriesgar un kill real`,
+  );
+
+  const closed = runScript(["close", "demo", "1", "--root", root, "--no-fetch"], { env });
+  assert.equal(closed.status, 0, closed.stderr);
+  assert.match(closed.stdout, new RegExp(`STOP \\.codegraph daemon \\(pid ${pid}\\)`));
+  assert.match(closed.stdout, /CLOSE feat\/demo-1/);
+  assert.equal(fs.existsSync(lane), false);
+  assert.throws(() => process.kill(pid, 0), (err) => err.code === "ESRCH");
+
+  const log = fs.readFileSync(logFile, "utf8");
+  const lines = log.split(/\r?\n/).map((l) => l.trim());
+  assert.deepEqual(
+    lines.filter((l) => l === "daemons"),
+    ["daemons"],
+    `se esperaba una sola consulta a \`codegraph daemons\` en el log: ${log}`,
+  );
+  // `lane=present` ⇒ el daemon se detuvo cuando la carpeta del carril seguía
+  // existiendo, esto es, antes de que `git worktree remove` la retirara.
+  assert.equal(lines.filter((l) => l.startsWith("stop ")).length, 1);
+  assert.match(log, new RegExp(`stop .*${pid}.*lane=present`));
+  assert.doesNotMatch(log, /other /);
+});
+
+test("la retirada no consulta ni detiene el daemon cuando la ruta a retirar es la raíz", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "worktree-deps-rootguard-"));
+  t.after(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+  const root = path.join(base, "root");
+  await mkdir(root, { recursive: true });
+  const { logFile, env } = await setupFakeDaemonBins(base, root, findDeadPid());
+
+  const saved = {
+    PATH: process.env.PATH,
+    WD_FAKE_LANE: process.env.WD_FAKE_LANE,
+    WD_FAKE_LOG: process.env.WD_FAKE_LOG,
+  };
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    for (const key of ["WD_FAKE_LANE", "WD_FAKE_LOG"]) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  process.env.PATH = env.PATH;
+  process.env.WD_FAKE_LANE = env.WD_FAKE_LANE;
+  process.env.WD_FAKE_LOG = env.WD_FAKE_LOG;
+
+  let removeCalls = 0;
+  const removed = removeLanePathWithRetry({
+    wtPath: root,
+    root,
+    remove: () => {
+      removeCalls += 1;
+    },
+  });
+
+  assert.equal(removed, true);
+  assert.equal(removeCalls, 1);
+  // Ni `codegraph daemons` ni la parada se invocan con la ruta raíz.
+  assert.equal(fs.existsSync(logFile), false);
+});
+
+test("el rollback de open detiene el daemon del carril antes de retirar el worktree", async (t) => {
+  const { root, lane } = await setupLaneFixture(t);
+  const pid = findDeadPid();
+  // El `codegraph init` falso deja un fichero no versionado en el worktree: la
+  // comprobación de limpieza posterior falla y `open` revierte el carril.
+  const { logFile, env } = await setupFakeDaemonBins(path.dirname(root), lane, pid, {
+    initUntracked: path.join(lane, "codegraph-init.txt"),
+  });
+
+  assert.throws(
+    () => process.kill(pid, 0),
+    (err) => err.code === "ESRCH",
+    `el PID ${pid} está vivo; el e2e no puede arriesgar un kill real`,
+  );
+
+  const opened = runScript(["open", "demo", "1", "--root", root, "--no-fetch"], { env });
+  assert.notEqual(opened.status, 0);
+  assert.match(opened.stderr, /El worktree recién creado no está limpio/);
+  assert.match(opened.stderr, /Apertura abortada \(rollback completado\)/);
+  assert.match(opened.stdout, new RegExp(`STOP \\.codegraph daemon \\(pid ${pid}\\)`));
+
+  // El rollback deja la raíz intacta: sin carril, sin rama y sin registro.
+  assert.equal(fs.existsSync(lane), false);
+  assert.equal(git(root, ["branch", "--list", "feat/demo-1"]).stdout.trim(), "");
+  assert.equal(git(root, ["worktree", "list", "--porcelain"]).stdout.includes("feat/demo-1"), false);
+  assert.throws(() => process.kill(pid, 0), (err) => err.code === "ESRCH");
+
+  const log = fs.readFileSync(logFile, "utf8");
+  const lines = log.split(/\r?\n/).map((l) => l.trim());
+  assert.deepEqual(lines.filter((l) => l === "init"), ["init"]);
+  assert.deepEqual(
+    lines.filter((l) => l === "daemons"),
+    ["daemons"],
+    `se esperaba una sola consulta a \`codegraph daemons\` en el log: ${log}`,
+  );
+  // `lane=present` ⇒ la parada ocurrió con la carpeta del carril aún en disco,
+  // esto es, antes de `git worktree remove --force` del rollback.
+  assert.equal(lines.filter((l) => l.startsWith("stop ")).length, 1);
+  assert.match(log, new RegExp(`stop .*${pid}.*lane=present`));
+  assert.doesNotMatch(log, /other /);
 });

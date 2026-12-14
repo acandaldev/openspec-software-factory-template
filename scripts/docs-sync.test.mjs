@@ -3558,7 +3558,7 @@ async function makeCanonicalProject({
   runGit(["commit", "-m", "chore: base canónica"]);
   const laneDir = path.join(root, "paralelo con espacios", "cambio-a-1");
   runGit(["worktree", "add", "-b", "feat/cambio-a-1", laneDir]);
-  return { root, laneDir, subDir: path.join(laneDir, "docs"), runGit };
+  return { root, laneDir, subDir: path.join(laneDir, "docs"), runGit, mainBranch };
 }
 
 const normalizeRealPath = (target) => {
@@ -3823,6 +3823,199 @@ test("A01 la consulta canónica no escribe y solo --fetch actualiza refs con fal
   assert.equal(runGit(["rev-parse", "refs/remotes/origin/trunk"]), mainSha);
   assert.equal(runGit(["status", "--porcelain"], root), "");
   assert.equal(runGit(["status", "--porcelain"], fixDir), "");
+});
+
+// ------------------------------------------- D2 frescura de la principal local
+// Proyecto canónico con remoto local real: el desfase se simula empujando un
+// commit y rebobinando la principal, igual que tras mergear una PR desde otro
+// clon. Las refs se mueven sin tocar la copia local de `docs-sync.mjs`, así que
+// la validación canónica sigue aceptando el árbol.
+async function makeCanonicalProjectRemote() {
+  const project = await makeCanonicalProject();
+  const { root, mainBranch, runGit } = project;
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-bare-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+  runGit(["push", "origin", mainBranch]);
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (cwd, args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const advanceOrigin = async (name) => {
+    await writeFile(path.join(root, name), "avance remoto\n", "utf8");
+    runGit(["add", "."], root);
+    runGit(["commit", "-m", `docs: avance en origin (${name})`]);
+    runGit(["push", "origin", mainBranch]);
+    runGit(["reset", "--hard", "HEAD~1"], root);
+  };
+  return { ...project, remoteDir, runDocs, advanceOrigin };
+}
+
+test("D2 detiene la consulta canónica cuando la principal local va por detrás de origin", async () => {
+  const { root, laneDir, runGit, runDocs, advanceOrigin } = await makeCanonicalProjectRemote();
+
+  // Sin refs frescas nada cambia: no hay fetch implícito y la comprobación
+  // refleja la referencia del último fetch.
+  await advanceOrigin("nota-origin.md");
+  runGit(["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+  const staleRefs = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(staleRefs.status, 0, staleRefs.stderr);
+  const staleRefsState = JSON.parse(staleRefs.stdout);
+  assert.equal("freshness" in staleRefsState, false);
+  assert.equal(staleRefsState.scope, "self");
+
+  // `--fetch` actualiza la referencia y deja ver el desfase: la consulta se
+  // detiene sin evaluar filas, sin PR y sin recomendar comando.
+  const human = runDocs(laneDir, ["--estado", "--canonical-status", "--fetch"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^COMANDO: —$/m);
+  assert.match(
+    human.stdout,
+    /^MOTIVO: principal local desfasada: 1 commit por detrás de origin\/trunk; ejecuta git pull --ff-only en el árbol principal$/m,
+  );
+  assert.doesNotMatch(human.stdout, /SECUENCIA|CARRIL:|OTROS CARRILES|\/coordinar|\/revisar/);
+
+  const jsonRun = runDocs(laneDir, ["--estado", "--canonical-status", "--fetch", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  // Aditivo: mismas claves que el estado normal más `freshness`.
+  assert.deepEqual(
+    Object.keys(state).sort(),
+    [
+      "scope",
+      "current",
+      "engine",
+      "contextStatus",
+      "warnings",
+      "automation",
+      "rows",
+      "others",
+      "command",
+      "reason",
+      "hint",
+      "curation",
+      "freshness",
+    ].sort(),
+  );
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(root));
+  // La parada ocurre antes de resolver el alcance: `scope` refleja lo pedido.
+  assert.equal(state.scope, "auto");
+  assert.equal(state.current.kind, "stale-main");
+  assert.equal(state.command, "—");
+  assert.match(state.reason, /^principal local desfasada: 1 commit por detrás de origin\/trunk/);
+  assert.deepEqual(state.rows, []);
+  assert.deepEqual(state.others, []);
+  assert.deepEqual(state.warnings, []);
+  assert.equal(state.contextStatus, null);
+  assert.equal(state.hint, null);
+  assert.equal(state.curation, null);
+  assert.deepEqual(state.freshness, { state: "stale-main", behind: 1, remote: "origin/trunk" });
+  // Consulta de solo lectura: sin pull la copia local sigue atrás y el motor y
+  // la configuración quedan limpios (el carril enlazado no cuenta).
+  assert.equal(runGit(["rev-list", "--count", "HEAD..origin/trunk"]), "1");
+  assert.equal(runGit(["status", "--porcelain", "--", "scripts", "harness.config.json"]), "");
+});
+
+test("D2 mantiene el estado canónico cuando la principal local está al día", async () => {
+  const { root, laneDir, runGit, runDocs } = await makeCanonicalProjectRemote();
+  assert.equal(runGit(["rev-list", "--count", "HEAD..origin/trunk"]), "0");
+  const jsonRun = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal("freshness" in state, false);
+  assert.equal(state.scope, "self");
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(normalizeRealPath(state.engine.root), normalizeRealPath(root));
+  assert.equal(state.rows.length, 1);
+  assert.notEqual(state.command, "—");
+  const human = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^CARRIL: cambio-a 1 \(feat\/cambio-a-1\)/m);
+  assert.match(human.stdout, /^COMANDO: \//m);
+  assert.doesNotMatch(human.stdout, /principal local desfasada/);
+});
+
+test("D2 no bloquea la consulta canónica sin referencia remota de la principal", async () => {
+  const { root, laneDir, runGit } = await makeCanonicalProject();
+  const ghBin = await makeFixGh({ prs: [] });
+  const runDocs = (args) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), ...args], {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  // Sin remoto configurado no hay `origin/<rama>` que comparar.
+  const sinRemoto = runDocs(["--estado", "--canonical-status", "--json"]);
+  assert.equal(sinRemoto.status, 0, sinRemoto.stderr);
+  const sinRemotoState = JSON.parse(sinRemoto.stdout);
+  assert.equal("freshness" in sinRemotoState, false);
+  assert.equal(sinRemotoState.scope, "self");
+  assert.equal(sinRemotoState.rows.length, 1);
+
+  // Con remoto pero sin `origin/trunk` tampoco hay referencia utilizable.
+  const remoteDir = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-sin-main-"));
+  const remoteUrl = remoteDir.replace(/\\/g, "/");
+  runGit(["init", "--bare", remoteUrl]);
+  runGit(["remote", "add", "origin", remoteUrl]);
+  runGit(["push", "origin", "feat/cambio-a-1"]);
+  const sinMain = runDocs(["--estado", "--canonical-status", "--json"]);
+  assert.equal(sinMain.status, 0, sinMain.stderr);
+  const sinMainState = JSON.parse(sinMain.stdout);
+  assert.equal("freshness" in sinMainState, false);
+  assert.equal(sinMainState.engine.mode, "canonical");
+  assert.equal(sinMainState.rows.length, 1);
+  assert.notEqual(sinMainState.command, "—");
+});
+
+test("D2 no bloquea la consulta canónica con commits locales por delante de origin", async () => {
+  const { root, laneDir, runGit, runDocs } = await makeCanonicalProjectRemote();
+  await writeFile(path.join(root, "nota-local.md"), "avance local\n", "utf8");
+  runGit(["add", "."], root);
+  runGit(["commit", "-m", "docs: avance local sin empujar"]);
+  assert.equal(runGit(["rev-list", "--count", "HEAD..origin/trunk"]), "0");
+  assert.equal(runGit(["rev-list", "--count", "origin/trunk..HEAD"]), "1");
+  const jsonRun = runDocs(laneDir, ["--estado", "--canonical-status", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal("freshness" in state, false);
+  assert.equal(state.scope, "self");
+  assert.equal(state.engine.mode, "canonical");
+  assert.equal(state.rows.length, 1);
+  assert.notEqual(state.command, "—");
+});
+
+test("D2 la consulta local no se bloquea con la principal por detrás de origin", async () => {
+  const { laneDir, runGit, advanceOrigin } = await makeCanonicalProjectRemote();
+  await advanceOrigin("nota-origin.md");
+  assert.equal(runGit(["rev-list", "--count", "HEAD..origin/trunk"]), "1");
+  const ghBin = await makeFixGh({ prs: [] });
+  // Ejecución directa del motor del carril, sin `--canonical-status`: el modo
+  // local conserva su comportamiento aunque la principal esté atrasada.
+  const runLocal = (args) =>
+    spawnSync(process.execPath, [path.join(laneDir, "scripts", "docs-sync.mjs"), ...args], {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const jsonRun = runLocal(["--estado", "--json"]);
+  assert.equal(jsonRun.status, 0, jsonRun.stderr);
+  assert.equal(jsonRun.stderr, "");
+  const state = JSON.parse(jsonRun.stdout);
+  assert.equal("freshness" in state, false);
+  assert.equal(state.engine.mode, "local");
+  assert.equal(state.scope, "self");
+  assert.equal(state.rows.length, 1);
+  assert.notEqual(state.command, "—");
+  const human = runLocal(["--estado"]);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^CARRIL: cambio-a 1 \(feat\/cambio-a-1\)/m);
+  assert.match(human.stdout, /^COMANDO: \//m);
+  assert.doesNotMatch(human.stdout, /principal local desfasada/);
 });
 
 // ------------------------------------------------- 2.6 validación canónica (E05–E08)
