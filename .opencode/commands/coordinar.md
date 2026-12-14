@@ -67,6 +67,6 @@ Tras un merge autorizado y antes de cerrar la sesión:
 
 ## Cierre
 
-Ejecuta en una sola llamada `node scripts/docs-sync.mjs --cierre <cambio> --comando "coordinar <argumentos>" --estado-registro ejecutado [--autor "<nombre>"] [--nota "<resultado en una línea>"]` (usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin completar) y muestra al final `SIGUIENTE` y `MOTIVO` tal cual, sin ejecutar la recomendación. `--cierre` actualiza la fila `pendiente` si existía, registra el siguiente propuesto y respeta `git config user.name` si se omite `--autor`.
+Ejecuta en una sola llamada `node scripts/docs-sync.mjs --cierre <cambio> --comando "coordinar <argumentos>" --estado-registro ejecutado [--autor "<nombre>"] [--nota "<resultado en una línea>"]` (usa `--estado-registro bloqueado --nota "<motivo>"` si paras sin completar) y muestra al final `SIGUIENTE` y `MOTIVO` tal cual, sin ejecutar la recomendación. `--cierre` actualiza la fila `pendiente` si existía, registra el siguiente propuesto y respeta `git config user.name` si se omite `--autor`. En un carril de bloque (`paralelo/<cambio>-<bloque>`), commitea `openspec/changes/<cambio>/comandos.md` en la rama y empújalo antes de dar por cerrada la PR, para que la traza entre en el merge y el worktree quede limpio para `worktree-deps close`.
 
 <!-- cierre:siguiente -->
