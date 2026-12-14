@@ -931,6 +931,15 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
     } catch {
       // Continúa el rollback aunque falle unlink parcial.
     }
+    // Windows: el daemon de CodeGraph del carril recién creado mantiene la
+    // carpeta abierta y `git worktree remove --force` falla. Se detiene SOLO el
+    // daemon de esta ruta (nunca el de la raíz); si la parada falla, el rollback
+    // se completa igual que antes.
+    try {
+      stopCodegraphDaemonForPath({ worktreePath: wtPath, rootPath: root });
+    } catch {
+      // Best-effort: la parada no debe impedir revertir rama y registro.
+    }
     git(root, ["worktree", "remove", "--force", wtPath]);
     git(root, ["worktree", "prune"]);
     git(root, ["branch", "-D", branchName]);

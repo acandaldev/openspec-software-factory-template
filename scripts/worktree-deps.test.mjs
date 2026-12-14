@@ -1135,6 +1135,55 @@ test("no detiene el daemon si la ruta a retirar es la raíz del árbol principal
   assert.deepEqual(logs, []);
 });
 
+test("si la parada falla avisa, no bloquea y la retirada del carril continúa", () => {
+  const calls = [];
+  const logs = [];
+  const exec = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "codegraph") return { status: 0, stdout: DAEMONS_OUTPUT, stderr: "" };
+    return { status: 1, stdout: "", stderr: "El proceso no se puede terminar." };
+  };
+
+  const pid = stopCodegraphDaemonForPath({
+    worktreePath: LANE_PATH,
+    rootPath: MAIN_PATH,
+    exec,
+    platform: "win32",
+    commandExists: () => true,
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(pid, null);
+  assert.deepEqual(calls[calls.length - 1], ["taskkill", ["/PID", "4812", "/F"]]);
+  assert.match(logs.join("\n"), /WARN no se pudo detener el daemon de CodeGraph \(pid 4812\)/);
+  assert.doesNotMatch(logs.join("\n"), /STOP \.codegraph daemon/);
+
+  // El fallo de la parada no aborta la retirada: se reintenta y se completa.
+  const events = [];
+  const removed = removeLanePathWithRetry({
+    wtPath: LANE_PATH,
+    root: MAIN_PATH,
+    stopDaemon: ({ worktreePath, rootPath }) =>
+      stopCodegraphDaemonForPath({
+        worktreePath,
+        rootPath,
+        exec,
+        platform: "win32",
+        commandExists: () => true,
+        log: (m) => events.push(m),
+      }),
+    remove: () => events.push("remove"),
+    log: (m) => events.push(m),
+  });
+
+  assert.equal(removed, true);
+  assert.deepEqual(
+    events.filter((e) => e === "remove"),
+    ["remove"],
+  );
+  assert.match(events.join("\n"), /WARN no se pudo detener el daemon de CodeGraph/);
+});
+
 test("empareja la ruta del daemon con otro separador, mayúsculas o barra final (win32)", () => {
   const lane = "C:\\work\\openspec-software-factory-template\\paralelo\\fix-X-1";
   assert.equal(
@@ -1240,28 +1289,35 @@ test("un error no bloqueante aborta aunque la carpeta ya no exista", () => {
 // Binarios falsos al frente del PATH: `codegraph` anuncia un daemon con la ruta
 // del carril y `taskkill`/`kill` solo registran la invocación (nunca matan un
 // proceso real). `lane=present` prueba que la carpeta aún existía al detener el
-// daemon, es decir, que la parada ocurrió antes de retirar el worktree.
-async function setupFakeDaemonBins(base, lane, pid) {
+// daemon, es decir, que la parada ocurrió antes de retirar el worktree. Con
+// `initUntracked` el `codegraph init` falso deja ese fichero dentro del worktree
+// para forzar el rollback de `open`.
+async function setupFakeDaemonBins(base, lane, pid, { initUntracked = null } = {}) {
   const fakeDir = path.join(base, "fakes");
   const logFile = path.join(base, "fakes.log");
   await mkdir(fakeDir, { recursive: true });
 
   if (process.platform === "win32") {
-    await writeFile(
-      path.join(fakeDir, "codegraph.cmd"),
-      [
-        "@echo off",
-        'if /I "%~1"=="daemons" goto daemons',
-        'echo other %*>>"%WD_FAKE_LOG%"',
-        "exit /b 0",
-        ":daemons",
-        'echo daemons>>"%WD_FAKE_LOG%"',
-        `echo pid ${pid}  v1.6.2  up 1m 1s  %WD_FAKE_LANE%`,
-        "exit /b 0",
-        "",
-      ].join("\r\n"),
-      "utf8",
+    const script = ["@echo off", 'if /I "%~1"=="daemons" goto daemons'];
+    if (initUntracked) script.push('if /I "%~1"=="init" goto init');
+    script.push(
+      'echo other %*>>"%WD_FAKE_LOG%"',
+      "exit /b 0",
+      ":daemons",
+      'echo daemons>>"%WD_FAKE_LOG%"',
+      `echo pid ${pid}  v1.6.2  up 1m 1s  %WD_FAKE_LANE%`,
+      "exit /b 0",
     );
+    if (initUntracked) {
+      script.push(
+        ":init",
+        'echo init>>"%WD_FAKE_LOG%"',
+        'echo x>"%WD_FAKE_INIT_FILE%"',
+        "exit /b 0",
+      );
+    }
+    script.push("");
+    await writeFile(path.join(fakeDir, "codegraph.cmd"), script.join("\r\n"), "utf8");
     await writeFile(
       path.join(fakeDir, "taskkill.cmd"),
       [
@@ -1275,21 +1331,26 @@ async function setupFakeDaemonBins(base, lane, pid) {
       "utf8",
     );
   } else {
-    await writeFile(
-      path.join(fakeDir, "codegraph"),
-      [
-        "#!/bin/sh",
-        'if [ "$1" = "daemons" ]; then',
-        `  printf 'daemons\\n' >> "$WD_FAKE_LOG"`,
-        `  printf 'pid ${pid}  v1.6.2  up 1m 1s  %s\\n' "$WD_FAKE_LANE"`,
-        "else",
-        `  printf 'other %s\\n' "$*" >> "$WD_FAKE_LOG"`,
-        "fi",
-        "exit 0",
-        "",
-      ].join("\n"),
-      "utf8",
+    const script = ["#!/bin/sh", 'if [ "$1" = "daemons" ]; then'];
+    script.push(
+      `  printf 'daemons\\n' >> "$WD_FAKE_LOG"`,
+      `  printf 'pid ${pid}  v1.6.2  up 1m 1s  %s\\n' "$WD_FAKE_LANE"`,
     );
+    if (initUntracked) {
+      script.push(
+        'elif [ "$1" = "init" ]; then',
+        `  printf 'init\\n' >> "$WD_FAKE_LOG"`,
+        '  printf "x\\n" > "$WD_FAKE_INIT_FILE"',
+      );
+    }
+    script.push(
+      "else",
+      `  printf 'other %s\\n' "$*" >> "$WD_FAKE_LOG"`,
+      "fi",
+      "exit 0",
+      "",
+    );
+    await writeFile(path.join(fakeDir, "codegraph"), script.join("\n"), "utf8");
     await writeFile(
       path.join(fakeDir, "kill"),
       [
@@ -1312,6 +1373,7 @@ async function setupFakeDaemonBins(base, lane, pid) {
     PATH: `${fakeDir}${path.delimiter}${process.env.PATH ?? ""}`,
     WD_FAKE_LANE: lane,
     WD_FAKE_LOG: logFile,
+    ...(initUntracked ? { WD_FAKE_INIT_FILE: initUntracked } : {}),
   };
 
   // Los fakes deben resolver como PRIMER resultado del PATH, dentro del
@@ -1434,4 +1496,46 @@ test("la retirada no consulta ni detiene el daemon cuando la ruta a retirar es l
   assert.equal(removeCalls, 1);
   // Ni `codegraph daemons` ni la parada se invocan con la ruta raíz.
   assert.equal(fs.existsSync(logFile), false);
+});
+
+test("el rollback de open detiene el daemon del carril antes de retirar el worktree", async (t) => {
+  const { root, lane } = await setupLaneFixture(t);
+  const pid = findDeadPid();
+  // El `codegraph init` falso deja un fichero no versionado en el worktree: la
+  // comprobación de limpieza posterior falla y `open` revierte el carril.
+  const { logFile, env } = await setupFakeDaemonBins(path.dirname(root), lane, pid, {
+    initUntracked: path.join(lane, "codegraph-init.txt"),
+  });
+
+  assert.throws(
+    () => process.kill(pid, 0),
+    (err) => err.code === "ESRCH",
+    `el PID ${pid} está vivo; el e2e no puede arriesgar un kill real`,
+  );
+
+  const opened = runScript(["open", "demo", "1", "--root", root, "--no-fetch"], { env });
+  assert.notEqual(opened.status, 0);
+  assert.match(opened.stderr, /El worktree recién creado no está limpio/);
+  assert.match(opened.stderr, /Apertura abortada \(rollback completado\)/);
+  assert.match(opened.stdout, new RegExp(`STOP \\.codegraph daemon \\(pid ${pid}\\)`));
+
+  // El rollback deja la raíz intacta: sin carril, sin rama y sin registro.
+  assert.equal(fs.existsSync(lane), false);
+  assert.equal(git(root, ["branch", "--list", "feat/demo-1"]).stdout.trim(), "");
+  assert.equal(git(root, ["worktree", "list", "--porcelain"]).stdout.includes("feat/demo-1"), false);
+  assert.throws(() => process.kill(pid, 0), (err) => err.code === "ESRCH");
+
+  const log = fs.readFileSync(logFile, "utf8");
+  const lines = log.split(/\r?\n/).map((l) => l.trim());
+  assert.deepEqual(lines.filter((l) => l === "init"), ["init"]);
+  assert.deepEqual(
+    lines.filter((l) => l === "daemons"),
+    ["daemons"],
+    `se esperaba una sola consulta a \`codegraph daemons\` en el log: ${log}`,
+  );
+  // `lane=present` ⇒ la parada ocurrió con la carpeta del carril aún en disco,
+  // esto es, antes de `git worktree remove --force` del rollback.
+  assert.equal(lines.filter((l) => l.startsWith("stop ")).length, 1);
+  assert.match(log, new RegExp(`stop .*${pid}.*lane=present`));
+  assert.doesNotMatch(log, /other /);
 });
