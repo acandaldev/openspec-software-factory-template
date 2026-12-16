@@ -133,3 +133,15 @@ test("los módulos del motor se importan sin ejecutar el CLI ni lanzar git", () 
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "");
 });
+
+test("rechaza docs.commandLog que no sea booleano", async () => {
+  const project = await makeProject(CANONICAL_HISTORY);
+  await writeFile(
+    path.join(project.root, "harness.config.json"),
+    JSON.stringify({ docs: { commandLog: "sí" } }),
+    "utf8",
+  );
+  const res = runSync(project.root);
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /docs\.commandLog debe ser un booleano/);
+});

@@ -1067,3 +1067,83 @@ test("contrato: todas las actions del enum se documentan en coordinar.md y refer
     assert.ok(referencia.includes(action), `referencia-tecnica.md no menciona la action ${action}`);
   }
 });
+
+test("--decide --fix con automation auto deja prompt null para PR y merge", async () => {
+  const root = await makeEstadoProjectNuevo();
+  await writeFile(
+    path.join(root, "harness.config.json"),
+    JSON.stringify({
+      models: {
+        implementHard: "prov/impl-hard",
+        implementNormal: "prov/impl-normal",
+        implementFast: "prov/impl-fast",
+        reviewHard: "prov/rev-hard",
+        reviewNormal: "prov/rev-normal",
+        reviewFast: "prov/rev-fast",
+      },
+      automation: {
+        openPr: "auto",
+        merge: "auto",
+        pauseAfterHard: true,
+        ambiguity: "fail",
+        domainCollision: "stop",
+      },
+    }),
+    "utf8",
+  );
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: config auto"]);
+  const fixDir = path.join(root, "paralelo", "fix-auto");
+  runGit(["worktree", "add", "-b", "fix/auto", fixDir]);
+  await writeFile(path.join(fixDir, "auto.txt"), "ok\n", "utf8");
+  runGit(["add", "."], fixDir);
+  runGit(["commit", "-m", "fix: auto"], fixDir);
+  runGit(
+    [
+      "commit",
+      "--allow-empty",
+      "-m",
+      "chore: registra revisión\n\nReview-Veredicto: APROBADO · 0 C · 0 W · 0 S\nReview-Modelo: prov/rev-normal\nReview-Ronda: 1\nReview-Hallazgos: 0",
+    ],
+    fixDir,
+  );
+  const run = (ghBin) =>
+    spawnSync(process.execPath, [path.join(root, "scripts", "docs-sync.mjs"), "--decide", "--fix"], {
+      cwd: fixDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    });
+  const noPr = JSON.parse(run(await makeFixGh({ prs: [] })).stdout);
+  assert.equal(noPr.state, "block-complete");
+  assert.equal(noPr.action, "close-block");
+  assert.equal(noPr.prompt, null);
+
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const ghBin = await makeFixGh({
+    prs: [
+      {
+        number: 21,
+        state: "OPEN",
+        headRefName: "fix/auto",
+        headRefOid: tip,
+        baseRefName: "main",
+        mergedAt: null,
+        mergeCommit: null,
+      },
+    ],
+    rollup: [{ conclusion: "SUCCESS" }],
+  });
+  const withPr = JSON.parse(run(ghBin).stdout);
+  assert.equal(withPr.state, "ready-to-merge");
+  assert.equal(withPr.action, "merge");
+  assert.equal(withPr.prompt, null);
+});
