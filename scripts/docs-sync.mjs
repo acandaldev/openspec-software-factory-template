@@ -185,6 +185,7 @@ const COMMAND_CLI_FLAGS = new Set([
   "--self",
   "--all",
   "--lane",
+  "--task",
   "--json",
   "--historial",
 ]);
@@ -254,6 +255,11 @@ if (canonicalStatusFlag) {
 // falla cerrado antes de despachar cualquier modo (E08).
 if (CONFIG_ERROR) {
   console.error(CONFIG_ERROR);
+  process.exit(2);
+}
+
+if (process.argv.includes("--task") && !process.argv.includes("--decide")) {
+  console.error("--task solo es válido junto con --decide");
   process.exit(2);
 }
 
@@ -385,12 +391,32 @@ MOTIVO: ${reason}
 
 const decideFlag = process.argv.indexOf("--decide");
 if (decideFlag !== -1) {
+  const taskId = readCliFlagValue(process.argv, "--task");
+  if (taskId !== undefined && !/^[0-9]+(\.[0-9]+)+[a-z]?$/i.test(taskId)) {
+    console.error(`--task: id de tarea inválido "${taskId}"`);
+    process.exit(2);
+  }
   const scopeOptions = {
     ...parseScopeOptions(process.argv),
     fetchState: fetchOriginIfRequested(fetchFlag),
   };
   const state = await buildEstado(false, scopeOptions);
-  const decision = buildDecision(state);
+  if (taskId !== undefined) {
+    if (state.rows.length === 0) {
+      console.error("--task requiere un cambio activo");
+      process.exit(2);
+    }
+    if (state.rows.length > 1) {
+      console.error("--task requiere un único cambio activo; usa --lane <cambio> [bloque]");
+      process.exit(2);
+    }
+    const plan = state.rows[0]._plan;
+    if (!plan || !plan.tareas.some((task) => task.id === taskId)) {
+      console.error(`--task: la tarea "${taskId}" no existe en el plan de "${state.rows[0].change}"`);
+      process.exit(2);
+    }
+  }
+  const decision = buildDecision(state, taskId !== undefined ? { taskId } : {});
   process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`, () => process.exit(0));
 }
 

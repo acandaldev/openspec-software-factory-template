@@ -187,7 +187,15 @@ export function assertCanonicalStatus(engineFile) {
   if (readerDirty !== "") {
     reject(`lector con cambios locales: ${readerDirty.replace(/\n/g, "; ")}`);
   }
-  const cleanPaths = ["scripts/docs-sync.mjs"];
+  const cleanPaths = [
+    "scripts/docs-sync.mjs",
+    "scripts/docs-sync-runtime.mjs",
+    "scripts/docs-sync-plan.mjs",
+    "scripts/docs-sync-git.mjs",
+    "scripts/docs-sync-state.mjs",
+    "scripts/docs-sync-log.mjs",
+    "scripts/docs-sync-decision.mjs",
+  ];
   if (configOnDisk || isVersioned("harness.config.json")) {
     cleanPaths.push("harness.config.json");
   }

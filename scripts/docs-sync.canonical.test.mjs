@@ -597,6 +597,16 @@ test("E07 rechaza motor o configuración sucios, permite cambios ajenos y no ref
   runGit(["reset", "--", "scripts/docs-sync.mjs"]);
   runGit(["checkout", "--", "scripts/docs-sync.mjs"]);
 
+  // Un módulo interno sucio también invalida la consulta canónica.
+  const runtimePath = path.join(root, "scripts", "docs-sync-runtime.mjs");
+  const runtimeSource = await readFile(runtimePath, "utf8");
+  await writeFile(runtimePath, `${runtimeSource}\n// suciedad en módulo\n`, "utf8");
+  const dirtyModule = runDocs(laneDir, ["--estado", "--canonical-status"]);
+  assert.equal(dirtyModule.status, 2, dirtyModule.stderr);
+  assert.match(dirtyModule.stderr, /docs-sync-runtime\.mjs/);
+  assert.equal(dirtyModule.stdout, "");
+  runGit(["checkout", "--", "scripts/docs-sync-runtime.mjs"]);
+
   // Configuración válida pero no versionada: también se rechaza.
   runGit(["rm", "harness.config.json"]);
   runGit(["commit", "-m", "config: retira configuración versionada"]);

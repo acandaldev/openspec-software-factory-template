@@ -687,3 +687,128 @@ test("--decide distingue external-pending/verify-external y fix/stop", async () 
   assert.equal(fixDec.action, "stop");
   assert.equal(fixDec.command, "—");
 });
+
+test("--decide --task acota la decisión a una tarea suelta", async () => {
+  const root = await makeEstadoProjectNuevo();
+  const tasksPath = path.join(root, "openspec", "changes", "nuevo", "tasks.md");
+  const tasks = [
+    "# Tareas",
+    "",
+    "## 1. A",
+    "> Entrega: base · Dominios: api",
+    "",
+    "- [ ] 1.1 [HARD] Base (test: unit)",
+    "- [ ] 1.2 [FAST] Siguiente (test: unit)",
+    "- [ ] 1.3 Verificar (test: none) (externa)",
+    "",
+    "## Revisiones",
+    "",
+    "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
+    "|---|---|---|---|---|",
+    "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-10 10:00 |",
+    "",
+  ].join("\n");
+  await writeFile(tasksPath, tasks, "utf8");
+  const runGit = (args, cwd = root) => {
+    const result = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: prepara tareas"]);
+
+  const decide = (cwd, extra = []) => {
+    const result = spawnSync(
+      process.execPath,
+      [path.join(root, "scripts", "docs-sync.mjs"), "--decide", ...extra],
+      { cwd, encoding: "utf8" },
+    );
+    return result;
+  };
+
+  // Sin carril, la tarea pide apertura de carril y conserva el alcance.
+  const noLane = decide(root, ["--task", "1.1"]);
+  assert.equal(noLane.status, 0, noLane.stderr);
+  const dOpen = JSON.parse(noLane.stdout);
+  assert.equal(dOpen.state, "lane-missing");
+  assert.equal(dOpen.action, "open-lane");
+  assert.equal(dOpen.task, "1.1");
+  assert.deepEqual(dOpen.tasks, ["1.1"]);
+
+  const wt = path.join(root, "paralelo", "nuevo-1");
+  runGit(["worktree", "add", "-b", "feat/nuevo-1", wt]);
+  const wtTasks = path.join(wt, "openspec", "changes", "nuevo", "tasks.md");
+
+  const ready = decide(wt, ["--task", "1.1"]);
+  assert.equal(ready.status, 0, ready.stderr);
+  const dReady = JSON.parse(ready.stdout);
+  assert.equal(dReady.state, "task-ready");
+  assert.equal(dReady.action, "implement");
+  assert.equal(dReady.task, "1.1");
+  assert.deepEqual(dReady.tasks, ["1.1"]);
+  assert.equal(dReady.level, "HARD");
+  assert.equal(dReady.command, "/coordinar nuevo 1.1");
+
+  // 1.2 depende implícitamente de 1.1: no se propone hasta hacerla.
+  const blocked = decide(wt, ["--task", "1.2"]);
+  assert.equal(blocked.status, 0, blocked.stderr);
+  const dBlocked = JSON.parse(blocked.stdout);
+  assert.equal(dBlocked.state, "task-blocked");
+  assert.equal(dBlocked.action, "stop");
+  assert.deepEqual(dBlocked.tasks, ["1.2"]);
+  assert.match(dBlocked.reason, /dependencias pendientes \(1\.1\)/);
+
+  // Con 1.1 hecha y revisada, 1.2 se propone sola y 1.1 ya no.
+  const doneTasks = tasks
+    .replace("- [ ] 1.1", "- [x] 1.1")
+    .replace(
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-10 10:00 |",
+      "| artefactos | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-10 10:00 |\n| 1.1 | APROBADO · 0 C · 0 W · 0 S | Test/Modelo | ~1k tok | 2026-12-10 10:15 |",
+    );
+  await writeFile(wtTasks, doneTasks, "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "feat: 1.1"], wt);
+
+  const next = decide(wt, ["--task", "1.2"]);
+  assert.equal(next.status, 0, next.stderr);
+  const dNext = JSON.parse(next.stdout);
+  assert.equal(dNext.state, "task-ready");
+  assert.equal(dNext.action, "implement");
+  assert.equal(dNext.task, "1.2");
+  assert.deepEqual(dNext.tasks, ["1.2"]);
+  assert.equal(dNext.level, "FAST");
+  assert.equal(dNext.command, "/coordinar nuevo 1.2");
+
+  const done = decide(wt, ["--task", "1.1"]);
+  assert.equal(done.status, 0, done.stderr);
+  const dDone = JSON.parse(done.stdout);
+  assert.equal(dDone.state, "task-done");
+  assert.equal(dDone.action, "noop");
+  assert.equal(dDone.command, "—");
+
+  const external = decide(wt, ["--task", "1.3"]);
+  assert.equal(external.status, 0, external.stderr);
+  const dExternal = JSON.parse(external.stdout);
+  assert.equal(dExternal.state, "external-pending");
+  assert.equal(dExternal.action, "verify-external");
+  assert.deepEqual(dExternal.tasks, ["1.3"]);
+
+  // Errores de entrada: tarea inexistente, valor ausente y fuera de --decide.
+  const missing = decide(wt, ["--task", "9.9"]);
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /no existe en el plan/);
+  const noValue = decide(wt, ["--task"]);
+  assert.equal(noValue.status, 2);
+  assert.match(noValue.stderr, /falta el valor de --task/);
+  const wrongMode = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--estado", "--task", "1.1"],
+    { cwd: wt, encoding: "utf8" },
+  );
+  assert.equal(wrongMode.status, 2);
+  assert.match(wrongMode.stderr, /--task solo es válido junto con --decide/);
+});

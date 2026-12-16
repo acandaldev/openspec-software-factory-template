@@ -119,8 +119,9 @@ export function pendingBlockReview(plan, taskReviews, blockNum) {
   return null;
 }
 
-export function buildDecision(state) {
+export function buildDecision(state, options = {}) {
   const automation = DOCS_CONFIG.automation ?? DEFAULT_AUTOMATION;
+  const taskId = options.taskId ?? null;
   const base = {
     scope: state.scope,
     change: null,
@@ -137,6 +138,7 @@ export function buildDecision(state) {
     command: state.command,
     automation,
     artifacts: null,
+    ...(taskId ? { task: taskId } : {}),
   };
 
   if (state.rows.length === 0) {
@@ -207,6 +209,80 @@ export function buildDecision(state) {
       command: `/openspec-review ${row.change}`,
     });
   }
+
+  if (taskId) {
+    const task = (row._plan?.tareas ?? []).find((item) => item.id === taskId);
+    if (!task) {
+      return withRow({
+        state: "task-missing",
+        action: "stop",
+        reason: `la tarea ${taskId} no existe en el plan de ${row.change}`,
+        command: "—",
+      });
+    }
+    const taskReview = pendingBlockReview(row._plan, row._taskReviews, activeBlock);
+    if (taskReview) {
+      return withRow({
+        state: "review-pending",
+        action: "review",
+        reviewScope: taskReview.scope,
+        level: taskReview.level,
+        model: modelForLevel("review", taskReview.level),
+        command: `/revisar ${row.change} ${taskReview.scope}`,
+        reason: taskReview.reason,
+      });
+    }
+    if (task.externa) {
+      return withRow({
+        state: "external-pending",
+        action: "verify-external",
+        tasks: [task.id],
+        reason: externalPendingReason([task.id]),
+        command: "—",
+      });
+    }
+    if (task.estado === "hecha") {
+      return withRow({
+        state: "task-done",
+        action: "noop",
+        tasks: [task.id],
+        reason: `la tarea ${task.id} ya está hecha`,
+        command: "—",
+      });
+    }
+    const doneIds = new Set(
+      row._plan.tareas.filter((item) => item.estado === "hecha").map((item) => item.id),
+    );
+    const missingDeps = task.deps.filter((dep) => !doneIds.has(dep));
+    if (missingDeps.length > 0) {
+      return withRow({
+        state: "task-blocked",
+        action: "stop",
+        tasks: [task.id],
+        reason: `la tarea ${task.id} tiene dependencias pendientes (${missingDeps.join(", ")})`,
+        command: "—",
+      });
+    }
+    if (row.needsLane) {
+      return withRow({
+        state: "lane-missing",
+        action: "open-lane",
+        tasks: [task.id],
+        command: `node scripts/worktree-deps.mjs open ${row.change} ${task.bloque}`,
+        reason: row.reason,
+      });
+    }
+    return withRow({
+      state: "task-ready",
+      action: "implement",
+      tasks: [task.id],
+      level: task.nivel,
+      model: modelForLevel("implement", task.nivel),
+      reason: `tarea ${task.id} lista (${task.nivel})`,
+      command: `/coordinar ${row.change} ${task.id}`,
+    });
+  }
+
   if (row.estado === "completo") {
     return withRow({
       state: "archivable",
