@@ -18,10 +18,12 @@ Controla qué acciones requieren confirmación humana y cómo responde el coordi
 | Clave | Valores | Por defecto | Efecto |
 |---|---|---|---|
 | `openPr` | `"ask"` \| `"auto"` | `"ask"` | Pregunta antes de abrir la PR del bloque o la abre automáticamente tras cerrar y pasar revisión. |
-| `merge` | `"ask"` \| `"auto"` | `"ask"` | Pregunta antes de mergear la PR o la mergea al estar verde. En `opencode.jsonc`, `gh pr merge*` exige confirmación de shell (`ask`) por seguridad. |
+| `merge` | `"ask"` \| `"auto"` | `"ask"` | Pregunta antes de mergear la PR o la mergea al estar verde. |
 | `pauseAfterHard` | `true` \| `false` | `true` | Pausa tras revisar una tarea `[HARD]` para inspección humana, o encadena directamente la siguiente tarea lista. |
 | `ambiguity` | `"fail"` \| `"ask"` | `"fail"` | Falla si una orden es ambigua o pide aclaración antes de continuar. |
 | `domainCollision` | `"stop"` \| `"warn"` | `"stop"` | Bloquea `worktree-deps open` cuando otro carril abierto (local o en `origin`) declara un dominio en común en `> Dominios:`, o solo avisa. |
+
+`automation.openPr: "auto"` y `automation.merge: "auto"` no saltan los permisos de shell de `opencode.jsonc`: `gh pr create*` y `gh pr merge*` siguen configurados como `ask`, así que en una sesión interactiva pedirán confirmación aunque `openPr` o `merge` estén en `"auto"`. Es una defensa deliberada; si quieres automatización sin confirmación, cambia esa puerta de permisos de forma explícita y consciente.
 
 ### `docs` y límites duros
 
@@ -57,8 +59,8 @@ Motor determinista de lectura, índices y decisión (cero tokens, Node.js 22+ si
 | `--estado --canonical-status` | Marcador técnico del adaptador `/estado`: solo es válido junto con `--estado`; con `--plan`, `--siguiente`, `--decide`, `--cierre` o `--registra` falla con código `2` sin ejecutar la acción ni escribir. Conserva `cwd`, flags y la selección de datos del worktree consultado, y el JSON identifica `engine.mode: "canonical"`. |
 | `--decide` | Modo de solo lectura sobre `--estado` (acepta `--self`, `--all`, `--lane`, `--fetch`). Devuelve JSON con `{ scope, change, block, state, action, tasks, reviewScope, level, model, prompt, candidates, reason, command, automation }`. Prioriza `review-pending` sobre `task-ready`, agrupa lotes por nivel (`1` en `[HARD]`, `1–3` en NORMAL, `3–5` en `[FAST]`), aplica la regla de revisar el primer lote del carril y resuelve el modelo exacto desde `harness.config.json`. |
 | `--siguiente` | Imprime solo el siguiente comando recomendado. |
-| `--registra <comando>` | Registra una entrada con autor y marca temporal en `comandos.md`. |
-| `--cierre <comando>` | Combina `--registra`, `--siguiente` y anota la propuesta de siguiente paso en una sola llamada (usado al cerrar `/openspec-review`, `/coordinar`, `/revisar` y `/curar`). |
+| `--registra <cambio> --comando "<texto>"` | Registra una entrada con autor y marca temporal en `comandos.md`. |
+| `--cierre [<cambio>] --comando "<texto>"` | Combina `--registra`, `--siguiente` y anota la propuesta de siguiente paso en una sola llamada (usado al cerrar `/openspec-review`, `/coordinar`, `/revisar` y `/curar`). |
 
 ### Invocación canónica y modo local
 
