@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SKIP_DIRS = new Set([".git", "dist", "node_modules"]);
+const SKIP_DIRS = new Set([".git", "dist", "node_modules", "paralelo", ".review"]);
 const SKIP_FILES = new Set([
   "scripts/check-secrets.mjs",
   "data/forbidden.json",

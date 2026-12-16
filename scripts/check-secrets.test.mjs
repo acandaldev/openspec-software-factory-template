@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT = path.join(ROOT, "scripts", "check-secrets.mjs");
+const FORBIDDEN_TERM = "termino-solo-para-el-test-de-check-secrets";
+const FAKE_TOKEN = ["ghp", "a".repeat(24)].join("_");
+
+function makeRepo() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "check-secrets-"));
+  mkdirSync(path.join(root, "scripts"), { recursive: true });
+  mkdirSync(path.join(root, "data"), { recursive: true });
+  copyFileSync(SCRIPT, path.join(root, "scripts", "check-secrets.mjs"));
+  writeFileSync(
+    path.join(root, "data", "forbidden.json"),
+    JSON.stringify({ terms: [FORBIDDEN_TERM] }),
+    "utf8",
+  );
+  return root;
+}
+
+function run(root) {
+  return spawnSync(process.execPath, [path.join(root, "scripts", "check-secrets.mjs")], {
+    cwd: root,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      OPENSPEC_FORBIDDEN_FILE: path.join(root, "sin-terminos-locales.json"),
+    },
+  });
+}
+
+function remove(root) {
+  rmSync(root, { recursive: true, force: true });
+}
+
+test("check-secrets ignora worktrees y copias de revisión", () => {
+  const root = makeRepo();
+  try {
+    mkdirSync(path.join(root, "paralelo", "cambio-1"), { recursive: true });
+    mkdirSync(path.join(root, ".review", "cambio-rev1"), { recursive: true });
+    const content = `texto con ${FORBIDDEN_TERM} y ${FAKE_TOKEN}\n`;
+    writeFileSync(path.join(root, "paralelo", "cambio-1", "nota.md"), content, "utf8");
+    writeFileSync(path.join(root, ".review", "cambio-rev1", "nota.md"), content, "utf8");
+
+    const result = run(root);
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Sin secretos ni datos privados/);
+  } finally {
+    remove(root);
+  }
+});
+
+test("check-secrets sigue detectando fuera de las exclusiones", () => {
+  const root = makeRepo();
+  try {
+    writeFileSync(
+      path.join(root, "visible.md"),
+      `texto con ${FORBIDDEN_TERM}\n`,
+      "utf8",
+    );
+
+    const result = run(root);
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /término prohibido/);
+    assert.match(result.stderr, /visible\.md:1/);
+  } finally {
+    remove(root);
+  }
+});
