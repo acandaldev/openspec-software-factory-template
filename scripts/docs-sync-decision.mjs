@@ -138,6 +138,33 @@ function readGitValue(cwd, args) {
   return (result.stdout ?? "").trim() || null;
 }
 
+function isSecondParentOfMerge(cwd, headSha, mainBranch) {
+  const out = readGitText(cwd, [
+    "rev-list",
+    "--merges",
+    "--parents",
+    `${headSha}..${mainBranch}`,
+  ]);
+  if (!out) return false;
+  for (const line of out.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/).filter(Boolean);
+    // parts[0] es el commit de merge; parts[1] el primer padre y parts[2] el segundo.
+    if (parts.length >= 3 && parts[2] === headSha) return true;
+  }
+  return false;
+}
+
+function readGitText(cwd, args) {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) return null;
+  return result.stdout ?? "";
+}
+
 function readFixCommits(cwd, mainBranch) {
   const result = spawnSync(
     "git",
@@ -190,10 +217,13 @@ function buildFixDecision(state, base, { config, automation, cwd }) {
   const mainBranch = config?.mainBranch ?? DOCS_CONFIG.mainBranch ?? MAIN_BRANCH ?? "main";
   const commits = readFixCommits(cwd, mainBranch);
   const headSha = readGitValue(cwd, ["rev-parse", "HEAD"]);
-  const mainSha = readGitValue(cwd, ["rev-parse", `refs/heads/${mainBranch}`]);
-  const mergedLane =
-    context.integration === "merged" &&
-    (commits.length > 0 || (headSha !== null && mainSha !== null && headSha !== mainSha));
+  const prMerged =
+    context.pullRequest?.state === "merged" && context.additionalCommits !== true;
+  const commitsIntegrated = commits.length > 0 && context.integration === "merged";
+  const mergedAsSecondParent = headSha
+    ? isSecondParentOfMerge(cwd, headSha, mainBranch)
+    : false;
+  const mergedLane = prMerged || commitsIntegrated || mergedAsSecondParent;
 
   if (mergedLane) {
     return fixResult({
@@ -231,7 +261,18 @@ function buildFixDecision(state, base, { config, automation, cwd }) {
 
   const verdict = last.trailers.get("Review-Veredicto") ?? "";
   if (/CAMBIOS\s+NECESARIOS/i.test(verdict)) {
-    const changes = commits.filter(
+    let lastApprovedIndex = -1;
+    commits.forEach((commit, index) => {
+      if (
+        isReviewCommit(commit) &&
+        /^APROBADO\b/i.test(commit.trailers.get("Review-Veredicto") ?? "")
+      ) {
+        lastApprovedIndex = index;
+      }
+    });
+    // La racha de CAMBIOS NECESARIOS se reinicia tras el último APROBADO.
+    const streak = commits.slice(lastApprovedIndex + 1);
+    const changes = streak.filter(
       (commit) =>
         isReviewCommit(commit) &&
         /CAMBIOS\s+NECESARIOS/i.test(commit.trailers.get("Review-Veredicto") ?? ""),

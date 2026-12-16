@@ -1147,3 +1147,120 @@ test("--decide --fix con automation auto deja prompt null para PR y merge", asyn
   assert.equal(withPr.action, "merge");
   assert.equal(withPr.prompt, null);
 });
+
+test("--decide --fix no confunde ramas sin commits, fast-forward con PR mergeada ni racha tras APROBADO", async () => {
+  const root = await makeEstadoProjectNuevo();
+  await writeFile(
+    path.join(root, "harness.config.json"),
+    JSON.stringify({
+      models: {
+        implementHard: "prov/impl-hard",
+        implementNormal: "prov/impl-normal",
+        implementFast: "prov/impl-fast",
+        reviewHard: "prov/rev-hard",
+        reviewNormal: "prov/rev-normal",
+        reviewFast: "prov/rev-fast",
+      },
+      automation: {
+        openPr: "ask",
+        merge: "ask",
+        pauseAfterHard: true,
+        ambiguity: "fail",
+        domainCollision: "stop",
+      },
+    }),
+    "utf8",
+  );
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: config"]);
+  const decideFix = (cwd, ghBin) =>
+    spawnSync(
+      process.execPath,
+      [path.join(root, "scripts", "docs-sync.mjs"), "--decide", "--fix"],
+      { cwd, encoding: "utf8", env: { ...process.env, OPENSPEC_GH_BIN: ghBin } },
+    );
+  const noPrGh = await makeFixGh({ prs: [] });
+
+  // Rama fix/ sin commits y main avanzada con otro merge: no es lane-merged.
+  const avanzadoDir = path.join(root, "paralelo", "fix-avanzado");
+  runGit(["worktree", "add", "-b", "fix/avanzado", avanzadoDir]);
+  runGit(["switch", "-c", "otro-trabajo"]);
+  await writeFile(path.join(root, "otro.txt"), "otro\n", "utf8");
+  runGit(["add", "otro.txt"]);
+  runGit(["commit", "-m", "feat: otro trabajo"]);
+  runGit(["switch", "main"]);
+  runGit(["merge", "--no-ff", "otro-trabajo", "-m", "merge: otro trabajo"]);
+  const avance = JSON.parse(decideFix(avanzadoDir, noPrGh).stdout);
+  assert.equal(avance.state, "fix-ready", JSON.stringify(avance));
+  assert.equal(avance.action, "implement");
+
+  // Fast-forward de la rama fix a main con PR mergeada: sí es lane-merged.
+  const ffDir = path.join(root, "paralelo", "fix-ff");
+  runGit(["worktree", "add", "-b", "fix/ff", ffDir]);
+  await writeFile(path.join(ffDir, "ff.txt"), "ff\n", "utf8");
+  runGit(["add", "ff.txt"], ffDir);
+  runGit(["commit", "-m", "fix: ff"], ffDir);
+  const ffTip = runGit(["rev-parse", "HEAD"], ffDir);
+  runGit(["merge", "--ff-only", "fix/ff"]);
+  const ffGh = await makeFixGh({
+    prs: [
+      {
+        number: 31,
+        state: "MERGED",
+        headRefName: "fix/ff",
+        headRefOid: ffTip,
+        baseRefName: "main",
+        mergedAt: "2026-12-16T12:00:00Z",
+        mergeCommit: { oid: ffTip },
+      },
+    ],
+  });
+  const ff = JSON.parse(decideFix(ffDir, ffGh).stdout);
+  assert.equal(ff.state, "lane-merged", JSON.stringify(ff));
+  assert.equal(ff.action, "cleanup-lane");
+  assert.equal(ff.command, "node scripts/worktree-deps.mjs close --fix ff");
+
+  // Un APROBADO intermedio reinicia la racha de CAMBIOS NECESARIOS.
+  const resetDir = path.join(root, "paralelo", "fix-reset");
+  runGit(["worktree", "add", "-b", "fix/reset", resetDir]);
+  const review = (verdict, round, cause = null) => {
+    const trailers = [
+      "Review-Veredicto: " + verdict,
+      "Review-Modelo: prov/rev-normal",
+      "Review-Ronda: " + round,
+      "Review-Hallazgos: 1",
+      ...(cause ? [`Review-Causa: ${cause}`] : []),
+    ].join("\n");
+    runGit(["commit", "--allow-empty", "-m", `chore: registra revisión\n\n${trailers}`], resetDir);
+  };
+  await writeFile(path.join(resetDir, "reset.txt"), "1\n", "utf8");
+  runGit(["add", "."], resetDir);
+  runGit(["commit", "-m", "fix: primera"], resetDir);
+  review("CAMBIOS NECESARIOS · causa: test", 1, "test");
+  const firstChanges = JSON.parse(decideFix(resetDir, noPrGh).stdout);
+  assert.equal(firstChanges.state, "fix-ready");
+
+  await writeFile(path.join(resetDir, "reset.txt"), "2\n", "utf8");
+  runGit(["add", "."], resetDir);
+  runGit(["commit", "-m", "fix: segunda"], resetDir);
+  review("APROBADO · 0 C · 0 W · 0 S", 2);
+  const approved = JSON.parse(decideFix(resetDir, noPrGh).stdout);
+  assert.equal(approved.state, "block-complete");
+
+  await writeFile(path.join(resetDir, "reset.txt"), "3\n", "utf8");
+  runGit(["add", "."], resetDir);
+  runGit(["commit", "-m", "fix: tercera"], resetDir);
+  review("CAMBIOS NECESARIOS · causa: test", 1, "test");
+  const afterApproved = JSON.parse(decideFix(resetDir, noPrGh).stdout);
+  assert.equal(afterApproved.state, "fix-ready", JSON.stringify(afterApproved));
+  assert.equal(afterApproved.action, "implement");
+});
