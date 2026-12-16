@@ -50,7 +50,6 @@ import {
   runCommand,
   gitOutput,
   lstatOrNull,
-  assertCanonicalStatus,
   mainBranchBehindOrigin,
   engineRootPath,
   staleMainState,
@@ -324,11 +323,13 @@ export function curationPending(memory) {
 // usan la copia de su propio motor. No se duplica el parser ni hay fallback a
 // otra copia cuando la canónica falla.
 export let artifactGateModule = null;
+let artifactGatePath = null;
 
 export async function ensureArtifactGate(readerPath = path.join(ROOT, "scripts", "artifact-review.mjs")) {
-  if (artifactGateModule) return artifactGateModule;
+  if (artifactGateModule && artifactGatePath === readerPath) return artifactGateModule;
   try {
     artifactGateModule = await import(pathToFileURL(readerPath).href);
+    artifactGatePath = readerPath;
   } catch (error) {
     console.error(`no se pudo cargar el lector de artefactos (${readerPath}): ${error.message}`);
     process.exit(2);
@@ -775,8 +776,10 @@ export async function buildEstado(historico = false, options = {}) {
     const openMergedBlocks = [];
     const unmergedBlocks = [];
     const blockPrs = new Map();
+    const blockLanes = new Map();
     for (const b of allBlocks) {
       const bLane = laneForBlock(change, b, branches);
+      blockLanes.set(b, bLane);
       if (!bLane) continue;
       const bPr = pullRequestFor(bLane, prs);
       if (bPr) blockPrs.set(b, bPr.number);
@@ -901,6 +904,7 @@ export async function buildEstado(historico = false, options = {}) {
       artifactsGate,
       pendingHardReview,
       blockLane,
+      blockLanes,
       needsLane,
       previousBlock,
       previousBlockUnmerged,
@@ -911,6 +915,7 @@ export async function buildEstado(historico = false, options = {}) {
       remoteOnly: remoteOnlyLane,
       _plan: plan,
       _taskReviews: taskReviews,
+      _blockLanes: blockLanes,
     };
     row.command = row.estado === "mergeado" ? "—" : rowCommand(row, plan);
     row.reason = row.estado === "mergeado" ? row.motivo : commandReason(row, plan);
@@ -1061,7 +1066,8 @@ export async function buildEstado(historico = false, options = {}) {
   };
 }
 
-export function setArtifactGateModule(module) {
+export function setArtifactGateModule(module, readerPath = null) {
   artifactGateModule = module;
+  artifactGatePath = readerPath;
 }
 

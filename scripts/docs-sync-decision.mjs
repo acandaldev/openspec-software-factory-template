@@ -27,8 +27,8 @@ import {
   formatArtifactFindings,
 } from "./docs-sync-state.mjs";
 
-export function modelForLevel(role, level) {
-  const models = DOCS_CONFIG.models ?? DEFAULT_MODELS;
+export function modelForLevel(role, level, config = null) {
+  const models = config?.models ?? DOCS_CONFIG.models ?? DEFAULT_MODELS;
   if (role === "implement") {
     if (level === "HARD") return models.implementHard;
     if (level === "FAST") return models.implementFast;
@@ -120,7 +120,8 @@ export function pendingBlockReview(plan, taskReviews, blockNum) {
 }
 
 export function buildDecision(state, options = {}) {
-  const automation = DOCS_CONFIG.automation ?? DEFAULT_AUTOMATION;
+  const config = options.config ?? null;
+  const automation = config?.automation ?? DOCS_CONFIG.automation ?? DEFAULT_AUTOMATION;
   const taskId = options.taskId ?? null;
   const base = {
     scope: state.scope,
@@ -138,6 +139,7 @@ export function buildDecision(state, options = {}) {
     command: state.command,
     automation,
     artifacts: null,
+    testLayers: [],
     ...(taskId ? { task: taskId } : {}),
   };
 
@@ -195,7 +197,7 @@ export function buildDecision(state, options = {}) {
       state: "artifacts-pending",
       action: "review-artifacts",
       level: "HARD",
-      model: modelForLevel("review", "HARD"),
+      model: modelForLevel("review", "HARD", config),
       command: `/openspec-review ${row.change}`,
       reason: `hallazgos de artefactos corregidos: pendiente de re-revisión (${formatArtifactFindings(row.artifactsGate.pendingReviewFindings)})`,
     });
@@ -205,79 +207,128 @@ export function buildDecision(state, options = {}) {
       state: row.review.status === "changes" ? "artifacts-changes" : "artifacts-pending",
       action: "review-artifacts",
       level: "HARD",
-      model: modelForLevel("review", "HARD"),
+      model: modelForLevel("review", "HARD", config),
       command: `/openspec-review ${row.change}`,
     });
   }
 
   if (taskId) {
-    const task = (row._plan?.tareas ?? []).find((item) => item.id === taskId);
+    const plan = row._plan;
+    const task = (plan?.tareas ?? []).find((item) => item.id === taskId);
+    const taskBlock = task?.bloque ?? null;
+    const taskBase = {
+      block: taskBlock,
+      tasks: task ? [task.id] : [],
+    };
     if (!task) {
       return withRow({
+        ...taskBase,
         state: "task-missing",
         action: "stop",
         reason: `la tarea ${taskId} no existe en el plan de ${row.change}`,
         command: "—",
       });
     }
-    const taskReview = pendingBlockReview(row._plan, row._taskReviews, activeBlock);
+    if (state.current?.kind === "lane" && state.current.block !== taskBlock) {
+      return withRow({
+        ...taskBase,
+        state: "wrong-lane",
+        action: "stop",
+        reason: `la tarea ${task.id} pertenece al bloque ${taskBlock} y el carril actual es el bloque ${state.current.block}`,
+        command: "—",
+      });
+    }
+    const unmergedOthers = (row.unmergedBlocks ?? []).filter((block) => block !== taskBlock);
+    if (unmergedOthers.length > 0) {
+      return withRow({
+        ...taskBase,
+        state: "task-blocked",
+        action: "stop",
+        reason: `hay bloques anteriores sin mergear (${unmergedOthers.join(", ")}); ejecuta su merge antes de ${task.id}`,
+        command: "—",
+      });
+    }
+    const earlierOpen = [...new Set((plan.tareas ?? [])
+      .filter((item) => item.bloque !== null && item.bloque < taskBlock && !item.externa)
+      .map((item) => item.bloque))]
+      .filter((block) => {
+        const implementable = plan.tareas.filter((item) => item.bloque === block && !item.externa);
+        const pendingTasks = implementable.some((item) => item.estado !== "hecha");
+        const pendingReview =
+          pendingBlockReview(plan, row._taskReviews, block) !== null ||
+          row.pendingHardReview?.bloque === block;
+        return pendingTasks || pendingReview || (row.unmergedBlocks ?? []).includes(block);
+      });
+    if (earlierOpen.length > 0) {
+      return withRow({
+        ...taskBase,
+        state: "task-blocked",
+        action: "stop",
+        reason: `el bloque ${earlierOpen[0]} no está cerrado; no se puede proponer ${task.id}`,
+        command: "—",
+      });
+    }
+    const taskReview = pendingBlockReview(plan, row._taskReviews, taskBlock);
     if (taskReview) {
       return withRow({
+        ...taskBase,
         state: "review-pending",
         action: "review",
         reviewScope: taskReview.scope,
         level: taskReview.level,
-        model: modelForLevel("review", taskReview.level),
+        model: modelForLevel("review", taskReview.level, config),
         command: `/revisar ${row.change} ${taskReview.scope}`,
         reason: taskReview.reason,
       });
     }
-    if (task.externa) {
-      return withRow({
-        state: "external-pending",
-        action: "verify-external",
-        tasks: [task.id],
-        reason: externalPendingReason([task.id]),
-        command: "—",
-      });
-    }
     if (task.estado === "hecha") {
       return withRow({
+        ...taskBase,
         state: "task-done",
         action: "noop",
-        tasks: [task.id],
         reason: `la tarea ${task.id} ya está hecha`,
         command: "—",
       });
     }
+    if (task.externa) {
+      return withRow({
+        ...taskBase,
+        state: "external-pending",
+        action: "verify-external",
+        reason: externalPendingReason([task.id]),
+        command: "—",
+      });
+    }
     const doneIds = new Set(
-      row._plan.tareas.filter((item) => item.estado === "hecha").map((item) => item.id),
+      plan.tareas.filter((item) => item.estado === "hecha").map((item) => item.id),
     );
     const missingDeps = task.deps.filter((dep) => !doneIds.has(dep));
     if (missingDeps.length > 0) {
       return withRow({
+        ...taskBase,
         state: "task-blocked",
         action: "stop",
-        tasks: [task.id],
         reason: `la tarea ${task.id} tiene dependencias pendientes (${missingDeps.join(", ")})`,
         command: "—",
       });
     }
-    if (row.needsLane) {
+    const taskLane = row._blockLanes?.get(taskBlock) ?? null;
+    if (!taskLane) {
       return withRow({
+        ...taskBase,
         state: "lane-missing",
         action: "open-lane",
-        tasks: [task.id],
-        command: `node scripts/worktree-deps.mjs open ${row.change} ${task.bloque}`,
+        command: `node scripts/worktree-deps.mjs open ${row.change} ${taskBlock}`,
         reason: row.reason,
       });
     }
     return withRow({
+      ...taskBase,
       state: "task-ready",
       action: "implement",
-      tasks: [task.id],
       level: task.nivel,
-      model: modelForLevel("implement", task.nivel),
+      model: modelForLevel("implement", task.nivel, config),
+      testLayers: [...(task.test ?? [])],
       reason: `tarea ${task.id} lista (${task.nivel})`,
       command: `/coordinar ${row.change} ${task.id}`,
     });
@@ -301,7 +352,7 @@ export function buildDecision(state, options = {}) {
       action: "review",
       reviewScope: reviewDue.scope,
       level: reviewDue.level,
-      model: modelForLevel("review", reviewDue.level),
+      model: modelForLevel("review", reviewDue.level, config),
       command: `/revisar ${row.change} ${reviewDue.scope}`,
       reason: reviewDue.reason,
     });
@@ -358,7 +409,8 @@ export function buildDecision(state, options = {}) {
       action: "implement",
       tasks: batch.tasks,
       level: batch.level,
-      model: modelForLevel("implement", batch.level),
+      model: modelForLevel("implement", batch.level, config),
+      testLayers: batch.testLayers ?? [],
       reason: `lote ${batch.level} listo (${batch.tasks.join(", ")})`,
     });
   }

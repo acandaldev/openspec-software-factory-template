@@ -150,6 +150,7 @@ test("--plan parsea capa test:, avisa si falta en pendientes, ignora 'sin test:'
     "- [ ] 1.2 [HARD] Webhook de pago (test: unit+integration)",
     "- [ ] 1.3 Botón en cuenta (test: e2e) dep: 1.2",
     "- [ ] 1.4 Regla sin etiqueta",
+    "- [ ] 1.5 Pasar `npm run test:ci` (test: e2e)",
     "",
   ].join("\n");
   await writeFile(project.tasks, validTasks, "utf8");
@@ -161,6 +162,8 @@ test("--plan parsea capa test:, avisa si falta en pendientes, ignora 'sin test:'
   assert.deepEqual(plan.tareas[1].test, ["unit", "integration"]);
   assert.deepEqual(plan.tareas[2].test, ["e2e"]);
   assert.equal(plan.tareas[3].test, null);
+  assert.deepEqual(plan.tareas[4].test, ["e2e"], "test:ci dentro de backticks no es etiqueta");
+  assert.ok(plan.tareas[4].texto.includes("npm run test:ci"));
   assert.deepEqual(plan.siguientes[0].test, ["unit", "integration"]);
   assert.ok(
     plan.avisos.some((w) => w.includes("bloque 1: tareas pendientes sin capa") && w.includes("1.4")),

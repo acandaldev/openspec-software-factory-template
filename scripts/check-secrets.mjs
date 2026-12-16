@@ -3,20 +3,34 @@
 //   node scripts/check-secrets.mjs
 // Falla si encuentra una credencial o un término prohibido en los ficheros de texto.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SKIP_DIRS = new Set([".git", "dist", "node_modules", "paralelo", ".review"]);
 const SKIP_FILES = new Set([
   "scripts/check-secrets.mjs",
   "data/forbidden.json",
   "data/forbidden.local.json",
 ]);
-const TEXT = /\.(md|json|mjs|js|css|svg|yml|yaml|txt|html)$/i;
+
+function reviewCopyDirFromConfig() {
+  try {
+    const raw = readFileSync(path.join(ROOT, "harness.config.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    const value = parsed?.reviewCopyDir ?? parsed?.docs?.reviewCopyDir;
+    if (typeof value === "string" && value.trim() !== "" && !path.isAbsolute(value)) {
+      return value.replace(/\\/g, "/").split("/")[0];
+    }
+  } catch {
+    // Sin configuración legible se usa la carpeta de revisión por defecto.
+  }
+  return ".review";
+}
+
+const SKIP_DIRS = new Set([".git", "dist", "node_modules", "paralelo", reviewCopyDirFromConfig()]);
 
 const CREDENTIALS = [
   ["GitHub fine-grained PAT", /github_pat_[A-Za-z0-9_]{20,}/],
@@ -28,6 +42,10 @@ const CREDENTIALS = [
   ["Google API key", /AIza[0-9A-Za-z_-]{30,}/],
   ["GitLab token", /glpat-[A-Za-z0-9_-]{20,}/],
   ["Password assignment", /(password|passwd|secret|token)\s*[:=]\s*["'][^"']{8,}["']/i],
+  [
+    "Secret env assignment",
+    /\b[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)\s*=\s*[^\s"'`#]{8,}/,
+  ],
   ["Windows user path", /[A-Z]:\\Users\\/],
 ];
 
@@ -52,17 +70,27 @@ const forbidden = [...new Set([
 function isCandidate(rel) {
   if (SKIP_FILES.has(rel)) return false;
   const segments = rel.split("/");
-  if (segments.some((segment) => SKIP_DIRS.has(segment))) return false;
-  return TEXT.test(segments[segments.length - 1]);
+  return !segments.some((segment) => SKIP_DIRS.has(segment));
 }
 
-function gitTrackedAndUntrackedFiles() {
+function isRegularFile(full) {
+  try {
+    return lstatSync(full).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function gitCandidateFiles(staged = false) {
   if (process.env.OPENSPEC_CHECK_SECRETS_WALK === "1") return null;
-  const result = spawnSync(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
+  const args = staged
+    ? ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]
+    : ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+  const result = spawnSync("git", args, {
+    cwd: ROOT,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
   if (result.error || result.status !== 0) return null;
   return (result.stdout ?? "")
     .split("\0")
@@ -70,25 +98,39 @@ function gitTrackedAndUntrackedFiles() {
     .map((rel) => rel.replace(/\\/g, "/"))
     .filter(isCandidate)
     .map((rel) => ({ full: path.join(ROOT, rel), rel }))
-    .filter(({ full }) => existsSync(full) && statSync(full).isFile());
+    .filter(({ full }) => isRegularFile(full));
 }
 
 function* walk(dir) {
   for (const entry of readdirSync(dir)) {
     if (SKIP_DIRS.has(entry)) continue;
     const full = path.join(dir, entry);
+    let info;
+    try {
+      info = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (info.isSymbolicLink()) continue;
     const rel = path.relative(ROOT, full).replace(/\\/g, "/");
-    if (statSync(full).isDirectory()) yield* walk(full);
-    else if (TEXT.test(entry) && !SKIP_FILES.has(rel)) yield { full, rel };
+    if (info.isDirectory()) yield* walk(full);
+    else if (!SKIP_FILES.has(rel)) yield { full, rel };
   }
 }
 
-const files = gitTrackedAndUntrackedFiles() ?? [...walk(ROOT)];
+function isBinary(buffer) {
+  return buffer.subarray(0, 8000).includes(0);
+}
+
+const staged = process.argv.includes("--staged");
+const files = gitCandidateFiles(staged) ?? [...walk(ROOT)];
 files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 
 const findings = [];
 for (const { full, rel } of files) {
-  const lines = readFileSync(full, "utf8").split(/\r?\n/);
+  const buffer = readFileSync(full);
+  if (isBinary(buffer)) continue;
+  const lines = buffer.toString("utf8").split(/\r?\n/);
   lines.forEach((line, i) => {
     for (const [name, re] of CREDENTIALS) {
       if (re.test(line)) findings.push(`${rel}:${i + 1}: ${name}`);

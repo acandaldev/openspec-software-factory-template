@@ -7,7 +7,8 @@
     { "action": "edit", "resource": ".agents/**", "effect": "ask" },
     { "action": "edit", "resource": "harness.config.json", "effect": "ask" },
     { "action": "shell", "resource": "gh pr create*", "effect": "ask" },
-    { "action": "shell", "resource": "gh pr merge*", "effect": "ask" }
+    { "action": "shell", "resource": "gh pr merge*", "effect": "ask" },
+    { "action": "shell", "resource": "git commit*--no-verify*", "effect": "ask" }
   ],
   "mcp": {
     "servers": {

@@ -701,6 +701,11 @@ test("--decide --task acota la decisión a una tarea suelta", async () => {
     "- [ ] 1.2 [FAST] Siguiente (test: unit)",
     "- [ ] 1.3 Verificar (test: none) (externa)",
     "",
+    "## 2. Siguiente",
+    "> Entrega: extra · Dominios: api",
+    "",
+    "- [ ] 2.1 Después (test: unit)",
+    "",
     "## Revisiones",
     "",
     "| Alcance | Veredicto | Agente | Coste | Fecha y hora |",
@@ -751,7 +756,24 @@ test("--decide --task acota la decisión a una tarea suelta", async () => {
   assert.equal(dReady.task, "1.1");
   assert.deepEqual(dReady.tasks, ["1.1"]);
   assert.equal(dReady.level, "HARD");
+  assert.deepEqual(dReady.testLayers, ["unit"]);
   assert.equal(dReady.command, "/coordinar nuevo 1.1");
+
+  // Desde el carril del bloque 1 no se puede proponer una tarea del bloque 2.
+  const wrongLane = decide(wt, ["--task", "2.1"]);
+  assert.equal(wrongLane.status, 0, wrongLane.stderr);
+  const dWrongLane = JSON.parse(wrongLane.stdout);
+  assert.equal(dWrongLane.state, "wrong-lane");
+  assert.equal(dWrongLane.action, "stop");
+  assert.equal(dWrongLane.command, "—");
+
+  // Desde main, con el bloque 1 abierto sin mergear, el bloque 2 queda bloqueado.
+  const blockedByBlock = decide(root, ["--task", "2.1"]);
+  assert.equal(blockedByBlock.status, 0, blockedByBlock.stderr);
+  const dBlockedByBlock = JSON.parse(blockedByBlock.stdout);
+  assert.equal(dBlockedByBlock.state, "task-blocked");
+  assert.equal(dBlockedByBlock.action, "stop");
+  assert.match(dBlockedByBlock.reason, /el bloque 1 no está cerrado/);
 
   // 1.2 depende implícitamente de 1.1: no se propone hasta hacerla.
   const blocked = decide(wt, ["--task", "1.2"]);
@@ -781,6 +803,7 @@ test("--decide --task acota la decisión a una tarea suelta", async () => {
   assert.equal(dNext.task, "1.2");
   assert.deepEqual(dNext.tasks, ["1.2"]);
   assert.equal(dNext.level, "FAST");
+  assert.deepEqual(dNext.testLayers, ["unit"]);
   assert.equal(dNext.command, "/coordinar nuevo 1.2");
 
   const done = decide(wt, ["--task", "1.1"]);
@@ -796,6 +819,16 @@ test("--decide --task acota la decisión a una tarea suelta", async () => {
   assert.equal(dExternal.state, "external-pending");
   assert.equal(dExternal.action, "verify-external");
   assert.deepEqual(dExternal.tasks, ["1.3"]);
+
+  // Una (externa) ya verificada y marcada [x] es task-done, no verify-external.
+  await writeFile(wtTasks, doneTasks.replace("- [ ] 1.3", "- [x] 1.3"), "utf8");
+  runGit(["add", "."], wt);
+  runGit(["commit", "-m", "chore: verifica externa"], wt);
+  const externalDone = decide(wt, ["--task", "1.3"]);
+  assert.equal(externalDone.status, 0, externalDone.stderr);
+  const dExternalDone = JSON.parse(externalDone.stdout);
+  assert.equal(dExternalDone.state, "task-done");
+  assert.equal(dExternalDone.action, "noop");
 
   // Errores de entrada: tarea inexistente, valor ausente y fuera de --decide.
   const missing = decide(wt, ["--task", "9.9"]);

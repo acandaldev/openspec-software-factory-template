@@ -24,8 +24,8 @@ function makeRepo() {
   return root;
 }
 
-function run(root) {
-  return spawnSync(process.execPath, [path.join(root, "scripts", "check-secrets.mjs")], {
+function run(root, args = []) {
+  return spawnSync(process.execPath, [path.join(root, "scripts", "check-secrets.mjs"), ...args], {
     cwd: root,
     encoding: "utf8",
     env: {
@@ -94,6 +94,43 @@ test("check-secrets sigue detectando fuera de las exclusiones", () => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /término prohibido/);
     assert.match(result.stderr, /visible\.md:1/);
+  } finally {
+    remove(root);
+  }
+});
+
+test("check-secrets escanea código y .env sin comillas", () => {
+  const root = makeRepo();
+  try {
+    mkdirSync(path.join(root, "src"), { recursive: true });
+    writeFileSync(path.join(root, "src", "app.ts"), `const x = "${FORBIDDEN_TERM}";\n`, "utf8");
+    const ts = run(root);
+    assert.equal(ts.status, 1, ts.stderr);
+    assert.match(ts.stderr, /src\/app\.ts:1/);
+
+    const envLine = ["API_SECRET", "valorSinComillas123"].join("=");
+    writeFileSync(path.join(root, ".env"), `${envLine}\n`, "utf8");
+    const env = run(root);
+    assert.equal(env.status, 1, env.stderr);
+    assert.match(env.stderr, /Secret env assignment/);
+  } finally {
+    remove(root);
+  }
+});
+
+test("check-secrets --staged solo mira lo preparado para git", () => {
+  const root = makeRepo();
+  try {
+    assert.equal(spawnSync("git", ["init", "-b", "main"], { cwd: root }).status, 0);
+    const envLine = ["API_SECRET", "valorSinComillas123"].join("=");
+    writeFileSync(path.join(root, ".env"), `${envLine}\n`, "utf8");
+    const unstaged = run(root, ["--staged"]);
+    assert.equal(unstaged.status, 0, unstaged.stderr);
+
+    assert.equal(spawnSync("git", ["add", ".env"], { cwd: root }).status, 0);
+    const staged = run(root, ["--staged"]);
+    assert.equal(staged.status, 1, staged.stderr);
+    assert.match(staged.stderr, /Secret env assignment/);
   } finally {
     remove(root);
   }

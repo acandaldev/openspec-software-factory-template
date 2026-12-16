@@ -73,7 +73,7 @@ async function makeFakeOpenCodeBin(dir, models) {
   );
   if (process.platform === "win32") {
     const cmdFile = path.join(dir, "fake-opencode.cmd");
-    await writeFile(cmdFile, `@echo off\r\n"${process.execPath}" "${scriptJs}" %*\r\n`, "utf8");
+    await writeFile(cmdFile, `@echo off\r\nnode "%~dp0fake-opencode.mjs" %*\r\n`, "utf8");
     return cmdFile;
   }
   await chmod(scriptJs, 0o755);

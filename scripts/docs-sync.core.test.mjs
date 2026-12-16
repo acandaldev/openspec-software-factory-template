@@ -121,3 +121,15 @@ test("lee excludedDirs y límites desde harness.config.json", async () => {
   assert.ok(!index.includes("sin-frontmatter.md"));
   assert.match(result.stderr, /orientación: ≤1 líneas/);
 });
+
+test("los módulos del motor se importan sin ejecutar el CLI ni lanzar git", () => {
+  const decisionUrl = new URL("./docs-sync-decision.mjs", import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `await import(${JSON.stringify(decisionUrl)});`],
+    { cwd: tmpdir(), encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "");
+});

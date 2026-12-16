@@ -916,3 +916,30 @@ test("H13 la entrada canónica verifica el lector antes de evaluarlo", async (t)
     runGit(["checkout", "--", "scripts/artifact-review.mjs"]);
   });
 });
+
+test("H13 un módulo interno alterado no llega a evaluarse en la consulta canónica", async () => {
+  const { root, laneDir } = await makeCanonicalProject();
+  const engine = path.join(root, "scripts", "docs-sync.mjs");
+  const modulePath = path.join(root, "scripts", "docs-sync-state.mjs");
+  const sentinel = path.join(root, "modulo-interno-evaluado.txt");
+  const original = await readFile(modulePath, "utf8");
+  await writeFile(
+    modulePath,
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(sentinel)}, "x", "utf8");\n${original}`,
+    "utf8",
+  );
+  const ghBin = await makeFixGh({ prs: [] });
+  const run = spawnSync(
+    process.execPath,
+    [engine, "--estado", "--canonical-status", "--json"],
+    {
+      cwd: laneDir,
+      encoding: "utf8",
+      env: { ...process.env, OPENSPEC_GH_BIN: ghBin },
+    },
+  );
+  assert.equal(run.status, 2, run.stderr);
+  assert.match(run.stderr, /docs-sync-state\.mjs/);
+  assert.equal(run.stdout, "");
+  assert.equal(await readFile(sentinel, "utf8").catch(() => null), null);
+});

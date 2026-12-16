@@ -149,14 +149,18 @@ export async function loadDocsConfig() {
   };
 }
 
-export const { config: DOCS_CONFIG, error: CONFIG_ERROR } = await loadDocsConfig();
-export const DOCS = path.join(ROOT, DOCS_CONFIG.dir);
-export const INDEX = path.join(ROOT, DOCS_CONFIG.indexFile);
-export const MEMORY = path.join(ROOT, DOCS_CONFIG.memoryFile);
-export const AGENTS_FILE = path.join(ROOT, DOCS_CONFIG.agentsFile);
-export const CHANGES = path.join(ROOT, DOCS_CONFIG.changesDir);
-export const MAIN_BRANCH = DOCS_CONFIG.mainBranch || "main";
-export const EXCLUDED_DIRS = DOCS_CONFIG.excludedDirs;
+// La configuración y la rama se resuelven en initRuntime(); importar este
+// módulo no lee disco ni lanza git. Los bindings exportados son live y se
+// actualizan al llamar a initRuntime().
+export let DOCS_CONFIG = DEFAULT_DOCS_CONFIG;
+export let CONFIG_ERROR = null;
+export let DOCS = path.join(ROOT, DOCS_CONFIG.dir);
+export let INDEX = path.join(ROOT, DOCS_CONFIG.indexFile);
+export let MEMORY = path.join(ROOT, DOCS_CONFIG.memoryFile);
+export let AGENTS_FILE = path.join(ROOT, DOCS_CONFIG.agentsFile);
+export let CHANGES = path.join(ROOT, DOCS_CONFIG.changesDir);
+export let MAIN_BRANCH = DOCS_CONFIG.mainBranch || "main";
+export let EXCLUDED_DIRS = DOCS_CONFIG.excludedDirs;
 
 // Los índices compartidos (`docs/index.md` y `MEMORY.md`) solo se escriben en la
 // rama principal. En un carril, en una PR o en HEAD detached local se validan,
@@ -181,10 +185,27 @@ export function gitBranchState() {
   return { inGit: true, branch: branch && branch !== "HEAD" ? branch : null };
 }
 
-export const BRANCH_STATE = gitBranchState();
-export const CURRENT_BRANCH = BRANCH_STATE.branch;
-export const IS_MAIN_BRANCH = !BRANCH_STATE.inGit
-  ? !process.env.GITHUB_REF_NAME || process.env.GITHUB_REF_NAME === MAIN_BRANCH
-  : CURRENT_BRANCH !== null
-    ? CURRENT_BRANCH === MAIN_BRANCH
-    : process.env.GITHUB_REF_NAME === MAIN_BRANCH;
+export let BRANCH_STATE = { inGit: false, branch: null };
+export let CURRENT_BRANCH = null;
+export let IS_MAIN_BRANCH = true;
+
+export async function initRuntime() {
+  const loaded = await loadDocsConfig();
+  DOCS_CONFIG = loaded.config;
+  CONFIG_ERROR = loaded.error;
+  DOCS = path.join(ROOT, DOCS_CONFIG.dir);
+  INDEX = path.join(ROOT, DOCS_CONFIG.indexFile);
+  MEMORY = path.join(ROOT, DOCS_CONFIG.memoryFile);
+  AGENTS_FILE = path.join(ROOT, DOCS_CONFIG.agentsFile);
+  CHANGES = path.join(ROOT, DOCS_CONFIG.changesDir);
+  MAIN_BRANCH = DOCS_CONFIG.mainBranch || "main";
+  EXCLUDED_DIRS = DOCS_CONFIG.excludedDirs;
+  BRANCH_STATE = gitBranchState();
+  CURRENT_BRANCH = BRANCH_STATE.branch;
+  IS_MAIN_BRANCH = !BRANCH_STATE.inGit
+    ? !process.env.GITHUB_REF_NAME || process.env.GITHUB_REF_NAME === MAIN_BRANCH
+    : CURRENT_BRANCH !== null
+      ? CURRENT_BRANCH === MAIN_BRANCH
+      : process.env.GITHUB_REF_NAME === MAIN_BRANCH;
+  return loaded;
+}

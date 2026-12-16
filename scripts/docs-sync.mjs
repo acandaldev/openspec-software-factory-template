@@ -1,52 +1,242 @@
-#!/usr/bin/env node
-// Mantiene sincronizados los índices con sus fuentes:
-//   - docs/index.md  ← frontmatter de docs/**/*.md
-//   - MEMORY.md      ← columnas "hechas/total" de la tabla de avance, contadas en
-//                      openspec/changes/*/tasks.md
-//
-//   node scripts/docs-sync.mjs           corrige lo que esté desfasado
-//   node scripts/docs-sync.mjs --check   solo valida; falla si algo no cuadra
-//   node scripts/docs-sync.mjs --estado  tabla determinista de estado, secuencia de
-//                                        comandos del usuario y siguiente comando;
-//                                        por defecto se acota al carril actual si se
-//                                        ejecuta dentro de un worktree (auto);
-//                                        flags: --self | --all | --lane <cambio> [bloque]
-//                                               --json | --historial | --fetch
-//   node scripts/docs-sync.mjs --siguiente [--self|--all|--lane <cambio> [bloque]] [--fetch]
-//                                        siguiente comando recomendado y motivo
-//   node scripts/docs-sync.mjs --decide  [--self|--all|--lane <cambio> [bloque]] [--fetch]
-//                                        decisión determinista en JSON para el coordinador
-//                                        (estado, acción, lote de tareas, modelo y prompt)
-//   node scripts/docs-sync.mjs --registra <cambio> --comando "<texto>"
-//                            --estado-registro <pendiente|ejecutado|bloqueado|omitido>
-//                            [--origen <usuario|propuesto>] [--autor "<texto>"]
-//                            [--nota "<texto>"] [--id <C1>]
-//                                        traza de comandos en
-//                                        openspec/changes/<cambio>/comandos.md
-//   node scripts/docs-sync.mjs --cierre [<cambio>] --comando "<texto>"
-//                            [--estado-registro <ejecutado|bloqueado|omitido>]
-//                            [--origen <usuario|propuesto>] [--autor "<texto>"]
-//                            [--nota "<texto>"] [--fetch]
-//                                        cierra comando en 1 llamada: registra,
-//                                        calcula --siguiente y anota pendiente
-//
-// Reglas:
-// - Todo .md bajo docs/ lleva frontmatter con `type` (excepto index.md y los
-//   directorios excluidos, que se indexan como carpeta).
-// - `stale_after` es opcional; si existe y ya pasó, el documento está caducado.
-// - En MEMORY.md solo se reescriben los números `hechas/total` de las filas que
-//   casan con un cambio de openspec. No se toca nada más del fichero.
-// - `docs/index.md` y `MEMORY.md` son ficheros compartidos: solo se escriben en
-//   la rama principal (al cerrar/archivar el cambio con `/curar` o `/opsx-archive`).
-//   En `--check`, su desfase emite aviso pero nunca rompe el CI.
-
-
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
-import {
+
+const ENGINE_FILES = [
+  "scripts/docs-sync.mjs",
+  "scripts/docs-sync-runtime.mjs",
+  "scripts/docs-sync-plan.mjs",
+  "scripts/docs-sync-git.mjs",
+  "scripts/docs-sync-state.mjs",
+  "scripts/docs-sync-log.mjs",
+  "scripts/docs-sync-decision.mjs",
+];
+
+// Preflight canónico con solo builtins: se ejecuta antes de importar ningún
+// docs-sync-*.mjs para que una copia alterada o un enlace externo no lleguen a
+// evaluarse (H13).
+function runCanonicalPreflight(engineFile) {
+  const reject = (message) => {
+    console.error(`--canonical-status rechazado: ${message}`);
+    process.exit(2);
+  };
+  const runGit = (cwd, args) => {
+    const result = spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (result.error || result.status !== 0) return null;
+    return (result.stdout ?? "").trim();
+  };
+  const safeReal = (target) => {
+    try {
+      return realpathSync(target);
+    } catch {
+      return path.resolve(target);
+    }
+  };
+  const same = (a, b) => {
+    const ra = safeReal(a);
+    const rb = safeReal(b);
+    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+  };
+  const inside = (child, parent) => {
+    const rc = safeReal(child);
+    const rp = safeReal(parent);
+    const rel =
+      process.platform === "win32"
+        ? path.relative(rp, rc).toLowerCase()
+        : path.relative(rp, rc);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  };
+  const lstatOrNull = (target) => {
+    try {
+      return lstatSync(target);
+    } catch {
+      return null;
+    }
+  };
+
+  const engineRoot = path.resolve(path.dirname(engineFile), "..");
+  const rootTop = runGit(engineRoot, ["rev-parse", "--show-toplevel"]);
+  if (rootTop === null) reject(`la raíz del motor (${engineRoot}) no es un repositorio Git`);
+  const rootCommonRaw = runGit(rootTop, ["rev-parse", "--git-common-dir"]);
+  if (rootCommonRaw === null) reject("no se pudo resolver el repositorio del motor");
+  const rootCommon = path.resolve(rootTop, rootCommonRaw);
+  const mainRoot =
+    path.basename(rootCommon).toLowerCase() === ".git" ? path.dirname(rootCommon) : rootCommon;
+
+  const canonicalEngine = path.join(mainRoot, "scripts", "docs-sync.mjs");
+  if (lstatOrNull(canonicalEngine) === null) {
+    reject(`falta el motor canónico en ${canonicalEngine}`);
+  }
+  if (!same(engineFile, canonicalEngine)) {
+    reject(`el motor en ejecución (${engineFile}) no es el motor canónico (${canonicalEngine})`);
+  }
+  const engineReal = safeReal(canonicalEngine);
+  if (!inside(engineReal, mainRoot)) {
+    reject(`la ruta real del motor (${engineReal}) sale del árbol del repositorio (${mainRoot})`);
+  }
+
+  const canonicalReader = path.join(mainRoot, "scripts", "artifact-review.mjs");
+  if (lstatOrNull(canonicalReader) === null) {
+    reject(`falta el lector canónico en ${canonicalReader}`);
+  }
+  const readerReal = safeReal(canonicalReader);
+  if (!inside(readerReal, mainRoot)) {
+    reject(`la ruta real del lector (${readerReal}) sale del árbol del repositorio (${mainRoot})`);
+  }
+
+  const cwd = process.cwd();
+  const cwdTop = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  if (cwdTop === null) reject(`el directorio de invocación (${cwd}) no es un repositorio Git`);
+  const cwdCommonRaw = runGit(cwdTop, ["rev-parse", "--git-common-dir"]);
+  if (cwdCommonRaw === null) {
+    reject("no se pudo resolver el repositorio del directorio de invocación");
+  }
+  if (!same(path.resolve(cwdTop, cwdCommonRaw), rootCommon)) {
+    reject(`el directorio de invocación (${cwd}) pertenece a otro repositorio`);
+  }
+
+  const branch = runGit(mainRoot, ["symbolic-ref", "--short", "HEAD"]);
+  if (branch === null) {
+    reject("el árbol principal tiene HEAD desacoplado; se esperaba la rama configurada");
+  }
+
+  const canonicalConfig = path.join(mainRoot, "harness.config.json");
+  const configOnDisk = lstatOrNull(canonicalConfig) !== null;
+  let expectedBranch = "main";
+  if (configOnDisk) {
+    const isPlain = (value) =>
+      value !== null && typeof value === "object" && !Array.isArray(value);
+    const validateConfig = (parsed) => {
+      if (!isPlain(parsed)) return "la raíz debe ser un objeto JSON";
+      if (parsed.docs !== undefined && !isPlain(parsed.docs)) return "docs debe ser un objeto";
+      const docs = parsed.docs ?? {};
+      const stringKeys = [
+        "dir",
+        "indexFile",
+        "memoryFile",
+        "agentsFile",
+        "changesDir",
+        "mainBranch",
+        "reviewCopyDir",
+        "mutationMarkerPattern",
+      ];
+      for (const key of stringKeys) {
+        if (docs[key] !== undefined && (typeof docs[key] !== "string" || docs[key].trim() === "")) {
+          return `docs.${key} debe ser una cadena no vacía`;
+        }
+      }
+      if (
+        parsed.reviewCopyDir !== undefined &&
+        (typeof parsed.reviewCopyDir !== "string" || parsed.reviewCopyDir.trim() === "")
+      ) {
+        return "reviewCopyDir debe ser una cadena no vacía";
+      }
+      for (const key of ["automation", "models"]) {
+        if (parsed[key] !== undefined && !isPlain(parsed[key])) return `${key} debe ser un objeto`;
+      }
+      if (docs.excludedDirs !== undefined && !isPlain(docs.excludedDirs)) {
+        return "docs.excludedDirs debe ser un objeto";
+      }
+      if (docs.limits !== undefined) {
+        if (!isPlain(docs.limits)) return "docs.limits debe ser un objeto";
+        for (const [key, value] of Object.entries(docs.limits)) {
+          if (typeof value !== "number" || !Number.isFinite(value)) {
+            return `docs.limits.${key} debe ser un número`;
+          }
+        }
+      }
+      return null;
+    };
+    let parsedConfig;
+    try {
+      parsedConfig = JSON.parse(readFileSync(canonicalConfig, "utf8"));
+    } catch (error) {
+      reject(`harness.config.json no es JSON válido: ${error.message}`);
+    }
+    const problem = validateConfig(parsedConfig);
+    if (problem !== null) reject(`harness.config.json inválido: ${problem}`);
+    expectedBranch = parsedConfig?.docs?.mainBranch || parsedConfig?.mainBranch || "main";
+  }
+  if (branch !== expectedBranch) {
+    reject(`el árbol principal (${mainRoot}) está en la rama ${branch}, no en ${expectedBranch}`);
+  }
+  if (configOnDisk) {
+    const configReal = safeReal(canonicalConfig);
+    if (!inside(configReal, mainRoot)) {
+      reject(
+        `la ruta real de la configuración (${configReal}) sale del árbol del repositorio (${mainRoot})`,
+      );
+    }
+  }
+  const isVersioned = (relPath) =>
+    runGit(mainRoot, ["ls-files", "--error-unmatch", "--", relPath]) !== null ||
+    runGit(mainRoot, ["cat-file", "-e", `HEAD:${relPath}`]) !== null;
+  if (!isVersioned("scripts/artifact-review.mjs")) {
+    reject("scripts/artifact-review.mjs no está versionado en el árbol principal");
+  }
+  const readerDirty = runGit(mainRoot, [
+    "status",
+    "--porcelain",
+    "--",
+    "scripts/artifact-review.mjs",
+  ]);
+  if (readerDirty === null) reject("no se pudo consultar el estado del lector en el árbol principal");
+  if (readerDirty !== "") {
+    reject(`lector con cambios locales: ${readerDirty.replace(/\n/g, "; ")}`);
+  }
+  const cleanPaths = [...ENGINE_FILES];
+  if (configOnDisk || isVersioned("harness.config.json")) {
+    cleanPaths.push("harness.config.json");
+  }
+  for (const relPath of cleanPaths) {
+    if (!isVersioned(relPath)) reject(`${relPath} no está versionado en el árbol principal`);
+  }
+  for (const relPath of ENGINE_FILES) {
+    const abs = path.join(mainRoot, relPath);
+    if (lstatOrNull(abs) === null) reject(`falta ${relPath} en el árbol principal`);
+    const real = safeReal(abs);
+    if (!inside(real, mainRoot)) {
+      reject(
+        `la ruta real de ${relPath} (${real}) sale del árbol del repositorio (${mainRoot})`,
+      );
+    }
+  }
+  const dirty = runGit(mainRoot, ["status", "--porcelain", "--", ...cleanPaths]);
+  if (dirty === null) reject("no se pudo consultar el estado del árbol principal");
+  if (dirty !== "") {
+    reject(`motor o configuración con cambios locales: ${dirty.replace(/\n/g, "; ")}`);
+  }
+  return canonicalReader;
+}
+
+const canonicalStatusFlag = process.argv.includes("--canonical-status");
+if (canonicalStatusFlag) {
+  const conflictingModes = ["--registra", "--cierre", "--plan", "--siguiente", "--decide"].filter(
+    (flag) => process.argv.includes(flag),
+  );
+  if (!process.argv.includes("--estado") || conflictingModes.length > 0) {
+    const detail =
+      conflictingModes.length > 0
+        ? `recibido con ${conflictingModes.join(", ")}`
+        : "falta --estado";
+    console.error(`--canonical-status solo es válido junto con --estado (${detail})`);
+    process.exit(2);
+  }
+}
+
+const canonicalReader = canonicalStatusFlag
+  ? runCanonicalPreflight(fileURLToPath(import.meta.url))
+  : null;
+
+const runtime = await import("./docs-sync-runtime.mjs");
+await runtime.initRuntime();
+const {
   ROOT,
   CONFIG_PATH,
   DEFAULT_AUTOMATION,
@@ -68,8 +258,9 @@ import {
   IS_MAIN_BRANCH,
   DOCS_CONFIG,
   CONFIG_ERROR,
-} from "./docs-sync-runtime.mjs";
-import {
+} = runtime;
+
+const {
   TASK_LINE_RE,
   BLOCK_RE,
   TASK_DEP_RE,
@@ -82,8 +273,9 @@ import {
   buildBlockWarnings,
   parseTaskPlan,
   planProblems,
-} from "./docs-sync-plan.mjs";
-import {
+} = await import("./docs-sync-plan.mjs");
+
+const {
   safeRealpath,
   samePath,
   isInsidePath,
@@ -93,7 +285,6 @@ import {
   runCommand,
   gitOutput,
   lstatOrNull,
-  assertCanonicalStatus,
   mainBranchBehindOrigin,
   engineRootPath,
   staleMainState,
@@ -122,8 +313,9 @@ import {
   fixReason,
   fetchWarning,
   fixContextWarnings,
-} from "./docs-sync-git.mjs";
-import {
+} = await import("./docs-sync-git.mjs");
+
+const {
   planSummary,
   externalPendingReason,
   nextTaskCommand,
@@ -148,8 +340,9 @@ import {
   exitScopeError,
   buildEstado,
   setArtifactGateModule,
-} from "./docs-sync-state.mjs";
-import {
+} = await import("./docs-sync-state.mjs");
+
+const {
   COMMAND_LOG_FILE,
   COMMAND_LOG_PREAMBLE,
   COMMAND_LOG_TABLE,
@@ -163,14 +356,15 @@ import {
   nextCommandId,
   resolveChangeDir,
   registerCommand,
-} from "./docs-sync-log.mjs";
-import {
+} = await import("./docs-sync-log.mjs");
+
+const {
   modelForLevel,
   selectBatch,
   formatScopeRange,
   pendingBlockReview,
   buildDecision,
-} from "./docs-sync-decision.mjs";
+} = await import("./docs-sync-decision.mjs");
 
 const COMMAND_CLI_FLAGS = new Set([
   "--registra",
@@ -231,24 +425,6 @@ function readCliFlagValue(argv, flag) {
     process.exit(2);
   }
   return next;
-}
-
-// `--canonical-status` es el marcador técnico del adaptador `/estado`: solo
-// acompaña a una consulta de estado y nunca activa ni redirige acciones de
-// escritura o decisión. Se valida antes de despachar para no ejecutar nada.
-const canonicalStatusFlag = process.argv.includes("--canonical-status");
-if (canonicalStatusFlag) {
-  const conflictingModes = ["--registra", "--cierre", "--plan", "--siguiente", "--decide"].filter(
-    (flag) => process.argv.includes(flag),
-  );
-  if (!process.argv.includes("--estado") || conflictingModes.length > 0) {
-    const detail =
-      conflictingModes.length > 0
-        ? `recibido con ${conflictingModes.join(", ")}`
-        : "falta --estado";
-    console.error(`--canonical-status solo es válido junto con --estado (${detail})`);
-    process.exit(2);
-  }
 }
 
 // Una configuración presente pero inválida no se reemplaza por defaults: se
@@ -349,9 +525,8 @@ if (estadoFlag !== -1) {
   // llega a evaluarse (H13). Su decisión se consume después en `buildEstado`,
   // compartida por la consulta y el decisor, sin adelantar la carga.
   if (canonicalStatusFlag) {
-    const canonicalReader = assertCanonicalStatus(fileURLToPath(import.meta.url));
     try {
-      setArtifactGateModule(await import(pathToFileURL(canonicalReader).href));
+      setArtifactGateModule(await import(pathToFileURL(canonicalReader).href), canonicalReader);
     } catch (error) {
       console.error(
         `--canonical-status rechazado: no se pudo cargar el lector canónico: ${error.message}`,

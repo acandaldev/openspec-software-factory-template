@@ -28,11 +28,19 @@ async function hooksDir() {
 }
 
 function shim(hook) {
+  const nodePath = process.execPath.replace(/\\/g, "/");
   return [
     "#!/bin/sh",
     MARKER,
     'root="$(git rev-parse --show-toplevel)" || exit 1',
-    `exec node "$root/scripts/run-hook.mjs" ${hook} "$@"`,
+    'if [ ! -f "$root/scripts/run-hook.mjs" ]; then',
+    `  echo "hook ${hook}: scripts/run-hook.mjs no existe en este worktree; se omite" >&2`,
+    "  exit 0",
+    "fi",
+    "if command -v node >/dev/null 2>&1; then",
+    `  exec node "$root/scripts/run-hook.mjs" ${hook} "$@"`,
+    "fi",
+    `exec "${nodePath}" "$root/scripts/run-hook.mjs" ${hook} "$@"`,
     "",
   ].join("\n");
 }

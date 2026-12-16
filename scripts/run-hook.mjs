@@ -37,19 +37,45 @@ function runNode(script, args = []) {
 }
 
 function runPreCommit() {
-  const secrets = runNode("scripts/check-secrets.mjs");
+  const secrets = runNode("scripts/check-secrets.mjs", ["--staged"]);
   if (secrets !== 0) return secrets;
   return runNode("scripts/docs-sync.mjs", ["--check"]);
 }
 
+function messageLines(message) {
+  return String(message)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line) => !/^\s*#/.test(line));
+}
+
+// Git solo reconoce trailers en el último párrafo, separado del asunto/cuerpo
+// por una línea en blanco. Si no hay párrafo anterior, no hay bloque de trailers.
 export function parseTrailers(message) {
+  const lines = messageLines(message);
+  let end = lines.length - 1;
+  while (end >= 0 && lines[end].trim() === "") end -= 1;
+  if (end < 0) return new Map();
+  let start = end;
+  while (start >= 0 && lines[start].trim() !== "") start -= 1;
+  const hasEarlierParagraph = lines.slice(0, start + 1).some((line) => line.trim() !== "");
+  if (!hasEarlierParagraph) return new Map();
   const trailers = new Map();
-  for (const line of String(message).split(/\r?\n/)) {
-    if (/^\s*#/.test(line)) continue;
+  for (const line of lines.slice(start + 1, end + 1)) {
     const match = /^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$/.exec(line);
     if (match) trailers.set(match[1], match[2].trim());
   }
   return trailers;
+}
+
+function misplacedTrailerKeys(message) {
+  const trailers = parseTrailers(message);
+  const misplaced = [];
+  for (const line of messageLines(message)) {
+    const match = /^((?:Brief|Review)-[A-Za-z0-9-]+):\s*(.*)$/.exec(line);
+    if (match && !trailers.has(match[1])) misplaced.push(match[1]);
+  }
+  return misplaced;
 }
 
 export function validateCommitMessage(message) {
@@ -63,6 +89,10 @@ export function validateCommitMessage(message) {
 
   const trailers = parseTrailers(text);
   const errors = [];
+  const misplaced = misplacedTrailerKeys(text);
+  if (misplaced.length > 0) {
+    errors.push(`trailers fuera del último párrafo: ${[...new Set(misplaced)].join(", ")}`);
+  }
   const hasBrief = [...trailers.keys()].some((key) => key.startsWith("Brief-"));
   const hasReview =
     subject.startsWith("chore: registra revisión") ||

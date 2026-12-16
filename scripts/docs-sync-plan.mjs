@@ -6,7 +6,7 @@ export const TASK_LINE_RE = /^- \[( |x|X)\]\s+([0-9]+(?:\.[0-9]+)*[a-z]?)(?:\s+(
 export const BLOCK_RE = /^##\s+(\d+)\.\s*(.+)$/;
 export const TASK_DEP_RE = /\bdep:\s*([0-9A-Za-z.\s,;]+)/i;
 export const TASK_LEVEL_RE = /\[(HARD|FAST)\]/;
-export const TASK_TEST_RE = /(?<!\bsin\s)(?:\(\s*test:\s*([^)]+?)\s*\)|\btest:\s*([a-z0-9_+,-]+))/i;
+export const TASK_TEST_RE = /\(\s*test:\s*([^)]+?)\s*\)/i;
 export const TASK_EXTERNAL_RE = /\(\s*externa\s*\)/i;
 export const VALID_TEST_LAYERS = new Set(["unit", "integration", "e2e", "none"]);
 

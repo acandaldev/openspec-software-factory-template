@@ -42,6 +42,15 @@ test("commit-msg exige los trailers Brief-* cuando hay alguno", () => {
   assert.ok(errors.some((error) => error.includes("Brief-Aceptacion")));
 });
 
+test("commit-msg solo acepta trailers en el último párrafo", () => {
+  const noBlank = validateCommitMessage("feat(x): algo\nBrief-Cambio: x\n");
+  assert.ok(noBlank.some((error) => error.includes("fuera del último párrafo")));
+  const middle = validateCommitMessage("feat(x): algo\n\nReview-Nota: x\n\nCuerpo final\n");
+  assert.ok(middle.some((error) => error.includes("Review-Nota")));
+  const withBody = `feat(x): algo\n\nCuerpo intermedio\n\n${COMPLETE_BRIEF.split("\n\n")[1]}`;
+  assert.deepEqual(validateCommitMessage(withBody), []);
+});
+
 test("commit-msg exige los trailers Review-* y Review-Causa en CAMBIOS NECESARIOS", () => {
   assert.deepEqual(validateCommitMessage(COMPLETE_REVIEW), []);
   const missing = validateCommitMessage("chore: registra revisión\n\nReview-Veredicto: APROBADO\n");
@@ -99,6 +108,8 @@ test("install-hooks instala shims gestionados, respeta hooks ajenos y permite re
     assert.match(shim, /^#!\/bin\/sh/);
     assert.match(shim, /openspec-software-factory managed hook/);
     assert.match(shim, /run-hook\.mjs" pre-commit/);
+    assert.match(shim, /scripts\/run-hook\.mjs" \]; then/);
+    assert.match(shim, /exec "/);
 
     // Un hook ajeno no se sobrescribe sin --force.
     await writeFile(preCommit, "#!/bin/sh\necho ajeno\n", "utf8");

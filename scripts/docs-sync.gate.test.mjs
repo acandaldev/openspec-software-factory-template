@@ -692,6 +692,7 @@ test("puerta de artefactos W1: el JSON de estado y decisión conserva claves y t
       "command",
       "automation",
       "artifacts",
+      "testLayers",
     ].sort(),
   );
   assert.equal(decision.scope, "lane");
@@ -743,7 +744,10 @@ test("puerta de artefactos W1: el JSON de estado y decisión conserva claves y t
     "automation",
   ];
   assert.deepEqual(Object.keys(row).sort(), [...previousRowKeys, "artifacts"].sort());
-  assert.deepEqual(Object.keys(decision).sort(), [...previousDecisionKeys, "artifacts"].sort());
+  assert.deepEqual(
+    Object.keys(decision).sort(),
+    [...previousDecisionKeys, "artifacts", "testLayers"].sort(),
+  );
 
   // La salida humana no es JSON y el JSON no contiene la ficha humana.
   const human = runGateDocs(root, ["--estado", "--lane", "cambio-b"]);
