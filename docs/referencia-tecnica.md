@@ -55,10 +55,10 @@ Motor determinista de lectura, índices y decisión (cero tokens, Node.js 22+ si
 | `--estado --lane <cambio> [bloque]` | Enfoca la vista en un carril concreto. |
 | `--estado --json` | Devuelve la vista estructurada en JSON, incluyendo la sección `automation` y `engine` (`{ mode: "local" \| "canonical", root }`). |
 | `--estado --fetch` | Ejecuta `git fetch` antes de leer ramas remotas (`origin/*`). |
-| `--estado --historial` | Incluye el historial completo de `comandos.md`. |
-| `--estado --canonical-status` | Marcador técnico del adaptador `/estado`: solo es válido junto con `--estado`; con `--plan`, `--siguiente`, `--decide`, `--cierre` o `--registra` falla con código `2` sin ejecutar la acción ni escribir. Conserva `cwd`, flags y la selección de datos del worktree consultado, y el JSON identifica `engine.mode: "canonical"`. |
-| `--decide` | Modo de solo lectura sobre `--estado` (acepta `--self`, `--all`, `--lane`, `--fetch`). Devuelve JSON con `{ scope, change, block, state, action, tasks, reviewScope, level, model, prompt, candidates, reason, command, automation }`. Prioriza `review-pending` sobre `task-ready`, agrupa lotes por nivel (`1` en `[HARD]`, `1–3` en NORMAL, `3–5` en `[FAST]`), aplica la regla de revisar el primer lote del carril y resuelve el modelo exacto desde `harness.config.json`. `action` es la rama cerrada que consume el coordinador: `noop`, `stop`, `ask`, `curate`, `cleanup-lane`, `wait-ci`, `review-artifacts`, `review`, `implement`, `open-lane`, `close-block`, `merge`, `curate-and-archive` o `verify-external` (solo queda una tarea `(externa)`). |
-| `--decide --task <id>` | Acota la decisión a una tarea suelta (`1.2`, `1.2a`). Añade `{ task: "<id>" }` al JSON; devuelve `task-ready` con `tasks: ["<id>"]` y su nivel/modelo, `task-blocked` si faltan dependencias, `task-done`/`noop` si ya está hecha, `verify-external` si es `(externa)` o `review-pending` si hay revisión pendiente. Exige un único cambio activo y falla con código `2` si la tarea no existe o `--task` no acompaña a `--decide`. |
+| `--estado --historial` | Añade los cambios archivados de `openspec/changes/archive/` al final de la tabla. |
+| `--estado --canonical-status` | Marcador técnico del adaptador `/estado`: solo es válido junto con `--estado`; con `--plan`, `--siguiente`, `--decide`, `--cierre` o `--registra` falla con código `2` sin ejecutar la acción ni escribir. Conserva `cwd`, flags y la selección de datos del worktree consultado, y el JSON identifica `engine.mode: "canonical"`. El preflight valida motor, módulos `docs-sync-*.mjs`, configuración y lector (versionado, limpio y sin enlaces fuera de la raíz) antes de importar o evaluar ningún módulo. |
+| `--decide` | Modo de solo lectura sobre `--estado` (acepta `--self`, `--all`, `--lane`, `--fetch`). Devuelve JSON con `{ scope, change, block, state, action, tasks, reviewScope, level, model, prompt, candidates, reason, command, automation, artifacts, testLayers }`. Prioriza `review-pending` sobre `task-ready`, agrupa lotes por nivel (`1` en `[HARD]`, `1–3` en NORMAL, `3–5` en `[FAST]`), aplica la regla de revisar el primer lote del carril y resuelve el modelo exacto desde `harness.config.json`. `testLayers` expone la capa `(test: ...)` del lote o tarea. `action` es la rama cerrada que consume el coordinador: `noop`, `stop`, `ask`, `curate`, `cleanup-lane`, `wait-ci`, `review-artifacts`, `review`, `implement`, `open-lane`, `close-block`, `merge`, `curate-and-archive` o `verify-external` (solo queda una tarea `(externa)`). |
+| `--decide --task <id>` | Acota la decisión a una tarea suelta (`1.2`, `1.2a`). Añade `{ task: "<id>" }` al JSON; devuelve `task-ready` con `tasks: ["<id>"]`, su nivel/modelo y `testLayers`, `task-blocked` si faltan dependencias o hay un bloque anterior sin cerrar/mergear, `task-done`/`noop` si ya está hecha (incluida una `(externa)` ya verificada), `verify-external` si es `(externa)` pendiente, `wrong-lane` si el carril actual es de otro bloque, `lane-missing` si falta el carril de su bloque o `review-pending` si hay revisión pendiente en su bloque. Exige un único cambio activo y falla con código `2` si la tarea no existe o `--task` no acompaña a `--decide`. |
 | `--siguiente` | Imprime solo el siguiente comando recomendado. |
 | `--registra <cambio> --comando "<texto>"` | Registra una entrada con autor y marca temporal en `comandos.md`. |
 | `--cierre [<cambio>] --comando "<texto>"` | Combina `--registra`, `--siguiente` y anota la propuesta de siguiente paso en una sola llamada (usado al cerrar `/openspec-review`, `/coordinar`, `/revisar` y `/curar`). |
@@ -86,21 +86,21 @@ Si la principal local del árbol principal va por detrás de `origin/<docs.mainB
 
 | Módulo | Responsabilidad |
 |---|---|
-| `docs-sync-runtime.mjs` | Configuración (`harness.config.json`), constantes de rutas y estado de rama. |
+| `docs-sync-runtime.mjs` | Configuración (`harness.config.json`), constantes de rutas y estado de rama. La configuración y la rama se inicializan con `initRuntime()`; importar el módulo no lee disco ni lanza git. |
 | `docs-sync-plan.mjs` | Parseo y validación del plan de `tasks.md` (`--plan`). |
-| `docs-sync-git.mjs` | Git, `gh`, contexto de worktree/carril, PR/CI, frescura y validación canónica. |
+| `docs-sync-git.mjs` | Git, `gh`, contexto de worktree/carril, PR/CI y frescura. |
 | `docs-sync-state.mjs` | `buildEstado`, puerta de artefactos, revisiones y formato humano/JSON. |
 | `docs-sync-log.mjs` | Parseo, render y registro de `comandos.md`. |
-| `docs-sync-decision.mjs` | `buildDecision`: lote, nivel, modelo, prompt y `action`. |
+| `docs-sync-decision.mjs` | `buildDecision`: lote, nivel, modelo, prompt, `testLayers` y `action`; acepta `config` opcional para pruebas en memoria. |
 
-Los tests copian el conjunto completo de módulos (`docs-sync*.mjs`) cuando montan un proyecto temporal.
+El preflight de `--canonical-status` vive en `docs-sync.mjs` y usa solo builtins; los módulos se importan dinámicamente después de superarlo. Los tests copian el conjunto completo de módulos (`docs-sync*.mjs`) cuando montan un proyecto temporal.
 
 ### Hooks opcionales (`install-hooks.mjs` / `run-hook.mjs`)
 
 - `node scripts/install-hooks.mjs` (o `npm run hooks`) instala `pre-commit` y `commit-msg` en el directorio de hooks de Git. Si existe un hook ajeno, aborta sin sobrescribir salvo `--force`; `--remove` retira solo los gestionados (marcados con `# openspec-software-factory managed hook`).
-- Los hooks son shims POSIX de dos líneas que ejecutan `node scripts/run-hook.mjs`; la lógica es portable y no depende de Bash.
-- `pre-commit`: ejecuta `scripts/check-secrets.mjs` y `scripts/docs-sync.mjs --check`.
-- `commit-msg`: si el mensaje contiene trailers `Brief-*` exige `Brief-Cambio`, `Brief-Tareas`, `Brief-Nivel`, `Brief-Modelo` y `Brief-Aceptacion`; si contiene `Review-*` o el asunto es `chore: registra revisión` exige `Review-Veredicto`, `Review-Modelo`, `Review-Ronda` y `Review-Hallazgos` (y `Review-Causa` si el veredicto es `CAMBIOS NECESARIOS`). Los commits normales y los merge/revert/fixup/squash no se bloquean.
+- Los hooks son shims POSIX mínimos que ejecutan `node scripts/run-hook.mjs` (con fallback a la ruta de Node usada al instalar) y se omiten limpiamente en worktrees que no tienen `scripts/run-hook.mjs`.
+- `pre-commit`: ejecuta `scripts/check-secrets.mjs --staged` (solo lo preparado) y `scripts/docs-sync.mjs --check`.
+- `commit-msg`: solo lee trailers del último párrafo separado por línea en blanco (como Git). Si contiene trailers `Brief-*` exige `Brief-Cambio`, `Brief-Tareas`, `Brief-Nivel`, `Brief-Modelo` y `Brief-Aceptacion`; si contiene `Review-*` o el asunto es `chore: registra revisión` exige `Review-Veredicto`, `Review-Modelo`, `Review-Ronda` y `Review-Hallazgos` (y `Review-Causa` si el veredicto es `CAMBIOS NECESARIOS`). Los trailers fuera del último párrafo se rechazan; los commits normales y los merge/revert/fixup/squash no se bloquean.
 
 ## `scripts/worktree-deps.mjs`
 
@@ -126,7 +126,8 @@ Comparte con `/estado` el lector de las tablas `## Hallazgos` y `## Revisiones` 
 
 Escanea en busca de credenciales, rutas locales de usuario y términos prohibidos.
 
-- En un repositorio Git usa `git ls-files -z --cached --others --exclude-standard`: incluye ficheros versionados y nuevos no ignorados, y excluye `paralelo/`, `.review/` y lo que marque `.gitignore`. Fuera de Git (o con `OPENSPEC_CHECK_SECRETS_WALK=1`) recorre el árbol con las mismas exclusiones. El orden de hallazgos es estable.
+- En un repositorio Git usa `git ls-files -z --cached --others --exclude-standard` (o `git diff --cached --name-only -z --diff-filter=ACMR` con `--staged`): excluye `paralelo/`, la carpeta de revisión configurada (`reviewCopyDir`) y lo que marque `.gitignore`. Fuera de Git (o con `OPENSPEC_CHECK_SECRETS_WALK=1`) recorre el árbol con las mismas exclusiones, ignora symlinks y no falla con enlaces rotos. El orden de hallazgos es estable.
+- Escanea cualquier fichero de texto (detecta binarios por byte NUL en los primeros 8 KB), no solo una lista de extensiones: incluye código (`.ts`, `.cs`, `.py`, `.go`, `.sh`, etc.), `.env*` y asignaciones de entorno sin comillas (`API_SECRET=...`).
 - `data/forbidden.json` contiene únicamente ejemplos genéricos.
 - Los términos propios de tu organización se colocan fuera del repositorio en `~/.config/openspec-software-factory/forbidden.json` o en la ruta indicada por `OPENSPEC_FORBIDDEN_FILE`.
 
