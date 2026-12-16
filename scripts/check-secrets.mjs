@@ -4,6 +4,7 @@
 // Falla si encuentra una credencial o un término prohibido en los ficheros de texto.
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +49,30 @@ const forbidden = [...new Set([
   ...readTerms(LOCAL_TERMS_FILE),
 ])];
 
+function isCandidate(rel) {
+  if (SKIP_FILES.has(rel)) return false;
+  const segments = rel.split("/");
+  if (segments.some((segment) => SKIP_DIRS.has(segment))) return false;
+  return TEXT.test(segments[segments.length - 1]);
+}
+
+function gitTrackedAndUntrackedFiles() {
+  if (process.env.OPENSPEC_CHECK_SECRETS_WALK === "1") return null;
+  const result = spawnSync(
+    "git",
+    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  if (result.error || result.status !== 0) return null;
+  return (result.stdout ?? "")
+    .split("\0")
+    .filter(Boolean)
+    .map((rel) => rel.replace(/\\/g, "/"))
+    .filter(isCandidate)
+    .map((rel) => ({ full: path.join(ROOT, rel), rel }))
+    .filter(({ full }) => existsSync(full) && statSync(full).isFile());
+}
+
 function* walk(dir) {
   for (const entry of readdirSync(dir)) {
     if (SKIP_DIRS.has(entry)) continue;
@@ -58,8 +83,11 @@ function* walk(dir) {
   }
 }
 
+const files = gitTrackedAndUntrackedFiles() ?? [...walk(ROOT)];
+files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+
 const findings = [];
-for (const { full, rel } of walk(ROOT)) {
+for (const { full, rel } of files) {
   const lines = readFileSync(full, "utf8").split(/\r?\n/);
   lines.forEach((line, i) => {
     for (const [name, re] of CREDENTIALS) {

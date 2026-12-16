@@ -57,6 +57,29 @@ test("check-secrets ignora worktrees y copias de revisión", () => {
   }
 });
 
+test("check-secrets usa git ls-files y respeta .gitignore", () => {
+  const root = makeRepo();
+  try {
+    assert.equal(spawnSync("git", ["init", "-b", "main"], { cwd: root }).status, 0);
+    writeFileSync(path.join(root, ".gitignore"), "paralelo/\n", "utf8");
+    mkdirSync(path.join(root, "paralelo"), { recursive: true });
+    writeFileSync(
+      path.join(root, "paralelo", "ignorado.md"),
+      `texto con ${FORBIDDEN_TERM}\n`,
+      "utf8",
+    );
+    writeFileSync(path.join(root, "versionado.md"), "# limpio\n", "utf8");
+    assert.equal(spawnSync("git", ["add", ".gitignore", "versionado.md"], { cwd: root }).status, 0);
+
+    const result = run(root);
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Sin secretos ni datos privados/);
+  } finally {
+    remove(root);
+  }
+});
+
 test("check-secrets sigue detectando fuera de las exclusiones", () => {
   const root = makeRepo();
   try {
