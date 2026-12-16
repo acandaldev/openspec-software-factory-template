@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   ROOT,
   CONFIG_PATH,
@@ -26,6 +27,277 @@ import {
   externalPendingReason,
   formatArtifactFindings,
 } from "./docs-sync-state.mjs";
+
+export const DECISION_STATES = Object.freeze(
+  new Set([
+    "no-active-change",
+    "noop",
+    "ambiguous",
+    "blocked",
+    "lane-merged",
+    "remote-lane",
+    "ci-pending",
+    "artifacts-pending",
+    "artifacts-changes",
+    "task-missing",
+    "wrong-lane",
+    "task-blocked",
+    "review-pending",
+    "task-done",
+    "external-pending",
+    "lane-missing",
+    "task-ready",
+    "archivable",
+    "plan-blocked",
+    "block-complete",
+    "ready-to-merge",
+    "curation-pending",
+    "review-copy",
+    "detached",
+    "fix",
+    "other-branch",
+    "fix-ready",
+  ]),
+);
+
+export const DECISION_ACTIONS = Object.freeze(
+  new Set([
+    "noop",
+    "stop",
+    "ask",
+    "curate",
+    "cleanup-lane",
+    "wait-ci",
+    "review-artifacts",
+    "review",
+    "implement",
+    "open-lane",
+    "close-block",
+    "merge",
+    "curate-and-archive",
+    "verify-external",
+  ]),
+);
+
+export const DECISION_PROMPTS = Object.freeze(
+  new Set([null, "select-change", "confirm-open-pr", "confirm-merge"]),
+);
+
+export function validateDecision(decision) {
+  const errors = [];
+  if (!isPlainObject(decision)) return ["la decisión debe ser un objeto"];
+  if (!DECISION_STATES.has(decision.state)) {
+    errors.push(`state inválido: ${JSON.stringify(decision.state)}`);
+  }
+  if (!DECISION_ACTIONS.has(decision.action)) {
+    errors.push(`action inválida: ${JSON.stringify(decision.action)}`);
+  }
+  if (!DECISION_PROMPTS.has(decision.prompt ?? null)) {
+    errors.push(`prompt inválido: ${JSON.stringify(decision.prompt)}`);
+  }
+  if (decision.action === "implement" && (!Array.isArray(decision.tasks) || decision.tasks.length === 0)) {
+    errors.push("action implement exige tasks no vacío");
+  }
+  if (decision.action === "review" && !decision.reviewScope) {
+    errors.push("action review exige reviewScope");
+  }
+  return errors;
+}
+
+function parseCommitTrailers(message) {
+  const lines = String(message)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line) => !/^\s*#/.test(line));
+  let end = lines.length - 1;
+  while (end >= 0 && lines[end].trim() === "") end -= 1;
+  if (end < 0) return new Map();
+  let start = end;
+  while (start >= 0 && lines[start].trim() !== "") start -= 1;
+  const hasEarlierParagraph = lines.slice(0, start + 1).some((line) => line.trim() !== "");
+  if (!hasEarlierParagraph) return new Map();
+  const trailers = new Map();
+  for (const line of lines.slice(start + 1, end + 1)) {
+    const match = /^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$/.exec(line);
+    if (match) trailers.set(match[1], match[2].trim());
+  }
+  return trailers;
+}
+
+function isReviewCommit(commit) {
+  return /^chore:\s*registra revisión/i.test(commit.subject);
+}
+
+function readGitValue(cwd, args) {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.error || result.status !== 0) return null;
+  return (result.stdout ?? "").trim() || null;
+}
+
+function readFixCommits(cwd, mainBranch) {
+  const result = spawnSync(
+    "git",
+    ["log", "--no-merges", "--reverse", "--format=%H%x1f%s%x1f%b%x1e", `${mainBranch}..HEAD`],
+    { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (result.error || result.status !== 0) return [];
+  const commits = [];
+  for (const raw of (result.stdout ?? "").split("\x1e")) {
+    const record = raw.replace(/^\r?\n/, "").trimEnd();
+    if (!record) continue;
+    const [hash, subject = "", ...rest] = record.split("\x1f");
+    const body = rest.join("\x1f");
+    commits.push({
+      hash: hash.trim(),
+      subject: subject.trim(),
+      trailers: parseCommitTrailers(`${subject}\n\n${body}`),
+    });
+  }
+  return commits;
+}
+
+function buildFixDecision(state, base, { config, automation, cwd }) {
+  const branch = state.current?.branch ?? "";
+  const topic = branch.startsWith("fix/") ? branch.slice(4) : branch;
+  const context = state.contextStatus ?? {};
+  const fixResult = (patch) => ({
+    ...base,
+    scope: "fix",
+    change: null,
+    block: null,
+    command: "—",
+    ...patch,
+  });
+
+  if (context.workspace === "dirty") {
+    return fixResult({ state: "blocked", action: "stop", reason: "árbol sucio" });
+  }
+  if (context.workspace === "unknown") {
+    return fixResult({
+      state: "blocked",
+      action: "stop",
+      reason: "estado local desconocido; no se puede decidir la marcha rápida",
+    });
+  }
+  if (state.fixCi === "rojo") {
+    return fixResult({ state: "blocked", action: "stop", reason: "CI rojo" });
+  }
+
+  const mainBranch = config?.mainBranch ?? DOCS_CONFIG.mainBranch ?? MAIN_BRANCH ?? "main";
+  const commits = readFixCommits(cwd, mainBranch);
+  const headSha = readGitValue(cwd, ["rev-parse", "HEAD"]);
+  const mainSha = readGitValue(cwd, ["rev-parse", `refs/heads/${mainBranch}`]);
+  const mergedLane =
+    context.integration === "merged" &&
+    (commits.length > 0 || (headSha !== null && mainSha !== null && headSha !== mainSha));
+
+  if (mergedLane) {
+    return fixResult({
+      state: "lane-merged",
+      action: "cleanup-lane",
+      reason: `la rama ${branch} ya está integrada en ${mainBranch}; cierra el carril`,
+      command: `node scripts/worktree-deps.mjs close --fix ${topic}`,
+    });
+  }
+
+  if (commits.length === 0) {
+    return fixResult({
+      state: "fix-ready",
+      action: "implement",
+      tasks: ["fix"],
+      level: "NORMAL",
+      model: modelForLevel("implement", "NORMAL", config),
+      reason: `rama ${branch} limpia sin commits propios; lista para implementar`,
+      command: `/coordinar --fix ${topic}`,
+    });
+  }
+
+  const last = commits[commits.length - 1];
+  if (!isReviewCommit(last)) {
+    return fixResult({
+      state: "review-pending",
+      action: "review",
+      reviewScope: branch,
+      level: "NORMAL",
+      model: modelForLevel("review", "NORMAL", config),
+      reason: `falta revisión tras el último commit de código en ${branch}`,
+      command: `/revisar ${branch}`,
+    });
+  }
+
+  const verdict = last.trailers.get("Review-Veredicto") ?? "";
+  if (/CAMBIOS\s+NECESARIOS/i.test(verdict)) {
+    const changes = commits.filter(
+      (commit) =>
+        isReviewCommit(commit) &&
+        /CAMBIOS\s+NECESARIOS/i.test(commit.trailers.get("Review-Veredicto") ?? ""),
+    );
+    const parsedRound = Number(last.trailers.get("Review-Ronda"));
+    const round = Number.isFinite(parsedRound) && parsedRound > 0 ? parsedRound : changes.length;
+    const causes = changes
+      .map((commit) => (commit.trailers.get("Review-Causa") ?? "").trim().toLowerCase())
+      .filter(Boolean);
+    const repeatedCause =
+      causes.length >= 2 && causes[causes.length - 1] === causes[causes.length - 2];
+    if (round >= 3 || repeatedCause) {
+      return fixResult({
+        state: "blocked",
+        action: "stop",
+        reason: repeatedCause
+          ? `misma Review-Causa (${causes[causes.length - 1]}) en 2 rondas de ${branch}`
+          : `tope de 3 rondas en revisión de ${branch}`,
+      });
+    }
+    return fixResult({
+      state: "fix-ready",
+      action: "implement",
+      tasks: ["fix"],
+      level: "NORMAL",
+      model: modelForLevel("implement", "NORMAL", config),
+      reason: `revisión con CAMBIOS NECESARIOS en ronda ${round} para ${branch}; corrige y vuelve a revisar`,
+      command: `/coordinar --fix ${topic}`,
+    });
+  }
+
+  if (!/^APROBADO\b/i.test(verdict)) {
+    return fixResult({
+      state: "blocked",
+      action: "stop",
+      reason: `el último commit de revisión de ${branch} no declara un veredicto válido`,
+    });
+  }
+
+  const pr = context.pullRequest;
+  if (!pr || pr.state !== "open") {
+    return fixResult({
+      state: "block-complete",
+      action: "close-block",
+      prompt: automation.openPr === "ask" ? "confirm-open-pr" : null,
+      reason: `corrección ${branch} revisada (APROBADO) lista para push y PR`,
+    });
+  }
+
+  if (state.fixCi === "verde" || state.fixCi === "—") {
+    return fixResult({
+      state: "ready-to-merge",
+      action: "merge",
+      prompt: automation.merge === "ask" ? "confirm-merge" : null,
+      reason: `PR #${pr.number} de ${branch} lista para mergear`,
+    });
+  }
+  return fixResult({
+    state: "ci-pending",
+    action: "wait-ci",
+    reason:
+      state.fixCi === "en curso"
+        ? `CI en curso para la PR #${pr.number}`
+        : `CI pendiente o sin datos para la PR #${pr.number}`,
+  });
+}
 
 export function modelForLevel(role, level, config = null) {
   const models = config?.models ?? DOCS_CONFIG.models ?? DEFAULT_MODELS;
@@ -123,6 +395,8 @@ export function buildDecision(state, options = {}) {
   const config = options.config ?? null;
   const automation = config?.automation ?? DOCS_CONFIG.automation ?? DEFAULT_AUTOMATION;
   const taskId = options.taskId ?? null;
+  const fixMode = Boolean(options.fix);
+  const taskValue = taskId;
   const base = {
     scope: state.scope,
     change: null,
@@ -140,8 +414,16 @@ export function buildDecision(state, options = {}) {
     automation,
     artifacts: null,
     testLayers: [],
-    ...(taskId ? { task: taskId } : {}),
+    ...(taskValue ? { task: taskValue } : {}),
   };
+
+  if (fixMode) {
+    return buildFixDecision(state, base, {
+      config,
+      automation,
+      cwd: options.cwd ?? process.cwd(),
+    });
+  }
 
   if (state.rows.length === 0) {
     if (["review-copy", "detached", "fix", "other-branch"].includes(state.scope)) {

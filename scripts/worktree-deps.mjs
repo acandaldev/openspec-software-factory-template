@@ -4,6 +4,8 @@
 //   node scripts/worktree-deps.mjs unlink <ruta-worktree> [--root <raiz>]
 //   node scripts/worktree-deps.mjs open <cambio> <bloque> [--root <raiz>] [--dry-run] [--no-fetch] [--no-codegraph]
 //   node scripts/worktree-deps.mjs close <cambio> [bloque] [--root <raiz>] [--dry-run] [--no-fetch]
+//   node scripts/worktree-deps.mjs open --fix <tema> [--root <raiz>] [--dry-run] [--no-fetch] [--no-codegraph]
+//   node scripts/worktree-deps.mjs close --fix <tema> [--root <raiz>] [--dry-run] [--no-fetch]
 //
 // Lee `worktree.sharedDirs` y `docs.mainBranch` de `harness.config.json`.
 
@@ -19,7 +21,9 @@ const USAGE =
   "Uso:\n" +
   "  node scripts/worktree-deps.mjs <link|unlink> <ruta-worktree> [--root <ruta-raiz>] [--strict]\n" +
   "  node scripts/worktree-deps.mjs open <cambio> <bloque> [--root <ruta-raiz>] [--dry-run] [--no-fetch] [--no-codegraph]\n" +
-  "  node scripts/worktree-deps.mjs close <cambio> [bloque] [--root <ruta-raiz>] [--dry-run] [--no-fetch]";
+  "  node scripts/worktree-deps.mjs close <cambio> [bloque] [--root <ruta-raiz>] [--dry-run] [--no-fetch]\n" +
+  "  node scripts/worktree-deps.mjs open --fix <tema> [--root <ruta-raiz>] [--dry-run] [--no-fetch] [--no-codegraph]\n" +
+  "  node scripts/worktree-deps.mjs close --fix <tema> [--root <ruta-raiz>] [--dry-run] [--no-fetch]";
 
 function parseArgs(argv) {
   let root = path.resolve(HERE, "..");
@@ -27,6 +31,7 @@ function parseArgs(argv) {
   let dryRun = false;
   let noFetch = false;
   let noCodegraph = false;
+  let fix = false;
   const positional = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -42,6 +47,8 @@ function parseArgs(argv) {
       noFetch = true;
     } else if (arg === "--no-codegraph") {
       noCodegraph = true;
+    } else if (arg === "--fix") {
+      fix = true;
     } else if (arg.startsWith("--")) {
       throw new Error(`Opción no reconocida: ${arg}\n${USAGE}`);
     } else {
@@ -51,14 +58,22 @@ function parseArgs(argv) {
 
   const [action, arg1, arg2] = positional;
   if (action === "link" || action === "unlink") {
-    if (!arg1 || positional.length > 2) throw new Error(USAGE);
+    if (fix || !arg1 || positional.length > 2) throw new Error(USAGE);
     return { action, worktree: path.resolve(arg1), root, strict };
   }
   if (action === "open") {
+    if (fix) {
+      if (!arg1 || arg2 !== undefined || positional.length > 2) throw new Error(USAGE);
+      return { action, fix: true, topic: arg1, root, dryRun, noFetch, noCodegraph };
+    }
     if (!arg1 || !arg2 || positional.length > 3) throw new Error(USAGE);
     return { action, change: arg1, block: arg2, root, dryRun, noFetch, noCodegraph };
   }
   if (action === "close") {
+    if (fix) {
+      if (!arg1 || arg2 !== undefined || positional.length > 2) throw new Error(USAGE);
+      return { action, fix: true, topic: arg1, root, dryRun, noFetch, noCodegraph };
+    }
     if (!arg1 || positional.length > 3) throw new Error(USAGE);
     return { action, change: arg1, block: arg2 ?? null, root, dryRun, noFetch, noCodegraph };
   }
@@ -558,6 +573,13 @@ function validateLaneArgs(change, block) {
     throw new Error(`Número de bloque inválido: "${block}".`);
   }
   return Number(block);
+}
+
+function validateFixTopic(topic) {
+  if (!/^[a-z0-9][a-z0-9-]*$/i.test(String(topic ?? ""))) {
+    throw new Error(`Tema de corrección inválido: "${topic}".`);
+  }
+  return topic;
 }
 
 function hasOriginRemote(root) {
@@ -1153,6 +1175,273 @@ function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) 
   console.log(`CLOSE ${branchName}`);
 }
 
+// --- Marcha rápida (`--fix <tema>`) -----------------------------------------
+// No exige artefactos OpenSpec: solo un árbol principal limpio, la rama
+// `fix/<tema>` y el worktree `paralelo/fix-<tema>`.
+
+function openFixLane({ root, topic, dryRun, noFetch, noCodegraph }) {
+  const fixTopic = validateFixTopic(topic);
+  assertMainRepositoryRoot(root);
+  const { sharedDirs, mainBranch } = loadHarnessConfig(root);
+
+  if (!refExists(root, `refs/heads/${mainBranch}`)) {
+    throw new Error(`La rama principal configurada ("${mainBranch}") no existe en el repositorio.`);
+  }
+
+  const rootStatus = gitMust(root, ["status", "--porcelain"], "estado de la raíz");
+  if (rootStatus.length > 0) {
+    throw new Error("El árbol principal tiene cambios sin commitear.");
+  }
+
+  const hasOrigin = hasOriginRemote(root);
+  if (hasOrigin && !noFetch) {
+    gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
+  }
+
+  if (hasOrigin && refExists(root, `refs/remotes/origin/${mainBranch}`)) {
+    const counts = gitMust(
+      root,
+      ["rev-list", "--left-right", "--count", `origin/${mainBranch}...${mainBranch}`],
+      "comparar con origin",
+    );
+    const [behind, ahead] = counts.split(/\s+/).map(Number);
+    if (ahead !== 0) {
+      throw new Error(
+        `${mainBranch} no está en 0 0 respecto a origin/${mainBranch} (${behind} detrás, ${ahead} delante).`,
+      );
+    }
+    if (behind !== 0) {
+      const currentBranch = git(root, ["symbolic-ref", "--short", "HEAD"]);
+      if (currentBranch.status !== 0 || currentBranch.stdout.trim() !== mainBranch) {
+        throw new Error(
+          `${mainBranch} está ${behind} commits detrás de origin/${mainBranch}; cambia a ${mainBranch} o sincronízala.`,
+        );
+      }
+      if (dryRun) {
+        console.log(`DRY-RUN pull ${mainBranch} (ff-only)`);
+      } else {
+        gitMust(
+          root,
+          ["pull", "--ff-only", "origin", mainBranch],
+          `git pull --ff-only origin ${mainBranch}`,
+        );
+        console.log(`PULL ${mainBranch} (ff-only)`);
+      }
+    }
+  }
+
+  const branchName = `fix/${fixTopic}`;
+  const wtPath = path.resolve(root, "paralelo", `fix-${fixTopic}`);
+  const branches = listBranches(root);
+  const { paths: wtPaths } = listWorktrees(root);
+  if (
+    branches.includes(branchName) ||
+    wtPaths.some((p) => samePath(p, wtPath)) ||
+    fs.existsSync(wtPath)
+  ) {
+    throw new Error(
+      `El carril ${branchName} o ${wtPath} ya existe; usa /coordinar --fix ${fixTopic}.`,
+    );
+  }
+
+  if (hasOrigin) {
+    const remoteHead = git(root, ["ls-remote", "--heads", "origin", branchName]);
+    if (remoteHead.status === 0 && remoteHead.stdout.trim()) {
+      throw new Error(
+        `La rama ${branchName} ya existe en origin; revisa su PR o bórrala antes de abrir el carril.`,
+      );
+    }
+  }
+
+  if (dryRun) {
+    console.log(`DRY-RUN open ${branchName} -> ${wtPath} (base ${mainBranch})`);
+    return;
+  }
+
+  gitMust(root, ["worktree", "add", wtPath, "-b", branchName, mainBranch], "git worktree add");
+
+  try {
+    linkSharedDirs(root, wtPath, sharedDirs, { strict: true });
+
+    if (!noCodegraph && hasCommand("codegraph")) {
+      const cg = spawnSync("codegraph", ["init", ".", "--yes"], {
+        cwd: wtPath,
+        encoding: "utf8",
+        shell: process.platform === "win32",
+      });
+      if (cg.status !== 0) {
+        throw new Error(`codegraph init falló: ${(cg.stderr || cg.stdout || "").trim()}`);
+      }
+      console.log("INDEX .codegraph");
+    }
+
+    const wtDirty = gitMust(wtPath, ["status", "--porcelain"], "estado del worktree");
+    if (wtDirty.length > 0) {
+      throw new Error(`El worktree recién creado no está limpio:\n${wtDirty}`);
+    }
+  } catch (err) {
+    try {
+      unlinkSharedDirs(root, wtPath, sharedDirs);
+    } catch {
+      // Continúa el rollback aunque falle unlink parcial.
+    }
+    rollbackLaneWorktree({
+      wtPath,
+      root,
+      remove: () => git(root, ["worktree", "remove", "--force", wtPath]),
+    });
+    git(root, ["worktree", "prune"]);
+    git(root, ["branch", "-D", branchName]);
+    try {
+      if (fs.existsSync(wtPath) && findRemainingSymlinks(wtPath).length === 0) {
+        fs.rmSync(wtPath, { recursive: true, force: true });
+      }
+    } catch {
+      // Si el SO retiene el directorio, la rama y el registro ya se revirtieron.
+    }
+    throw new Error(
+      `Apertura abortada (rollback completado): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  console.log(`OPEN ${branchName} -> ${wtPath}`);
+}
+
+function closeFixLane({ root, topic, dryRun, noFetch }) {
+  const fixTopic = validateFixTopic(topic);
+  assertMainRepositoryRoot(root);
+  const { sharedDirs, mainBranch } = loadHarnessConfig(root);
+
+  if (!refExists(root, `refs/heads/${mainBranch}`)) {
+    throw new Error(`La rama principal configurada ("${mainBranch}") no existe en el repositorio.`);
+  }
+
+  const branchName = `fix/${fixTopic}`;
+  const branches = listBranches(root);
+  const branchExists = branches.includes(branchName);
+  const { byBranch, paths: wtPaths } = listWorktrees(root);
+  const expectedWtPath = path.resolve(root, "paralelo", `fix-${fixTopic}`);
+  const registeredWtPath =
+    byBranch.get(branchName) ?? wtPaths.find((p) => samePath(p, expectedWtPath)) ?? null;
+  const wtPath = registeredWtPath ?? expectedWtPath;
+  const wtExistsOnDisk = fs.existsSync(wtPath);
+
+  if (!branchExists && !registeredWtPath && !wtExistsOnDisk) {
+    throw new Error(`No existe carril ni worktree abierto para fix/${fixTopic}.`);
+  }
+  if (wtExistsOnDisk && isInsidePath(process.cwd(), wtPath)) {
+    throw new Error(
+      `La sesión está dentro del worktree (${wtPath}); mueve la sesión a la raíz (${root}) antes de cerrarlo.`,
+    );
+  }
+
+  const hasOrigin = hasOriginRemote(root);
+  if (hasOrigin && !noFetch) {
+    gitMust(root, ["fetch", "origin", mainBranch], `git fetch origin ${mainBranch}`);
+  }
+
+  const integrationRefs = [];
+  if (refExists(root, `refs/heads/${mainBranch}`)) integrationRefs.push(mainBranch);
+  if (refExists(root, `refs/remotes/origin/${mainBranch}`)) integrationRefs.push(`origin/${mainBranch}`);
+  const integrationLabel = integrationRefs.join(" ni ") || mainBranch;
+
+  if (branchExists) {
+    const integrated = integrationRefs.some(
+      (ref) => git(root, ["merge-base", "--is-ancestor", branchName, ref]).status === 0,
+    );
+    if (!integrated) {
+      throw new Error(
+        `La rama ${branchName} no está integrada en ${integrationLabel} (está sin mergear o se usó squash, prohibido por el contrato).`,
+      );
+    }
+  }
+
+  if (registeredWtPath && fs.existsSync(registeredWtPath)) {
+    const wtDirty = gitMust(registeredWtPath, ["status", "--porcelain"], "estado del worktree");
+    if (wtDirty.length > 0) {
+      throw new Error(`El worktree ${registeredWtPath} tiene cambios sin commitear.`);
+    }
+    const wtIntegrated = integrationRefs.some(
+      (ref) => git(registeredWtPath, ["merge-base", "--is-ancestor", "HEAD", ref]).status === 0,
+    );
+    if (!wtIntegrated) {
+      throw new Error(
+        `El worktree ${registeredWtPath} contiene commits que no están en ${integrationLabel}.`,
+      );
+    }
+  }
+
+  if (hasOrigin && !noFetch && hasCommand("gh")) {
+    const prRes = spawnSync(
+      "gh",
+      ["pr", "list", "--head", branchName, "--state", "open", "--json", "number"],
+      { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (prRes.status === 0) {
+      try {
+        const prs = JSON.parse(prRes.stdout);
+        if (Array.isArray(prs) && prs.length > 0) {
+          throw new Error(`Queda la PR #${prs[0].number} abierta para ${branchName}.`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Queda la PR")) throw err;
+      }
+    }
+  }
+
+  if (dryRun) {
+    console.log(`DRY-RUN close ${branchName} (${wtPath})`);
+    return;
+  }
+
+  if (wtExistsOnDisk) {
+    unlinkSharedDirs(root, wtPath, sharedDirs);
+    const remainingLinks = findRemainingSymlinks(wtPath);
+    if (remainingLinks.length > 0) {
+      throw new Error(
+        `ABORT: quedan enlaces simbólicos/junctions activos en el worktree (${remainingLinks.join(", ")}); se cancela el borrado para proteger el árbol principal.`,
+      );
+    }
+
+    if (registeredWtPath) {
+      removeLanePathWithRetry({
+        wtPath,
+        root,
+        remove: () =>
+          gitMust(root, ["worktree", "remove", registeredWtPath], "git worktree remove"),
+      });
+    } else {
+      const remainingFiles = findRemainingFiles(wtPath);
+      if (remainingFiles.length > 0) {
+        throw new Error(
+          `El directorio huérfano ${wtPath} contiene ficheros sin registrar (${remainingFiles.slice(0, 5).join(", ")}); revísalo manualmente.`,
+        );
+      }
+      removeLanePathWithRetry({
+        wtPath,
+        root,
+        remove: () => fs.rmSync(wtPath, { recursive: true, force: true }),
+      });
+    }
+  }
+
+  git(root, ["worktree", "prune"]);
+
+  if (hasOrigin && !noFetch && refExists(root, `refs/remotes/origin/${mainBranch}`)) {
+    const currentBranch = git(root, ["symbolic-ref", "--short", "HEAD"]);
+    const rootClean = gitMust(root, ["status", "--porcelain"], "estado raíz").length === 0;
+    if (currentBranch.status === 0 && currentBranch.stdout.trim() === mainBranch && rootClean) {
+      gitMust(root, ["pull", "--ff-only", "origin", mainBranch], `git pull --ff-only origin ${mainBranch}`);
+    }
+  }
+
+  if (branchExists) {
+    gitMust(root, ["branch", "-D", branchName], `git branch -D ${branchName}`);
+  }
+
+  console.log(`CLOSE ${branchName}`);
+}
+
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -1207,7 +1496,10 @@ function main(argv) {
       const { sharedDirs } = loadHarnessConfig(parsed.root);
       unlinkSharedDirs(parsed.root, parsed.worktree, sharedDirs);
     } else if (parsed.action === "open") {
-      openLane(parsed);
+      if (parsed.fix) openFixLane(parsed);
+      else openLane(parsed);
+    } else if (parsed.fix) {
+      closeFixLane(parsed);
     } else if (parsed.block === null) {
       closeAllChangeLanes(parsed);
     } else {

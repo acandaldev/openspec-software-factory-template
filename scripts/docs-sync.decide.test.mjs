@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readArtifactGate } from "./artifact-review.mjs";
+import { DECISION_ACTIONS, DECISION_PROMPTS, DECISION_STATES, validateDecision } from "./docs-sync-decision.mjs";
 import { HERE, SCRIPT, READER, CHANGE, LONG_RESULT, TASKS_MD, CANONICAL_HISTORY, DUPLICATED_HISTORY, makeProject, runSync, PLAN_TASKS, runPlan, normalizeEstado, ESTADO_MEMORY, makeEstadoProject, makeEstadoProjectSoloCura, makeEstadoProjectNuevo, makeEstadoProjectRevisado, makeEstadoProjectVacio, makeEstadoProjectBloque2, makeCommandLogProject, runRegistra, makeEstadoProjectCompleto, makeParallelLanesProject, makeFakeGh, makeFixGh, makeFixDocsRunner, makeFixWorktree, EXTERNAL_PLAN_TASKS, makeEstadoProjectExterna, makeEstadoProjectExternaMerged, makeEstadoProjectSoloExterna, makeCanonicalProject, normalizeRealPath, makeCanonicalProjectRemote, FINDINGS_HEADER, REVIEWS_HEADER, APPROVED_REVIEW, CHANGES_REVIEW, DELTA_APPROVED_REVIEW, DELTA_CHANGES_REVIEW, tasksForGate, tasksWithFindings, VALID_AHORA_FINDINGS, VALID_NON_BLOCKING_FINDINGS, ILLEGIBLE_FINDINGS, AHORA_FINDINGS, GATE_FINDINGS_HEADER, GATE_REVIEWS_HEADER, GATE_APPROVED, GATE_CHANGES, GATE_AHORA, GATE_PENDING, gateTasks, makeArtifactGateProject, runGateDocs, gateDelta, gateCompleteTasks, gateMalformedComplete, trailingSiguiente, readGateCommandLog } from "./docs-sync.test-helpers.mjs";
 
 test("--decide devuelve acción, lote por nivel, modelo, revisión del primer lote y prompt sin ensuciar el árbol", async () => {
@@ -844,4 +845,215 @@ test("--decide --task acota la decisión a una tarea suelta", async () => {
   );
   assert.equal(wrongMode.status, 2);
   assert.match(wrongMode.stderr, /--task solo es válido junto con --decide/);
+});
+
+// ------------------------------------------------------------ Marcha rápida
+
+test("--decide --fix exige rama fix/<tema> y decide estados, revisión y PR", async () => {
+  const root = await makeEstadoProjectNuevo();
+  const config = {
+    models: {
+      implementHard: "prov/impl-hard",
+      implementNormal: "prov/impl-normal",
+      implementFast: "prov/impl-fast",
+      reviewHard: "prov/rev-hard",
+      reviewNormal: "prov/rev-normal",
+      reviewFast: "prov/rev-fast",
+    },
+    automation: {
+      openPr: "ask",
+      merge: "ask",
+      pauseAfterHard: true,
+      ambiguity: "fail",
+      domainCollision: "stop",
+    },
+  };
+  await writeFile(path.join(root, "harness.config.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  const runGit = (args, cwd = root) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  const commit = (cwd, message) => runGit(["commit", "--allow-empty", "-m", message], cwd);
+  runGit(["add", "."]);
+  commit(root, "chore: configura modelos");
+
+  const decideFix = (cwd, ghBin = null, extra = []) => {
+    const env = ghBin ? { ...process.env, OPENSPEC_GH_BIN: ghBin } : process.env;
+    return spawnSync(
+      process.execPath,
+      [path.join(root, "scripts", "docs-sync.mjs"), "--decide", "--fix", ...extra],
+      { cwd, encoding: "utf8", env },
+    );
+  };
+
+  // Fuera de una rama fix/<tema> falla con código 2.
+  const outside = decideFix(root, await makeFixGh({ prs: [] }));
+  assert.equal(outside.status, 2);
+  assert.match(outside.stderr, /fix\/<tema>/);
+
+  const fixDir = path.join(root, "paralelo", "fix-login");
+  runGit(["worktree", "add", "-b", "fix/login", fixDir]);
+  const noPrGh = await makeFixGh({ prs: [] });
+
+  // Sin commits propios: fix-ready con implementNormal.
+  const fresh = decideFix(fixDir, noPrGh);
+  assert.equal(fresh.status, 0, fresh.stderr);
+  const dFresh = JSON.parse(fresh.stdout);
+  assert.equal(dFresh.state, "fix-ready");
+  assert.equal(dFresh.action, "implement");
+  assert.deepEqual(dFresh.tasks, ["fix"]);
+  assert.equal(dFresh.level, "NORMAL");
+  assert.equal(dFresh.model, "prov/impl-normal");
+  assert.equal(dFresh.command, "/coordinar --fix login");
+  assert.deepEqual(validateDecision(dFresh), []);
+
+  // Árbol sucio: blocked/stop.
+  await writeFile(path.join(fixDir, "sucio.txt"), "x\n", "utf8");
+  const dirty = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(dirty.state, "blocked");
+  assert.equal(dirty.action, "stop");
+  await rm(path.join(fixDir, "sucio.txt"));
+
+  // Commit de código sin revisión: review-pending con reviewNormal.
+  await writeFile(path.join(fixDir, "login.txt"), "ok\n", "utf8");
+  runGit(["add", "."], fixDir);
+  commit(fixDir, "fix: valida login");
+  const pendingReview = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(pendingReview.state, "review-pending");
+  assert.equal(pendingReview.action, "review");
+  assert.equal(pendingReview.reviewScope, "fix/login");
+  assert.equal(pendingReview.level, "NORMAL");
+  assert.equal(pendingReview.model, "prov/rev-normal");
+  assert.deepEqual(validateDecision(pendingReview), []);
+
+  // Revisión con CAMBIOS NECESARIOS en ronda 1: vuelve a implement.
+  const reviewCommit = (verdict, round, cause = null) => {
+    const trailers = [
+      "Review-Veredicto: " + verdict,
+      "Review-Modelo: prov/rev-normal",
+      "Review-Ronda: " + round,
+      "Review-Hallazgos: 1",
+      ...(cause ? [`Review-Causa: ${cause}`] : []),
+    ].join("\n");
+    commit(fixDir, `chore: registra revisión\n\n${trailers}`);
+  };
+  reviewCommit("CAMBIOS NECESARIOS · causa: test", 1, "test");
+  const changes1 = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(changes1.state, "fix-ready");
+  assert.equal(changes1.action, "implement");
+  assert.equal(changes1.model, "prov/impl-normal");
+  assert.deepEqual(validateDecision(changes1), []);
+
+  // Dos rondas seguidas con la misma Review-Causa: blocked/stop.
+  reviewCommit("CAMBIOS NECESARIOS · causa: test", 2, "test");
+  const repeated = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(repeated.state, "blocked");
+  assert.equal(repeated.action, "stop");
+  assert.match(repeated.reason, /misma Review-Causa \(test\)/);
+
+  // Nueva revisión en ronda 3: tope de 3 rondas -> blocked/stop.
+  await writeFile(path.join(fixDir, "login.txt"), "ok2\n", "utf8");
+  runGit(["add", "."], fixDir);
+  commit(fixDir, "fix: segunda corrección");
+  reviewCommit("CAMBIOS NECESARIOS · causa: regla", 3, "regla");
+  const capped = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(capped.state, "blocked");
+  assert.equal(capped.action, "stop");
+  assert.match(capped.reason, /tope de 3 rondas/);
+
+  // Corrección tras tope y revisión APROBADA sin PR: block-complete/close-block.
+  await writeFile(path.join(fixDir, "login.txt"), "ok3\n", "utf8");
+  runGit(["add", "."], fixDir);
+  commit(fixDir, "fix: tercera corrección");
+  reviewCommit("APROBADO · 0 C · 0 W · 0 S", 1);
+  const noPr = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(noPr.state, "block-complete");
+  assert.equal(noPr.action, "close-block");
+  assert.equal(noPr.prompt, "confirm-open-pr");
+  assert.deepEqual(validateDecision(noPr), []);
+
+  const tip = runGit(["rev-parse", "HEAD"], fixDir);
+  const openPr = {
+    number: 12,
+    state: "OPEN",
+    headRefName: "fix/login",
+    headRefOid: tip,
+    baseRefName: "main",
+    mergedAt: null,
+    mergeCommit: null,
+  };
+  const prGh = (rollup) => makeFixGh({ prs: [openPr], rollup });
+
+  // PR abierta con CI en curso: ci-pending/wait-ci.
+  const pendingCi = JSON.parse(
+    decideFix(fixDir, await prGh([{ status: "IN_PROGRESS", conclusion: null }])).stdout,
+  );
+  assert.equal(pendingCi.state, "ci-pending");
+  assert.equal(pendingCi.action, "wait-ci");
+  assert.deepEqual(validateDecision(pendingCi), []);
+
+  // PR abierta con CI rojo: blocked/stop.
+  const redCi = JSON.parse(decideFix(fixDir, await prGh([{ conclusion: "FAILURE" }])).stdout);
+  assert.equal(redCi.state, "blocked");
+  assert.equal(redCi.action, "stop");
+  assert.equal(redCi.reason, "CI rojo");
+
+  // PR abierta con CI verde: ready-to-merge/merge con prompt confirm-merge.
+  const greenCi = JSON.parse(decideFix(fixDir, await prGh([{ conclusion: "SUCCESS" }])).stdout);
+  assert.equal(greenCi.state, "ready-to-merge");
+  assert.equal(greenCi.action, "merge");
+  assert.equal(greenCi.prompt, "confirm-merge");
+  assert.deepEqual(validateDecision(greenCi), []);
+
+  // Sin checks también es CI verde/no checks -> ready-to-merge.
+  const noChecks = JSON.parse(decideFix(fixDir, await prGh([])).stdout);
+  assert.equal(noChecks.state, "ready-to-merge");
+  assert.equal(noChecks.action, "merge");
+
+  // Rama integrada en main: lane-merged/cleanup-lane con close --fix.
+  runGit(["merge", "--no-ff", "fix/login", "-m", "merge: fix"], root);
+  const merged = JSON.parse(decideFix(fixDir, noPrGh).stdout);
+  assert.equal(merged.state, "lane-merged", JSON.stringify(merged));
+  assert.equal(merged.action, "cleanup-lane");
+  assert.equal(merged.command, "node scripts/worktree-deps.mjs close --fix login");
+  assert.deepEqual(validateDecision(merged), []);
+
+  // --task y --fix no se combinan.
+  const combined = decideFix(fixDir, noPrGh, ["--task", "1.1"]);
+  assert.equal(combined.status, 2);
+  assert.match(combined.stderr, /no se pueden combinar/);
+});
+
+test("validateDecision falla cerrado y los enums son conjuntos cerrados", () => {
+  assert.equal(Object.isFrozen(DECISION_STATES), true);
+  assert.equal(Object.isFrozen(DECISION_ACTIONS), true);
+  assert.equal(Object.isFrozen(DECISION_PROMPTS), true);
+  assert.ok(DECISION_STATES.has("fix-ready"));
+  assert.ok(DECISION_ACTIONS.has("implement"));
+  assert.ok(DECISION_PROMPTS.has(null));
+
+  const valid = {
+    state: "noop",
+    action: "noop",
+    prompt: null,
+    tasks: [],
+    reviewScope: null,
+  };
+  assert.deepEqual(validateDecision(valid), []);
+  assert.ok(validateDecision({ ...valid, state: "inventado" }).some((e) => e.includes("state inválido")));
+  assert.ok(validateDecision({ ...valid, action: "inventada" }).some((e) => e.includes("action inválida")));
+  assert.ok(validateDecision({ ...valid, prompt: "inventado" }).some((e) => e.includes("prompt inválido")));
+  assert.ok(
+    validateDecision({ ...valid, action: "implement", tasks: [] }).some((e) => e.includes("tasks no vacío")),
+  );
+  assert.ok(
+    validateDecision({ ...valid, action: "review", reviewScope: null }).some((e) =>
+      e.includes("reviewScope"),
+    ),
+  );
 });

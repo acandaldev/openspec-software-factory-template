@@ -359,6 +359,10 @@ const {
 } = await import("./docs-sync-log.mjs");
 
 const {
+  DECISION_STATES,
+  DECISION_ACTIONS,
+  DECISION_PROMPTS,
+  validateDecision,
   modelForLevel,
   selectBatch,
   formatScopeRange,
@@ -380,6 +384,7 @@ const COMMAND_CLI_FLAGS = new Set([
   "--all",
   "--lane",
   "--task",
+  "--fix",
   "--json",
   "--historial",
 ]);
@@ -436,6 +441,11 @@ if (CONFIG_ERROR) {
 
 if (process.argv.includes("--task") && !process.argv.includes("--decide")) {
   console.error("--task solo es válido junto con --decide");
+  process.exit(2);
+}
+
+if (process.argv.includes("--fix") && !process.argv.includes("--decide")) {
+  console.error("--fix solo es válido junto con --decide");
   process.exit(2);
 }
 
@@ -571,11 +581,22 @@ if (decideFlag !== -1) {
     console.error(`--task: id de tarea inválido "${taskId}"`);
     process.exit(2);
   }
+  const fixMode = process.argv.includes("--fix");
+  if (fixMode && taskId !== undefined) {
+    console.error("--task y --fix no se pueden combinar");
+    process.exit(2);
+  }
   const scopeOptions = {
     ...parseScopeOptions(process.argv),
     fetchState: fetchOriginIfRequested(fetchFlag),
   };
   const state = await buildEstado(false, scopeOptions);
+  if (fixMode) {
+    if (state.scope !== "fix" || state.current?.kind !== "fix") {
+      console.error("--fix requiere estar en una rama fix/<tema>");
+      process.exit(2);
+    }
+  }
   if (taskId !== undefined) {
     if (state.rows.length === 0) {
       console.error("--task requiere un cambio activo");
@@ -591,7 +612,19 @@ if (decideFlag !== -1) {
       process.exit(2);
     }
   }
-  const decision = buildDecision(state, taskId !== undefined ? { taskId } : {});
+  const decision = buildDecision(
+    state,
+    fixMode
+      ? { fix: true, cwd: process.cwd() }
+      : taskId !== undefined
+        ? { taskId }
+        : {},
+  );
+  const problems = validateDecision(decision);
+  if (problems.length > 0) {
+    console.error(`--decide produjo una decisión inválida: ${problems.join("; ")}`);
+    process.exit(2);
+  }
   process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`, () => process.exit(0));
 }
 

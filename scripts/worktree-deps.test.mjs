@@ -1686,3 +1686,107 @@ test("el rollback de open detiene el daemon del carril antes de retirar el workt
   assert.match(log, new RegExp(`stop .*${pid}.*lane=present`));
   assert.doesNotMatch(log, /other /);
 });
+
+test("open --fix valida el tema, exige árbol limpio y crea rama fix/<tema> y worktree", async (t) => {
+  const { root } = await setupLaneFixture(t);
+  const wt = path.join(root, "paralelo", "fix-login");
+
+  const invalid = runScript(["open", "--fix", "mal_tema", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Tema de corrección inválido/);
+
+  const dry = runScript(["open", "--fix", "login", "--root", root, "--dry-run", "--no-fetch", "--no-codegraph"]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /DRY-RUN open fix\/login/);
+  assert.equal(fs.existsSync(wt), false);
+
+  const opened = runScript(["open", "--fix", "login", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.equal(opened.status, 0, opened.stderr);
+  assert.match(opened.stdout, /OPEN fix\/login/);
+  assert.equal(fs.existsSync(wt), true);
+  assert.equal(git(root, ["branch", "--format=%(refname:short)", "--list", "fix/login"]).stdout.trim(), "fix/login");
+
+  const again = runScript(["open", "--fix", "login", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.notEqual(again.status, 0);
+  assert.match(again.stderr, /ya existe/);
+
+  await writeFile(path.join(root, "sucio.txt"), "sin commit\n", "utf8");
+  const dirty = runScript(["open", "--fix", "otro", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.notEqual(dirty.status, 0);
+  assert.match(dirty.stderr, /cambios sin commitear/);
+});
+
+test("close --fix rechaza una rama sin mergear y la retira tras integrarla", async (t) => {
+  const { root } = await setupLaneFixture(t);
+  const wt = path.join(root, "paralelo", "fix-login");
+  assert.equal(
+    runScript(["open", "--fix", "login", "--root", root, "--no-fetch", "--no-codegraph"]).status,
+    0,
+  );
+
+  await writeFile(path.join(wt, "fix.txt"), "arreglo\n", "utf8");
+  assert.equal(git(wt, ["add", "fix.txt"]).status, 0);
+  assert.equal(commit(wt, "fix: arreglo").status, 0);
+
+  const unmerged = runScript(["close", "--fix", "login", "--root", root, "--no-fetch"]);
+  assert.notEqual(unmerged.status, 0);
+  assert.match(unmerged.stderr, /no está integrada en main/);
+  assert.equal(fs.existsSync(wt), true);
+
+  assert.equal(git(root, ["merge", "--no-ff", "fix/login", "-m", "merge: fix"]).status, 0);
+  const closed = runScript(["close", "--fix", "login", "--root", root, "--no-fetch"]);
+  assert.equal(closed.status, 0, closed.stderr);
+  assert.match(closed.stdout, /CLOSE fix\/login/);
+  assert.equal(fs.existsSync(wt), false);
+  assert.equal(git(root, ["branch", "--list", "fix/login"]).stdout.trim(), "");
+});
+
+test("open --fix enlaza sharedDirs en estricto y close --fix los desenlaza sin tocar el origen", async (t) => {
+  const { root } = await setupLaneFixture(t, {
+    sharedDirs: [{ dir: "app/node_modules", lockfile: "app/package-lock.json" }],
+  });
+  await writeFile(path.join(root, ".gitignore"), "paralelo/\napp/node_modules/\n", "utf8");
+  await mkdir(path.join(root, "app", "node_modules", "pkg"), { recursive: true });
+  await writeFile(path.join(root, "app", "package-lock.json"), '{"lock":1}\n', "utf8");
+  await writeFile(path.join(root, "app", "node_modules", "pkg", "index.js"), "export default 42;\n", "utf8");
+  assert.equal(git(root, ["add", "."]).status, 0);
+  assert.equal(commit(root, "chore: dependencias").status, 0);
+
+  const opened = runScript(["open", "--fix", "login", "--root", root, "--no-fetch", "--no-codegraph"]);
+  assert.equal(opened.status, 0, opened.stderr);
+  const wt = path.join(root, "paralelo", "fix-login");
+  const link = path.join(wt, "app", "node_modules");
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+
+  await writeFile(path.join(wt, "fix.txt"), "arreglo\n", "utf8");
+  assert.equal(git(wt, ["add", "fix.txt"]).status, 0);
+  assert.equal(commit(wt, "fix: arreglo").status, 0);
+  assert.equal(git(root, ["merge", "--no-ff", "fix/login", "-m", "merge: fix"]).status, 0);
+
+  const closed = runScript(["close", "--fix", "login", "--root", root, "--no-fetch"]);
+  assert.equal(closed.status, 0, closed.stderr);
+  assert.equal(fs.existsSync(wt), false);
+  assert.equal(fs.existsSync(path.join(root, "app", "node_modules", "pkg", "index.js")), true);
+});
+
+test("open --fix sincroniza main con ff-only cuando está detrás de origin", async (t) => {
+  const { root } = await setupLaneFixture(t);
+  const baseDir = path.dirname(root);
+  const bare = path.join(baseDir, "origin-fix.git");
+  const peer = path.join(baseDir, "peer-fix");
+  assert.equal(git(baseDir, ["init", "--bare", "-b", "main", bare]).status, 0);
+  assert.equal(git(root, ["remote", "add", "origin", bare]).status, 0);
+  assert.equal(git(root, ["push", "-u", "origin", "main"]).status, 0);
+  assert.equal(git(baseDir, ["clone", bare, peer]).status, 0);
+  await writeFile(path.join(peer, "remoto.txt"), "ok\n", "utf8");
+  assert.equal(git(peer, ["add", "remoto.txt"]).status, 0);
+  assert.equal(commit(peer, "remoto").status, 0);
+  assert.equal(git(peer, ["push", "origin", "HEAD:main"]).status, 0);
+
+  const opened = runScript(["open", "--fix", "login", "--root", root, "--no-codegraph"]);
+  assert.equal(opened.status, 0, opened.stderr);
+  assert.match(opened.stdout, /PULL main \(ff-only\)/);
+  assert.match(opened.stdout, /OPEN fix\/login/);
+  const wt = path.join(root, "paralelo", "fix-login");
+  assert.equal(fs.existsSync(path.join(wt, "remoto.txt")), true);
+});

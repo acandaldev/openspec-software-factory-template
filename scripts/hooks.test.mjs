@@ -86,6 +86,80 @@ test("run-hook commit-msg lee el fichero y devuelve código 1 si falta un traile
   }
 });
 
+test("check-range valida trailers en feat/fix y exige Brief-* fuera de openspec/", async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "osf-hook-range-"));
+  try {
+    const git = (cwd, args, input) => {
+      const res = spawnSync(
+        "git",
+        ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+        { cwd, encoding: "utf8", input },
+      );
+      assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+    const commit = (cwd, message, { empty = false } = {}) =>
+      git(cwd, ["commit", ...(empty ? ["--allow-empty"] : []), "-F", "-"], message);
+    const check = (cwd, range, branch) =>
+      spawnSync(process.execPath, [RUN_HOOK, "check-range", range, "--branch", branch], {
+        cwd,
+        encoding: "utf8",
+      });
+
+    const makeRepo = async (name) => {
+      const root = path.join(base, name);
+      await mkdir(path.join(root, "src"), { recursive: true });
+      await writeFile(path.join(root, "README.md"), "# Base\n", "utf8");
+      git(root, ["init", "-b", "main"]);
+      git(root, ["add", "."]);
+      commit(root, "chore: base\n");
+      return root;
+    };
+
+    // Rama feat con commit de código sin Brief-*: falla.
+    const badRoot = await makeRepo("bad");
+    git(badRoot, ["switch", "-c", "feat/x-1"]);
+    await writeFile(path.join(badRoot, "src", "app.js"), "export const a = 1;\n", "utf8");
+    git(badRoot, ["add", "."]);
+    commit(badRoot, "feat: cambia sin trazabilidad\n");
+    const bad = check(badRoot, "main..HEAD", "feat/x-1");
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /Brief-\* completo/);
+
+    // Con Brief-* completo + chore: registra revisión válido: pasa.
+    const goodRoot = await makeRepo("good");
+    git(goodRoot, ["switch", "-c", "feat/x-2"]);
+    await writeFile(path.join(goodRoot, "src", "app.js"), "export const b = 2;\n", "utf8");
+    git(goodRoot, ["add", "."]);
+    commit(goodRoot, COMPLETE_BRIEF);
+    commit(goodRoot, COMPLETE_REVIEW, { empty: true });
+    const good = check(goodRoot, "main..HEAD", "feat/x-2");
+    assert.equal(good.status, 0, good.stderr);
+    assert.match(good.stdout, /2 commit\(s\) válidos/);
+
+    // Rama docs/* sin Brief-*: pasa (solo valida trailers si existen).
+    const docsRoot = await makeRepo("docs");
+    git(docsRoot, ["switch", "-c", "docs/guia"]);
+    await writeFile(path.join(docsRoot, "README.md"), "# Guía\n", "utf8");
+    git(docsRoot, ["add", "."]);
+    commit(docsRoot, "docs: actualiza guía\n");
+    const docs = check(docsRoot, "main..HEAD", "docs/guia");
+    assert.equal(docs.status, 0, docs.stderr);
+
+    // Trailer fuera del último párrafo: falla aunque la rama no sea feat/fix.
+    const malformedRoot = await makeRepo("malformed");
+    git(malformedRoot, ["switch", "-c", "docs/mal"]);
+    await writeFile(path.join(malformedRoot, "README.md"), "# Mal\n", "utf8");
+    git(malformedRoot, ["add", "."]);
+    commit(malformedRoot, "docs: mal\nBrief-Cambio: x\n");
+    const malformed = check(malformedRoot, "main..HEAD", "docs/mal");
+    assert.notEqual(malformed.status, 0);
+    assert.match(malformed.stderr, /fuera del último párrafo/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 test("install-hooks instala shims gestionados, respeta hooks ajenos y permite retirarlos", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "osf-hooks-"));
   try {

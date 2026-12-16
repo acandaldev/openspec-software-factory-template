@@ -127,6 +127,118 @@ function runCommitMsg(messageFile) {
   return 1;
 }
 
+function gitText(cwd, args) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || result.status !== 0) return null;
+  return result.stdout ?? "";
+}
+
+function subjectOf(message) {
+  return (
+    String(message)
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line !== "" && !line.startsWith("#")) ?? ""
+  );
+}
+
+function hasCompleteBrief(message) {
+  const trailers = parseTrailers(message);
+  return BRIEF_TRAILERS.every((key) => Boolean(trailers.get(key)));
+}
+
+function checkRange(args) {
+  let range = null;
+  let branch = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--branch") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("--")) {
+        console.error("hook check-range: falta el valor de --branch");
+        return 2;
+      }
+      branch = value;
+      i += 1;
+    } else if (arg.startsWith("--")) {
+      console.error(`hook check-range: opción no reconocida ${arg}`);
+      return 2;
+    } else if (range === null) {
+      range = arg;
+    } else {
+      console.error("hook check-range: solo se admite un rango");
+      return 2;
+    }
+  }
+  if (!range) {
+    console.error("uso: node scripts/run-hook.mjs check-range <rango> [--branch <nombre>]");
+    return 2;
+  }
+
+  const cwd = process.cwd();
+  const revList = gitText(cwd, ["rev-list", "--no-merges", range]);
+  if (revList === null) {
+    console.error(`hook check-range: no se pudo resolver el rango ${range}`);
+    return 1;
+  }
+  const shas = revList
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (shas.length === 0) {
+    console.log(`hook check-range: 0 commits en ${range}`);
+    return 0;
+  }
+
+  let branchName = branch || process.env.GITHUB_HEAD_REF || "";
+  if (!branchName) {
+    branchName = (gitText(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "").trim();
+  }
+  if (branchName === "HEAD") branchName = "";
+  const requireBrief = /^(?:feat|fix)\//.test(branchName);
+  const errors = [];
+
+  for (const sha of shas) {
+    const short = sha.slice(0, 7);
+    const message = gitText(cwd, ["show", "-s", "--format=%B", sha]);
+    if (message === null) {
+      errors.push(`${short}: no se pudo leer el mensaje de commit`);
+      continue;
+    }
+    const messageErrors = validateCommitMessage(message);
+    for (const error of messageErrors) errors.push(`${short}: ${error}`);
+
+    if (!requireBrief) continue;
+    const subject = subjectOf(message);
+    if (/^chore:\s*registra revisión/i.test(subject)) {
+      // validateCommitMessage ya exige Review-Veredicto/Modelo/Ronda/Hallazgos
+      // (y Review-Causa en CAMBIOS NECESARIOS) por el asunto de revisión.
+      continue;
+    }
+    if (/^docs\(openspec\):/i.test(subject)) continue;
+    const filesOut = gitText(cwd, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha]);
+    const files = (filesOut ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/\\/g, "/"))
+      .filter(Boolean);
+    const touchesOutside = files.some((file) => !file.startsWith("openspec/"));
+    if (touchesOutside && !hasCompleteBrief(message)) {
+      errors.push(
+        `${short}: toca ficheros fuera de openspec/ y no lleva el bloque Brief-* completo`,
+      );
+    }
+  }
+
+  if (errors.length > 0) {
+    console.error("hook check-range: commits rechazados:");
+    for (const error of errors) console.error(`- ${error}`);
+    return 1;
+  }
+  console.log(`hook check-range: ${shas.length} commit(s) válidos en ${range}`);
+  return 0;
+}
+
 const isDirectRun =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
@@ -137,8 +249,12 @@ if (isDirectRun) {
     status = runPreCommit();
   } else if (hook === "commit-msg") {
     status = runCommitMsg(args[0]);
+  } else if (hook === "check-range") {
+    status = checkRange(args);
   } else {
-    console.error(`hook desconocido: ${hook ?? "(vacío)"} (usa pre-commit o commit-msg)`);
+    console.error(
+      `hook desconocido: ${hook ?? "(vacío)"} (usa pre-commit, commit-msg o check-range)`,
+    );
     status = 2;
   }
   process.exit(status);

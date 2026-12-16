@@ -940,6 +940,8 @@ export async function buildEstado(historico = false, options = {}) {
   let contextStatus = null;
   let command;
   let reason;
+  let fixCi = null;
+  let fixPrHeadMatchesTip = false;
   let current = {
     kind: ctx.kind,
     change: focusChange,
@@ -999,7 +1001,8 @@ export async function buildEstado(historico = false, options = {}) {
         parts.push(`PR #${pr.number} ${PR_STATE_LABEL[pr.state]}`);
         // CI solo de esta PR y solo si su commit de cabeza es el tip consultado.
         if (fixContext.prHeadMatchesTip) {
-          const fixCi = ciState(pr.number, ctx.branch);
+          fixPrHeadMatchesTip = true;
+          fixCi = ciState(pr.number, ctx.branch);
           if (fixCi !== "—") parts.push(`CI ${fixCi}`);
         }
       } else if (contextStatus.prLookup === "unavailable") {
@@ -1055,6 +1058,8 @@ export async function buildEstado(historico = false, options = {}) {
     current,
     engine: { mode: options.engineMode === "canonical" ? "canonical" : "local", root: engineRootPath() },
     contextStatus,
+    fixCi,
+    fixPrHeadMatchesTip,
     warnings,
     headerLine,
     rows,
