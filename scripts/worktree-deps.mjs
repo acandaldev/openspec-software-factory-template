@@ -222,6 +222,28 @@ function linkSharedDirs(root, worktree, sharedDirs, { strict = false } = {}) {
   }
 }
 
+// `git status --porcelain` muestra como no versionado un symlink de sharedDirs
+// cuando .gitignore usa el patrón de directorio (`node_modules/`) y Git no lo
+// considera directorio (POSIX). Ese enlace gestionado no ensucia el worktree.
+function dirtyEntriesIgnoringSharedLinks(worktree, sharedDirs) {
+  const raw = gitMust(worktree, ["status", "--porcelain"], "estado del worktree");
+  const lines = raw.split("\n").filter(Boolean);
+  if (lines.length === 0) return [];
+  const shared = new Set(
+    sharedDirs.map(({ dir }) => String(dir).replace(/\\/g, "/").replace(/\/+$/, "")),
+  );
+  return lines.filter((line) => {
+    const rel = line
+      .slice(3)
+      .trim()
+      .replace(/^"|"$/g, "")
+      .replace(/\\/g, "/");
+    if (!shared.has(rel)) return true;
+    const st = lstatOrNull(path.join(worktree, rel));
+    return !(st && st.isSymbolicLink());
+  });
+}
+
 function uninitCodeGraphIfPresent(worktree) {
   const cgDir = path.join(worktree, ".codegraph");
   if (!fs.existsSync(cgDir)) return;
@@ -999,9 +1021,9 @@ function openLane({ root, change, block, dryRun, noFetch, noCodegraph }) {
       console.log("INDEX .codegraph");
     }
 
-    const wtDirty = gitMust(wtPath, ["status", "--porcelain"], "estado del worktree");
+    const wtDirty = dirtyEntriesIgnoringSharedLinks(wtPath, sharedDirs);
     if (wtDirty.length > 0) {
-      throw new Error(`El worktree recién creado no está limpio:\n${wtDirty}`);
+      throw new Error(`El worktree recién creado no está limpio:\n${wtDirty.join("\n")}`);
     }
   } catch (err) {
     try {
@@ -1275,9 +1297,9 @@ function openFixLane({ root, topic, dryRun, noFetch, noCodegraph }) {
       console.log("INDEX .codegraph");
     }
 
-    const wtDirty = gitMust(wtPath, ["status", "--porcelain"], "estado del worktree");
+    const wtDirty = dirtyEntriesIgnoringSharedLinks(wtPath, sharedDirs);
     if (wtDirty.length > 0) {
-      throw new Error(`El worktree recién creado no está limpio:\n${wtDirty}`);
+      throw new Error(`El worktree recién creado no está limpio:\n${wtDirty.join("\n")}`);
     }
   } catch (err) {
     try {
