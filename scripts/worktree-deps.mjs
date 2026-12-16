@@ -1106,7 +1106,7 @@ function closeLane({ root, change, block, dryRun, noFetch, skipFetch = false }) 
   }
 
   if (registeredWtPath && fs.existsSync(registeredWtPath)) {
-    const wtDirty = gitMust(registeredWtPath, ["status", "--porcelain"], "estado del worktree");
+    const wtDirty = dirtyEntriesIgnoringSharedLinks(registeredWtPath, sharedDirs);
     if (wtDirty.length > 0) {
       throw new Error(`El worktree ${registeredWtPath} tiene cambios sin commitear.`);
     }
@@ -1379,7 +1379,7 @@ function closeFixLane({ root, topic, dryRun, noFetch }) {
   }
 
   if (registeredWtPath && fs.existsSync(registeredWtPath)) {
-    const wtDirty = gitMust(registeredWtPath, ["status", "--porcelain"], "estado del worktree");
+    const wtDirty = dirtyEntriesIgnoringSharedLinks(registeredWtPath, sharedDirs);
     if (wtDirty.length > 0) {
       throw new Error(`El worktree ${registeredWtPath} tiene cambios sin commitear.`);
     }
