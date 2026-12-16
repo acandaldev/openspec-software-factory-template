@@ -249,7 +249,7 @@ test("--plan falla si una tarea no externa depende de una (externa), explícita 
   assert.equal(last.status, 0, last.stderr);
 });
 
-test("--decide devuelve external-pending/noop cuando solo queda una verificación externa", async () => {
+test("--decide devuelve external-pending/verify-external cuando solo queda una verificación externa", async () => {
   const root = await makeEstadoProjectExterna();
   const result = spawnSync(
     process.execPath,
@@ -260,7 +260,7 @@ test("--decide devuelve external-pending/noop cuando solo queda una verificació
   const decision = JSON.parse(result.stdout);
 
   assert.equal(decision.state, "external-pending");
-  assert.equal(decision.action, "noop");
+  assert.equal(decision.action, "verify-external");
   assert.deepEqual(decision.tasks, ["1.2"]);
   assert.equal(decision.reason, "verificación externa pendiente (1.2)");
   assert.equal(decision.command, "—");
@@ -658,7 +658,7 @@ test("--estado muestra los merges hechos y la verificación externa siguiente si
   assert.doesNotMatch(out, /ya se desplegó|despliegue completado/i);
 });
 
-test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", async () => {
+test("--decide distingue external-pending/verify-external y fix/stop", async () => {
   const externaRoot = await makeEstadoProjectExterna();
   const ext = spawnSync(
     process.execPath,
@@ -668,7 +668,7 @@ test("--decide conserva external-pending/noop y fix/stop sin acciones nuevas", a
   assert.equal(ext.status, 0, ext.stderr);
   const extDec = JSON.parse(ext.stdout);
   assert.equal(extDec.state, "external-pending");
-  assert.equal(extDec.action, "noop");
+  assert.equal(extDec.action, "verify-external");
   assert.equal(extDec.command, "—");
   assert.deepEqual(extDec.tasks, ["1.2"]);
 

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,9 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, "worktree-deps.mjs");
 const DOCS_SYNC = path.join(HERE, "docs-sync.mjs");
+const DOCS_SYNC_MODULES = (await readdir(HERE))
+  .filter((file) => /^docs-sync(?:-[a-z]+)?\.mjs$/.test(file))
+  .sort();
 
 function runScript(args, { env } = {}) {
   return spawnSync(process.execPath, [SCRIPT, ...args], {
@@ -54,7 +57,9 @@ async function setupLaneFixture(t, { sharedDirs = [], tasks } = {}) {
   const root = path.join(base, "root");
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes", "demo"), { recursive: true });
-  await cp(DOCS_SYNC, path.join(root, "scripts", "docs-sync.mjs"));
+  for (const file of DOCS_SYNC_MODULES) {
+    await cp(path.join(HERE, file), path.join(root, "scripts", file));
+  }
   await writeFile(
     path.join(root, "harness.config.json"),
     JSON.stringify(

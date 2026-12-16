@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readArtifactGate } from "./artifact-review.mjs";
-import { HERE, SCRIPT, READER, CHANGE, LONG_RESULT, TASKS_MD, CANONICAL_HISTORY, DUPLICATED_HISTORY, makeProject, runSync, PLAN_TASKS, runPlan, normalizeEstado, ESTADO_MEMORY, makeEstadoProject, makeEstadoProjectSoloCura, makeEstadoProjectNuevo, makeEstadoProjectRevisado, makeEstadoProjectVacio, makeEstadoProjectBloque2, makeCommandLogProject, runRegistra, makeEstadoProjectCompleto, makeParallelLanesProject, makeFakeGh, makeFixGh, makeFixDocsRunner, makeFixWorktree, EXTERNAL_PLAN_TASKS, makeEstadoProjectExterna, makeEstadoProjectExternaMerged, makeEstadoProjectSoloExterna, makeCanonicalProject, normalizeRealPath, makeCanonicalProjectRemote, FINDINGS_HEADER, REVIEWS_HEADER, APPROVED_REVIEW, CHANGES_REVIEW, DELTA_APPROVED_REVIEW, DELTA_CHANGES_REVIEW, tasksForGate, tasksWithFindings, VALID_AHORA_FINDINGS, VALID_NON_BLOCKING_FINDINGS, ILLEGIBLE_FINDINGS, AHORA_FINDINGS, GATE_FINDINGS_HEADER, GATE_REVIEWS_HEADER, GATE_APPROVED, GATE_CHANGES, GATE_AHORA, GATE_PENDING, gateTasks, makeArtifactGateProject, runGateDocs, gateDelta, gateCompleteTasks, gateMalformedComplete, trailingSiguiente, readGateCommandLog } from "./docs-sync.test-helpers.mjs";
+import { HERE, SCRIPT, READER, CHANGE, copyEngineTo, LONG_RESULT, TASKS_MD, CANONICAL_HISTORY, DUPLICATED_HISTORY, makeProject, runSync, PLAN_TASKS, runPlan, normalizeEstado, ESTADO_MEMORY, makeEstadoProject, makeEstadoProjectSoloCura, makeEstadoProjectNuevo, makeEstadoProjectRevisado, makeEstadoProjectVacio, makeEstadoProjectBloque2, makeCommandLogProject, runRegistra, makeEstadoProjectCompleto, makeParallelLanesProject, makeFakeGh, makeFixGh, makeFixDocsRunner, makeFixWorktree, EXTERNAL_PLAN_TASKS, makeEstadoProjectExterna, makeEstadoProjectExternaMerged, makeEstadoProjectSoloExterna, makeCanonicalProject, normalizeRealPath, makeCanonicalProjectRemote, FINDINGS_HEADER, REVIEWS_HEADER, APPROVED_REVIEW, CHANGES_REVIEW, DELTA_APPROVED_REVIEW, DELTA_CHANGES_REVIEW, tasksForGate, tasksWithFindings, VALID_AHORA_FINDINGS, VALID_NON_BLOCKING_FINDINGS, ILLEGIBLE_FINDINGS, AHORA_FINDINGS, GATE_FINDINGS_HEADER, GATE_REVIEWS_HEADER, GATE_APPROVED, GATE_CHANGES, GATE_AHORA, GATE_PENDING, gateTasks, makeArtifactGateProject, runGateDocs, gateDelta, gateCompleteTasks, gateMalformedComplete, trailingSiguiente, readGateCommandLog } from "./docs-sync.test-helpers.mjs";
 
 test("E01 ejecuta el motor principal desde un worktree con copia antigua y conserva foco y avance", async () => {
   const { root, laneDir, runGit } = await makeCanonicalProject();
@@ -457,7 +457,7 @@ test("E05 rechaza otro repositorio, un cwd sin Git, un motor no canónico y el m
 
   // Raíz del motor fuera de Git: copia del motor en un directorio sin repo.
   const outside = await mkdtemp(path.join(tmpdir(), "docs-sync-sin-git-"));
-  await cp(engine, path.join(outside, "docs-sync.mjs"));
+  await copyEngineTo(outside);
   const noGit = runDocs(path.join(outside, "docs-sync.mjs"), laneDir, [
     "--estado",
     "--canonical-status",
@@ -485,7 +485,7 @@ test("E05 rechaza otro repositorio, un cwd sin Git, un motor no canónico y el m
 
   // Motor canónico ausente: otra copia dentro del árbol con scripts/ sin motor.
   await mkdir(path.join(root, "tools"), { recursive: true });
-  await cp(engine, path.join(root, "tools", "docs-sync.mjs"));
+  await copyEngineTo(path.join(root, "tools"));
   await rm(path.join(root, "scripts", "docs-sync.mjs"));
   const missing = runDocs(path.join(root, "tools", "docs-sync.mjs"), laneDir, [
     "--estado",
@@ -719,7 +719,7 @@ test("E08 rechaza configuración inválida y motor enlazado fuera del repositori
   // real puede rechazarlo; no se sigue el enlace ni se usa un motor alternativo.
   const externalDir = await mkdtemp(path.join(tmpdir(), "docs-sync-motor-externo-"));
   await mkdir(path.join(externalDir, "scripts"), { recursive: true });
-  await cp(engine, path.join(externalDir, "scripts", "docs-sync.mjs"));
+  await copyEngineTo(path.join(externalDir, "scripts"));
   await rename(path.join(root, "scripts"), path.join(root, "scripts-real"));
   await symlink(
     path.join(externalDir, "scripts"),

@@ -15,6 +15,28 @@ export const SCRIPT = path.join(HERE, "docs-sync.mjs");
 
 export const READER = path.join(HERE, "artifact-review.mjs");
 
+export const ENGINE_FILES = [
+  "docs-sync.mjs",
+  "docs-sync-runtime.mjs",
+  "docs-sync-plan.mjs",
+  "docs-sync-git.mjs",
+  "docs-sync-state.mjs",
+  "docs-sync-log.mjs",
+  "docs-sync-decision.mjs",
+];
+
+export async function copyEngineTo(targetDir, { includeReader = true } = {}) {
+  await mkdir(targetDir, { recursive: true });
+  for (const file of ENGINE_FILES) {
+    await cp(path.join(HERE, file), path.join(targetDir, file));
+  }
+  if (includeReader) await cp(READER, path.join(targetDir, "artifact-review.mjs"));
+}
+
+export async function copyEngine(root, options = {}) {
+  await copyEngineTo(path.join(root, "scripts"), options);
+}
+
 export const CHANGE = "cambio-prueba";
 
 export const LONG_RESULT = `texto de resultado muy largo ${"que se repite ".repeat(40)}`.trim();
@@ -66,7 +88,7 @@ export async function makeProject(history) {
   const changeDir = path.join(root, "openspec", "changes", CHANGE);
   await mkdir(changeDir, { recursive: true });
 
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
+  await copyEngine(root);
   await writeFile(
     path.join(root, "docs", "guia.md"),
     "---\ntype: guia\n---\n\n# Guía\n",
@@ -143,8 +165,7 @@ export async function makeEstadoProject() {
   await mkdir(path.join(root, "docs"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes", "completo"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes", "pendiente"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root);
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "MEMORY.md"), ESTADO_MEMORY, "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
@@ -173,8 +194,7 @@ export async function makeEstadoProjectSoloCura() {
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root);
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(
     path.join(root, "MEMORY.md"),
@@ -191,8 +211,7 @@ export async function makeEstadoProjectNuevo() {
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes", "nuevo"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root);
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(
     path.join(root, "MEMORY.md"),
@@ -241,8 +260,7 @@ export async function makeEstadoProjectVacio() {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-estado-vacio-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "openspec", "changes"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root);
   await writeFile(path.join(root, "MEMORY.md"), "# Memoria\n", "utf8");
   spawnSync("git", ["init", "-b", "main"], { cwd: root, encoding: "utf8" });
   return root;
@@ -332,8 +350,7 @@ export async function makeParallelLanesProject({ mainBranch = "main" } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-lanes-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root);
   if (mainBranch !== "main") {
     await writeFile(
       path.join(root, "harness.config.json"),
@@ -570,8 +587,7 @@ export async function makeCanonicalProject({
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-canonical-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  if (includeReader) await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root, { includeReader });
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   if (config === undefined) {
@@ -781,8 +797,7 @@ export async function makeArtifactGateProject(changes) {
   const root = await mkdtemp(path.join(tmpdir(), "docs-sync-gate-"));
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await mkdir(path.join(root, "docs"), { recursive: true });
-  await cp(SCRIPT, path.join(root, "scripts", "docs-sync.mjs"));
-  await cp(READER, path.join(root, "scripts", "artifact-review.mjs"));
+  await copyEngine(root);
   await writeFile(path.join(root, "docs", "guia.md"), "---\ntype: guia\n---\n\n# Guía\n", "utf8");
   await writeFile(path.join(root, "AGENTS.md"), "# AGENTS\n", "utf8");
   const names = Object.keys(changes);

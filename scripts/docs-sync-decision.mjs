@@ -1,0 +1,291 @@
+import {
+  ROOT,
+  CONFIG_PATH,
+  DEFAULT_AUTOMATION,
+  DEFAULT_MODELS,
+  DEFAULT_DOCS_CONFIG,
+  isPlainObject,
+  validateDocsConfig,
+  loadDocsConfig,
+  DOCS,
+  INDEX,
+  MEMORY,
+  AGENTS_FILE,
+  CHANGES,
+  MAIN_BRANCH,
+  EXCLUDED_DIRS,
+  gitBranchState,
+  BRANCH_STATE,
+  CURRENT_BRANCH,
+  IS_MAIN_BRANCH,
+  DOCS_CONFIG,
+  CONFIG_ERROR,
+} from "./docs-sync-runtime.mjs";
+import {
+  artifactGateSummary,
+  externalPendingReason,
+  formatArtifactFindings,
+} from "./docs-sync-state.mjs";
+
+export function modelForLevel(role, level) {
+  const models = DOCS_CONFIG.models ?? DEFAULT_MODELS;
+  if (role === "implement") {
+    if (level === "HARD") return models.implementHard;
+    if (level === "FAST") return models.implementFast;
+    return models.implementNormal;
+  }
+  if (level === "HARD") return models.reviewHard;
+  if (level === "FAST") return models.reviewFast;
+  return models.reviewNormal;
+}
+
+export function selectBatch(plan, blockNum) {
+  if (!plan || !Number.isFinite(blockNum)) return null;
+  const blockTasks = plan.tareas.filter((t) => t.bloque === blockNum);
+  const doneIds = new Set(plan.tareas.filter((t) => t.estado === "hecha").map((t) => t.id));
+  const first = blockTasks.find(
+    (t) => !t.externa && t.estado === "pendiente" && t.deps.every((d) => doneIds.has(d)),
+  );
+  if (!first) return null;
+
+  const level = first.nivel;
+  const limit = level === "HARD" ? 1 : level === "FAST" ? 5 : 3;
+  const batch = [];
+  const simulatedDone = new Set(doneIds);
+  for (const task of blockTasks) {
+    if (batch.length >= limit) break;
+    if (task.externa || task.estado !== "pendiente" || task.nivel !== level) continue;
+    if (!task.deps.every((d) => simulatedDone.has(d))) continue;
+    batch.push(task);
+    simulatedDone.add(task.id);
+  }
+  if (batch.length === 0) return null;
+  return {
+    level,
+    tasks: batch.map((t) => t.id),
+    testLayers: [...new Set(batch.flatMap((t) => t.test ?? []))],
+  };
+}
+
+export function formatScopeRange(ids) {
+  if (ids.length === 0) return null;
+  if (ids.length === 1) return ids[0];
+  return `${ids[0]}-${ids[ids.length - 1]}`;
+}
+
+export function pendingBlockReview(plan, taskReviews, blockNum) {
+  if (!plan || !taskReviews || !Number.isFinite(blockNum)) return null;
+  const blockTasks = plan.tareas.filter((t) => t.bloque === blockNum);
+  if (blockTasks.length === 0) return null;
+
+  // 1. Toda tarea [HARD] hecha exige revisión inmediata antes de seguir.
+  for (const task of blockTasks) {
+    if (task.externa) continue;
+    if (task.nivel === "HARD" && task.estado === "hecha" && taskReviews.get(task.id) !== "approved") {
+      return {
+        scope: task.id,
+        level: "HARD",
+        reason: `revisión obligatoria de tarea [HARD] ${task.id}`,
+      };
+    }
+  }
+
+  const doneNonHard = blockTasks.filter(
+    (t) => !t.externa && t.estado === "hecha" && t.nivel !== "HARD",
+  );
+  const unreviewed = doneNonHard.filter((t) => taskReviews.get(t.id) !== "approved");
+  if (unreviewed.length === 0) return null;
+
+  const level = unreviewed.some((t) => t.nivel === "NORMAL") ? "NORMAL" : "FAST";
+  const allBlockDone = blockTasks.filter((t) => !t.externa).every((t) => t.estado === "hecha");
+  if (allBlockDone) {
+    return {
+      scope: formatScopeRange(unreviewed.map((t) => t.id)),
+      level,
+      reason: `revisión pendiente de cierre del bloque ${blockNum}`,
+    };
+  }
+
+  // Excepción de AGENTS.md: el primer lote del carril se revisa antes de seguir.
+  const anyApprovedInBlock = blockTasks.some((t) => taskReviews.get(t.id) === "approved");
+  if (!anyApprovedInBlock) {
+    return {
+      scope: formatScopeRange(unreviewed.map((t) => t.id)),
+      level,
+      reason: `revisión del primer lote del carril (bloque ${blockNum})`,
+    };
+  }
+
+  return null;
+}
+
+export function buildDecision(state) {
+  const automation = DOCS_CONFIG.automation ?? DEFAULT_AUTOMATION;
+  const base = {
+    scope: state.scope,
+    change: null,
+    block: null,
+    state: "noop",
+    action: "noop",
+    tasks: [],
+    reviewScope: null,
+    level: null,
+    model: null,
+    prompt: null,
+    candidates: [],
+    reason: state.reason,
+    command: state.command,
+    automation,
+    artifacts: null,
+  };
+
+  if (state.rows.length === 0) {
+    if (["review-copy", "detached", "fix", "other-branch"].includes(state.scope)) {
+      return { ...base, state: state.scope, action: "stop" };
+    }
+    if (state.curation) {
+      return { ...base, state: "curation-pending", action: "curate", command: "/curar" };
+    }
+    return { ...base, state: "no-active-change", action: "noop" };
+  }
+
+  if (state.scope === "all" && state.rows.length > 1) {
+    const candidates = state.rows.map((r) => r.change);
+    return {
+      ...base,
+      state: "ambiguous",
+      action: automation.ambiguity === "ask" ? "ask" : "stop",
+      prompt: automation.ambiguity === "ask" ? "select-change" : null,
+      candidates,
+      reason: "hay varios cambios activos; indica --lane <cambio> [bloque] o entra en un carril",
+      command: "—",
+    };
+  }
+
+  const row = state.rows[0];
+  const activeBlock = Number.isFinite(Number(row.block)) ? Number(row.block) : null;
+  const withRow = (patch) => ({
+    ...base,
+    change: row.change,
+    block: activeBlock,
+    command: row.command,
+    reason: row.reason,
+    artifacts: artifactGateSummary(row.artifactsGate),
+    ...patch,
+  });
+
+  if (row.estado === "bloqueado") {
+    return withRow({ state: "blocked", action: "stop", reason: row.motivo, command: "—" });
+  }
+  if (row.estado === "mergeado") {
+    return withRow({ state: "lane-merged", action: "cleanup-lane", reason: row.motivo, command: "—" });
+  }
+  if (row.estado === "esperando") {
+    return withRow({
+      state: row.remoteOnly ? "remote-lane" : "ci-pending",
+      action: row.remoteOnly ? "noop" : "wait-ci",
+      reason: row.motivo,
+      command: "—",
+    });
+  }
+  if (row.artifactsGate?.state === "pending-review") {
+    return withRow({
+      state: "artifacts-pending",
+      action: "review-artifacts",
+      level: "HARD",
+      model: modelForLevel("review", "HARD"),
+      command: `/openspec-review ${row.change}`,
+      reason: `hallazgos de artefactos corregidos: pendiente de re-revisión (${formatArtifactFindings(row.artifactsGate.pendingReviewFindings)})`,
+    });
+  }
+  if (row.review.status !== "approved") {
+    return withRow({
+      state: row.review.status === "changes" ? "artifacts-changes" : "artifacts-pending",
+      action: "review-artifacts",
+      level: "HARD",
+      model: modelForLevel("review", "HARD"),
+      command: `/openspec-review ${row.change}`,
+    });
+  }
+  if (row.estado === "completo") {
+    return withRow({
+      state: "archivable",
+      action: "curate-and-archive",
+      command: `/opsx-archive ${row.change}`,
+    });
+  }
+  if (row.estado === "aparcado") {
+    return withRow({ state: "plan-blocked", action: "stop", command: "—" });
+  }
+
+  const reviewDue = pendingBlockReview(row._plan, row._taskReviews, activeBlock);
+  if (reviewDue) {
+    return withRow({
+      state: "review-pending",
+      action: "review",
+      reviewScope: reviewDue.scope,
+      level: reviewDue.level,
+      model: modelForLevel("review", reviewDue.level),
+      command: `/revisar ${row.change} ${reviewDue.scope}`,
+      reason: reviewDue.reason,
+    });
+  }
+
+  if (row.estado === "mergear") {
+    if (!row.pr) {
+      return withRow({
+        state: "block-complete",
+        action: "close-block",
+        prompt: automation.openPr === "ask" ? "confirm-open-pr" : null,
+        reason: `bloque ${row.mergeBlock ?? activeBlock} listo para push y PR`,
+        command: "—",
+      });
+    }
+    if (row.ci === "verde" || row.ci === "—") {
+      return withRow({
+        state: "ready-to-merge",
+        action: "merge",
+        prompt: automation.merge === "ask" ? "confirm-merge" : null,
+        reason: row.motivo,
+        command: "—",
+      });
+    }
+    return withRow({ state: "ci-pending", action: "wait-ci", reason: row.motivo, command: "—" });
+  }
+
+  // Sin tareas implementables listas, una `(externa)` pendiente es el único
+  // trabajo restante: se verifica tras desplegar y no se delega al implementer.
+  if (row._plan.siguientes.length === 0 && (row._plan.externas ?? []).length > 0) {
+    const ids = row._plan.externas;
+    return withRow({
+      state: "external-pending",
+      action: "verify-external",
+      tasks: ids,
+      reason: externalPendingReason(ids),
+      command: "—",
+    });
+  }
+
+  if (row.needsLane) {
+    return withRow({
+      state: "lane-missing",
+      action: "open-lane",
+      command: `node scripts/worktree-deps.mjs open ${row.change} ${activeBlock}`,
+      reason: row.reason,
+    });
+  }
+
+  const batch = selectBatch(row._plan, activeBlock);
+  if (batch) {
+    return withRow({
+      state: "task-ready",
+      action: "implement",
+      tasks: batch.tasks,
+      level: batch.level,
+      model: modelForLevel("implement", batch.level),
+      reason: `lote ${batch.level} listo (${batch.tasks.join(", ")})`,
+    });
+  }
+
+  return withRow({ state: "noop", action: "noop" });
+}
