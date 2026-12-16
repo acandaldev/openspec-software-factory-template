@@ -37,6 +37,7 @@ export const DEFAULT_DOCS_CONFIG = {
   agentsFile: "AGENTS.md",
   changesDir: "openspec/changes",
   mainBranch: "main",
+  commandLog: false,
   reviewCopyDir: ".review",
   automation: { ...DEFAULT_AUTOMATION },
   models: { ...DEFAULT_MODELS },
@@ -83,6 +84,9 @@ export function validateDocsConfig(parsed) {
     (typeof parsed.reviewCopyDir !== "string" || parsed.reviewCopyDir.trim() === "")
   ) {
     return "reviewCopyDir debe ser una cadena no vacía";
+  }
+  if (docs.commandLog !== undefined && typeof docs.commandLog !== "boolean") {
+    return "docs.commandLog debe ser un booleano";
   }
   for (const key of ["automation", "models"]) {
     if (parsed[key] !== undefined && !isPlainObject(parsed[key])) return `${key} debe ser un objeto`;

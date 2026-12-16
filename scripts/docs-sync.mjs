@@ -137,6 +137,9 @@ function runCanonicalPreflight(engineFile) {
       ) {
         return "reviewCopyDir debe ser una cadena no vacía";
       }
+      if (docs.commandLog !== undefined && typeof docs.commandLog !== "boolean") {
+        return "docs.commandLog debe ser un booleano";
+      }
       for (const key of ["automation", "models"]) {
         if (parsed[key] !== undefined && !isPlain(parsed[key])) return `${key} debe ser un objeto`;
       }
@@ -359,9 +362,6 @@ const {
 } = await import("./docs-sync-log.mjs");
 
 const {
-  DECISION_STATES,
-  DECISION_ACTIONS,
-  DECISION_PROMPTS,
   validateDecision,
   modelForLevel,
   selectBatch,
@@ -430,6 +430,14 @@ function readCliFlagValue(argv, flag) {
     process.exit(2);
   }
   return next;
+}
+
+async function shouldWriteCommandLog(change) {
+  if (!change) return false;
+  if (DOCS_CONFIG.commandLog === true) return true;
+  const dir = await resolveChangeDir(change);
+  if (dir === null) return false;
+  return (await readFile(path.join(dir, COMMAND_LOG_FILE), "utf8").catch(() => null)) !== null;
 }
 
 // Una configuración presente pero inválida no se reemplaza por defaults: se
@@ -503,12 +511,12 @@ if (cierreFlag !== -1) {
     ? { scope: "lane-if-active", laneChange: change, laneBlock: null }
     : parseScopeOptions(process.argv);
   const { rows, command: nextCommand, reason } = await buildEstado(false, cierreScope);
-  if (change && command) {
+  if (change && command && (await shouldWriteCommandLog(change))) {
     await registerCommand({ change, command, estado, origin, autor, note });
   }
   if (nextCommand && nextCommand !== "—") {
     const chosen = rows.find((row) => row.command === nextCommand) ?? null;
-    if (chosen) {
+    if (chosen && (await shouldWriteCommandLog(chosen.change))) {
       await registerCommand({
         change: chosen.change,
         command: nextCommand,
@@ -1042,8 +1050,8 @@ async function checkCommandClosings() {
 
 if (checkOnly) await checkCommandClosings();
 
-// `comandos.md` es la traza de auditoría del cambio: todo cambio activo debe
-// tenerla, con cabecera, filas válidas y como mucho una pendiente.
+// `comandos.md` es opcional por defecto (docs.commandLog); si existe o se
+// activa explícitamente, se valida cabecera, filas e IDs y ≤1 pendiente.
 async function checkCommandLogs() {
   const entries = await readdir(CHANGES, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
@@ -1051,7 +1059,9 @@ async function checkCommandLogs() {
     const rel = `openspec/changes/${entry.name}/${COMMAND_LOG_FILE}`;
     const raw = await readFile(path.join(CHANGES, entry.name, COMMAND_LOG_FILE), "utf8").catch(() => null);
     if (raw === null) {
-      errors.push(`${rel} no existe: todo cambio activo registra sus comandos (--registra)`);
+      if (DOCS_CONFIG.commandLog === true) {
+        errors.push(`${rel} no existe: todo cambio activo registra sus comandos (--registra)`);
+      }
       continue;
     }
     const { hasHeader, rows: logRows } = parseCommandLog(raw);

@@ -480,6 +480,7 @@ async function main() {
       agentsFile: "AGENTS.md",
       changesDir: "openspec/changes",
       mainBranch: values.mainBranch,
+      commandLog: false,
       excludedDirs: {},
       limits: {
         maxResultChars: 240,

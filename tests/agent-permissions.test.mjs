@@ -10,66 +10,44 @@ async function readAgent(name) {
   return readFile(path.join(ROOT, ".opencode", "agents", `${name}.md`), "utf8");
 }
 
-test("reviewer deniega las escrituras de PowerShell", async () => {
+test("reviewer mantiene solo los bloqueos directos concisos contra accidentes", async () => {
   const text = await readAgent("reviewer");
-  const commands = [
-    "Remove-Item",
-    "Move-Item",
-    "Copy-Item",
-    "Rename-Item",
-    "New-Item",
-    "Set-Content",
-    "Add-Content",
-    "Clear-Content",
-    "Out-File",
-    "Set-Item",
-    "Remove-ItemProperty",
-    "Set-ItemProperty",
-    "New-ItemProperty",
-    "Tee-Object",
-    "Start-Process",
-    "Invoke-Expression",
+  const blocked = [
+    "git push*",
+    "git commit*",
+    "git reset*",
+    "git clean*",
+    "git checkout*",
+    "git switch*",
+    "git restore*",
+    "git rebase*",
+    "git merge*",
+    "git stash*",
+    "rm *",
+    "Remove-Item *",
+    "Remove-ItemProperty *",
   ];
-
-  for (const command of commands) {
-    assert.ok(
-      text.includes(`resource: "${command} *"`),
-      `reviewer no deniega ${command}`,
+  for (const resource of blocked) {
+    const escaped = resource.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.match(
+      text,
+      new RegExp(`resource: "${escaped}"\\r?\\n\\s+effect: deny`),
+      `reviewer no deniega ${resource}`,
     );
   }
+  // La blacklist larga de alias/lanzadores ya no vive en el agente.
+  assert.doesNotMatch(text, /resource: "pwsh \*"/);
+  assert.doesNotMatch(text, /resource: "powershell \*"/);
+  assert.doesNotMatch(text, /resource: "bash -c \*"/);
 });
 
-test("reviewer deniega los alias y lanzadores que escriben", async () => {
-  const text = await readAgent("reviewer");
-  const commands = [
-    "del",
-    "erase",
-    "rmdir",
-    "rd",
-    "move",
-    "copy",
-    "ren",
-    "ni",
-    "sc",
-    "clc",
-    "ac",
-    "tee",
-    "start",
-    "saps",
-    "iex",
-    "pwsh",
-    "powershell",
-    "cmd /c",
-    "bash -c",
-    "sh -c",
-  ];
-
-  for (const command of commands) {
-    assert.ok(
-      text.includes(`resource: "${command} *"`),
-      `reviewer no deniega ${command}`,
-    );
-  }
+test("revisar exige la guarda determinista de HEAD y status antes y después de reviewer", async () => {
+  const text = await readFile(path.join(ROOT, ".opencode", "commands", "revisar.md"), "utf8");
+  assert.match(text, /git rev-parse HEAD/);
+  assert.match(text, /git status --porcelain/);
+  assert.match(text, /antes de lanzar a `reviewer`/);
+  assert.match(text, /Al terminar la revisión/);
+  assert.match(text, /invalida el veredicto/);
 });
 
 test("implementer deniega el borrado recursivo de PowerShell", async () => {

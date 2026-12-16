@@ -464,19 +464,38 @@ test("--registra resuelve un cambio ya archivado", async () => {
   assert.match(await readFile(path.join(archived, "comandos.md"), "utf8"), /\| archivado \|$/m);
 });
 
-test("--check exige comandos.md en los cambios activos", async () => {
+test("--check trata comandos.md como opcional y lo valida si existe o commandLog está activo", async () => {
   const project = await makeProject(CANONICAL_HISTORY);
   assert.equal(runSync(project.root).status, 0);
-  await rm(path.join(project.root, "openspec", "changes", CHANGE, "comandos.md"));
+  const logPath = path.join(project.root, "openspec", "changes", CHANGE, "comandos.md");
+  await rm(logPath);
   const runCheck = () =>
     spawnSync(process.execPath, [path.join(project.root, "scripts", "docs-sync.mjs"), "--check"], {
       cwd: project.root,
       encoding: "utf8",
     });
 
-  const missing = runCheck();
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /comandos\.md no existe: todo cambio activo registra sus comandos/);
+  // Por defecto (docs.commandLog: false) la ausencia de comandos.md no es error.
+  const missingOptional = runCheck();
+  assert.equal(missingOptional.status, 0, missingOptional.stderr);
+  assert.doesNotMatch(missingOptional.stderr, /comandos\.md no existe/);
+
+  // Si el fichero existe, se sigue validando su formato.
+  await writeFile(logPath, "# Comandos\n\nsin tabla\n", "utf8");
+  const malformed = runCheck();
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /no tiene la tabla de comandos/);
+  await rm(logPath);
+
+  // Con docs.commandLog: true vuelve a exigirse.
+  await writeFile(
+    path.join(project.root, "harness.config.json"),
+    JSON.stringify({ docs: { commandLog: true } }),
+    "utf8",
+  );
+  const missingRequired = runCheck();
+  assert.equal(missingRequired.status, 1);
+  assert.match(missingRequired.stderr, /comandos\.md no existe: todo cambio activo registra sus comandos/);
 
   const registra = spawnSync(
     process.execPath,
@@ -492,6 +511,7 @@ test("--check exige comandos.md en los cambios activos", async () => {
   assert.equal(registra.status, 0, registra.stderr);
 
   const present = runCheck();
+  assert.equal(present.status, 0, present.stderr);
   assert.doesNotMatch(present.stderr, /comandos\.md no existe/);
   assert.doesNotMatch(present.stderr, /no tiene la tabla de comandos/);
 });

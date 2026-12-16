@@ -64,7 +64,8 @@ El coordinador verifica la línea `Agente:` del informe contra esta tabla; si no
 - Traza veraz: el `Resultado` de una tarea registra la salida literal del gate; si falla por deuda preexistente, se anota como preexistente, no se omite ni se declara en verde.
 - Hallazgos y re-revisión: todos los hallazgos del informe se copian a `## Hallazgos` con disposición de § Triaje antes de cerrar la ronda (el detalle del protocolo está en `.opencode/commands/revisar.md` y `openspec-review.md`). Un `CAMBIOS NECESARIOS` reabre la tarea (no crea tarea nueva); tope obligatorio de 3 rondas y parada automática tras 2 rondas con la misma `Review-Causa`.
 - PR y urgencias: la PR del bloque se abre según `automation.openPr` (`"ask"` o `"auto"`); un run de CI en rojo se espera y se corrige antes de seguir. Urgencias fuera de bloque: `fix/<tema>` con PR.
-  Cierre tras merge (D6): checklist C01–C02 (worktree limpio/sucio/untracked, principal no segura, fallo de ff/traslado), solo ff seguro a `{{mainBranch}}`, traslado con la herramienta del harness y `/estado` final; conserva el trabajo, sin borrar worktrees/ramas ni desplegar.
+  Marcha rápida (`/coordinar --fix <tema>`): solo para ajustes o bugs de ≤2 ficheros de producción sin cambio de esquema, migración ni contrato público; usa `fix/<tema>` y `paralelo/fix-<tema>`. Frente a ella, un cambio OpenSpec completo pasa por propuesta, `/openspec-review`, bloques y `/curar`.
+  Cierre tras merge: conserva el trabajo y lo no versionado, avanza la principal solo con `--ff-only` si está en la rama configurada, limpia y sin commits locales que lo impidan, traslada la sesión al árbol principal con la herramienta del harness y consulta `/estado`; no borres worktrees ni ramas automáticamente ni despliegues.
 
 ### Multiusuario
 

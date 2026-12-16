@@ -1057,3 +1057,13 @@ test("validateDecision falla cerrado y los enums son conjuntos cerrados", () => 
     ),
   );
 });
+
+test("contrato: todas las actions del enum se documentan en coordinar.md y referencia-tecnica.md", async () => {
+  const root = path.resolve(HERE, "..");
+  const coordinar = await readFile(path.join(root, ".opencode", "commands", "coordinar.md"), "utf8");
+  const referencia = await readFile(path.join(root, "docs", "referencia-tecnica.md"), "utf8");
+  for (const action of DECISION_ACTIONS) {
+    assert.ok(coordinar.includes(action), `coordinar.md no menciona la action ${action}`);
+    assert.ok(referencia.includes(action), `referencia-tecnica.md no menciona la action ${action}`);
+  }
+});

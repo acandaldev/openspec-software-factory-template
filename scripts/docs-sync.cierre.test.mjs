@@ -1051,3 +1051,70 @@ test("--estado bloquea ante 2 rondas seguidas con la misma Review-Causa o 3 rond
   assert.match(parsed3.rows[0].motivo, /tope de 3 rondas en revisión de 1\.1/);
   assert.equal(parsed3.command, "—");
 });
+
+test("cambio sin comandos.md pasa --check y --cierre no ensucia el worktree", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  const runGit = (args) => {
+    const res = spawnSync(
+      "git",
+      ["-c", "user.email=test@example.test", "-c", "user.name=Test", ...args],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "chore: prepara cambio sin comandos"]);
+  const logPath = path.join(root, "openspec", "changes", "nuevo", "comandos.md");
+
+  const check = spawnSync(
+    process.execPath,
+    [path.join(root, "scripts", "docs-sync.mjs"), "--check"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(check.status, 0, check.stderr);
+  assert.doesNotMatch(check.stderr, /comandos\.md no existe/);
+
+  const cierre = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--cierre", "nuevo",
+      "--comando", "openspec-review nuevo",
+      "--autor", "Test",
+      "--nota", "APROBADO",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(cierre.status, 0, cierre.stderr);
+  assert.match(cierre.stdout, /^SIGUIENTE: /m);
+  assert.match(cierre.stdout, /^MOTIVO: /m);
+  await assert.rejects(readFile(logPath, "utf8"));
+  assert.equal(runGit(["status", "--porcelain"]), "", "no crea ficheros nuevos en el árbol");
+});
+
+test("docs.commandLog true hace que --cierre cree y actualice comandos.md", async () => {
+  const root = await makeEstadoProjectRevisado("APROBADO");
+  const logPath = path.join(root, "openspec", "changes", "nuevo", "comandos.md");
+  await writeFile(
+    path.join(root, "harness.config.json"),
+    JSON.stringify({ docs: { commandLog: true } }),
+    "utf8",
+  );
+
+  const cierre = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "scripts", "docs-sync.mjs"),
+      "--cierre", "nuevo",
+      "--comando", "openspec-review nuevo",
+      "--autor", "Test",
+      "--nota", "APROBADO",
+    ],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(cierre.status, 0, cierre.stderr);
+  const log = await readFile(logPath, "utf8");
+  assert.match(log, /^\| C1 \| .* \| \/openspec-review nuevo \| ejecutado \| usuario \| Test \| APROBADO \|$/m);
+  assert.match(log, /^\| C2 \| .* \| \/coordinar nuevo 1 \| pendiente \| propuesto \| Test \|/m);
+});

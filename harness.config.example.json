@@ -36,6 +36,7 @@
     "agentsFile": "AGENTS.md",
     "changesDir": "openspec/changes",
     "mainBranch": "{{mainBranch}}",
+    "commandLog": false,
     "excludedDirs": {},
     "limits": {
       "maxResultChars": 240,

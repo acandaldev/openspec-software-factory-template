@@ -817,6 +817,11 @@ export async function makeArtifactGateProject(changes) {
     const dir = path.join(root, "openspec", "changes", name);
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, "tasks.md"), tasks, "utf8");
+    await writeFile(
+      path.join(dir, "comandos.md"),
+      "# Comandos\n\n| ID | Fecha y hora | Comando | Estado | Origen | Autor | Nota |\n|---|---|---|---|---|---|---|\n",
+      "utf8",
+    );
   }
   return root;
 }

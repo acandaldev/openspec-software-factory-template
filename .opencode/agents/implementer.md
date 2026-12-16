@@ -1,5 +1,5 @@
 ---
-description: Implementa una sola tarea de un cambio OpenSpec aprobado, con tests y verificación. No rediseña el plan.
+description: Implementa una sola tarea, lote o fix acotado con tests y verificación. No rediseña el plan.
 mode: subagent
 model: {{modelImplementNormal}}
 steps: 120

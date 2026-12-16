@@ -17,6 +17,7 @@ Tabla única: `AGENTS.md` § Comandos («Modelo por nivel»). El nivel se toma d
    - Invoca `reviewer` según `AGENTS.md` § Comandos («Modelo por nivel») para el nivel del alcance, pasando el `model` explícito.
 2. **No revises ni cargues el diff en la sesión principal**:
    - No ejecutes `git diff`, tests ni leas las specs o archivos de código desde la sesión principal; todo ese trabajo debe ocurrir dentro de la sesión aislada de `reviewer`.
+   - **Guarda determinista obligatoria del worktree:** antes de lanzar a `reviewer`, captura `git rev-parse HEAD` y `git status --porcelain` del worktree del carril. Al terminar la revisión, repite ambos comandos y compáralos con los valores iniciales; si `HEAD` o el estado del árbol cambiaron durante la revisión, invalida el veredicto, no registres filas ni commits y PARA indicando el cambio detectado.
 3. **Crea la copia de revisión** (antes de invocar al subagente):
    - `git worktree add "{{reviewCopyDir}}/<cambio>-rev<bloque>" <commit revisado>` para congelar el estado y no leer un árbol que sigue avanzando, seguido de `node scripts/worktree-deps.mjs link "{{reviewCopyDir}}/<cambio>-rev<bloque>"` si el proyecto declara `worktree.sharedDirs`.
    - Si usas una herramienta de indexado (`codegraph`), inicialízala en la copia solo cuando el alcance supere **8 ficheros** o requiera buscar llamadores fuera del diff; en alcances de **≤8 ficheros**, pasa `git diff --stat {{mainBranch}}..<rama>` en el brief y el reviewer usará `grep`/`read`.
