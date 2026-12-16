@@ -11,8 +11,9 @@
     "bootstrap": "node bootstrap.mjs",
     "sync": "node scripts/docs-sync.mjs",
     "check": "node scripts/docs-sync.mjs --check && node scripts/check-secrets.mjs",
-    "test": "node --test scripts/check-secrets.test.mjs scripts/docs-sync.artifacts.test.mjs scripts/docs-sync.canonical.test.mjs scripts/docs-sync.cierre.test.mjs scripts/docs-sync.core.test.mjs scripts/docs-sync.decide.test.mjs scripts/docs-sync.estado.test.mjs scripts/docs-sync.gate.test.mjs scripts/docs-sync.plan.test.mjs scripts/worktree-deps.test.mjs tests/bootstrap.test.mjs tests/template-manifest.test.mjs tests/agent-permissions.test.mjs",
-    "plan": "node scripts/docs-sync.mjs --plan"
+    "test": "node --test scripts/check-secrets.test.mjs scripts/hooks.test.mjs scripts/docs-sync.artifacts.test.mjs scripts/docs-sync.canonical.test.mjs scripts/docs-sync.cierre.test.mjs scripts/docs-sync.core.test.mjs scripts/docs-sync.decide.test.mjs scripts/docs-sync.estado.test.mjs scripts/docs-sync.gate.test.mjs scripts/docs-sync.plan.test.mjs scripts/worktree-deps.test.mjs tests/bootstrap.test.mjs tests/template-manifest.test.mjs tests/agent-permissions.test.mjs",
+    "plan": "node scripts/docs-sync.mjs --plan",
+    "hooks": "node scripts/install-hooks.mjs"
   },
   "license": "MIT"
 }
