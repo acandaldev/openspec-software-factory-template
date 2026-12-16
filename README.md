@@ -100,10 +100,11 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 - Comandos del adaptador OpenCode: `/revisar`, `/coordinar`, `/curar`, `/openspec-review` y `/estado`.
 - `scripts/docs-sync.mjs`: genera `docs/index.md`, compacta `tasks.md`, archiva el detalle en `tasks-history.md`, corrige el avance de `MEMORY.md`, valida límites duros de tamaño/longitud de línea en `AGENTS.md` y `MEMORY.md`, y calcula `--plan` (incluyendo capa `test:` y bloques), `--estado`/`--siguiente`/`--decide` (con aislamiento por carril `--self`/`--all`/`--lane`, salida `--json`, cálculo determinista de lote/modelo/revisión y bloqueo por `Review-Causa` repetida) y `--cierre` desde la traza (respetando `docs.mainBranch`). Los dos índices compartidos solo se escriben en la rama principal al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe CI. La traza `comandos.md` registra también el autor de cada comando.
 - `scripts/worktree-deps.mjs`: gestiona la apertura (`open` con enlace `--strict`, rollback, auto-push seguro de `main` si solo contiene `openspec/changes/<cambio>/` y detección de colisiones de `Dominios`) y el cierre físico (`close`) de carriles de bloque (invocado por `/coordinar`, `/curar` y disponible también en CLI para mantenimiento manual), y enlaza/desenlaza `worktree.sharedDirs` por SHA-256 del lockfile limpiando `.codegraph/`.
-- `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos.
+- `scripts/check-secrets.mjs`: gate de credenciales y términos prohibidos; en un repo Git usa `git ls-files` (versionados y no ignorados) con fallback a recorrido para directorios sin Git.
+- `scripts/install-hooks.mjs` y `scripts/run-hook.mjs`: hooks opcionales de Git (`pre-commit` y `commit-msg`); no se instalan solos.
 - `bootstrap.mjs`: sustituye placeholders, escribe `harness.config.json` y valida el resultado.
 - `template.json`: manifiesto legible por máquina (versión, harness, repositorio, sitio, comandos y agentes). El sitio lo copia y comprueba que no diverge.
-- Tests de `docs-sync`, `worktree-deps`, `bootstrap`, del manifiesto y de permisos de agentes.
+- Tests de `docs-sync`, `worktree-deps`, `check-secrets`, hooks, `bootstrap`, del manifiesto y de permisos de agentes.
 - Workflow de CI para documentación, tests y secretos.
 - `docs/harness.md` como registro de refinamientos y `MEMORY.md` como memoria operativa.
 
@@ -117,7 +118,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 ## Límites conocidos
 
 - **OpenCode-only en la v0.1.** Cambiar de harness exige traducir `.opencode/`, `opencode.jsonc`, modelos y permisos.
-- **Sin hooks deterministas.** El template no instala guards que se ejecuten solos; las reglas viven en `AGENTS.md`, agentes y comandos, y en los gates de los scripts.
+- **Hooks opcionales, no instalados por defecto.** El template ofrece `npm run hooks` (`node scripts/install-hooks.mjs`) para instalar `pre-commit` y `commit-msg`; sin instalarlos, las reglas viven en `AGENTS.md`, agentes y comandos, y en los gates de los scripts.
 - **`/estado` depende de `gh` para PR y CI.** Sin `gh`, esas columnas muestran `?` o `—`; el resto de la tabla sigue siendo determinista. Lee ramas locales y las de `origin` conocidas del último `fetch` (usa `--fetch` si quieres refrescar `origin` antes), así que ve carriles de otros clones si están empujados. Cuando no hay filas reales no se dibuja tabla: la ficha de corrección o la explicación del contexto describen el estado, y `COMANDO: —` se justifica en `MOTIVO`. En la ficha humana `CORRECCIÓN` la rama identifica la ubicación del trabajo; la carpeta exacta está en `current.worktree` del `--json`. `OTROS CARRILES` es informativo (motivo incluido) y no recomienda ni ejecuta sus comandos ni consulta su CI. `--estado --json` conserva las claves anteriores y añade `engine` (`{ mode: "local" | "canonical", root }` con la ruta real del motor) y `warnings` (lista estable; vacía si no aplica), incluyendo la procedencia del `fetch`; la ficha humana y el JSON comparten los mismos hechos. La rama principal se toma de `docs.mainBranch` y no se hardcodea `main`. Una sesión ya abierta retiene las instrucciones viejas hasta recargar o entrar al contexto actualizado; las copias antiguas no aprenden el adaptador retroactivamente y no se parchean worktrees para ocultarlo. La invocación y sus límites están en [`.opencode/commands/estado.md`](.opencode/commands/estado.md) y [`AGENTS.md`](AGENTS.md).
 - **Multiusuario limitado.** Está pensado para 2–4 personas con cambios independientes y un dueño por bloque: no hay claims, asignación de usuarios ni merge queue, aunque `worktree-deps open` comprueba colisiones de `> Dominios:` contra carriles abiertos (locales o en `origin`) según `automation.domainCollision`. Los bloques de un mismo cambio son seriales; dos carriles que tocan los mismos ficheros chocan en el merge.
 - **Ficheros compartidos.** `docs/index.md` y `MEMORY.md` solo se escriben en la rama principal, automáticamente al cerrar/archivar el cambio (`/curar` y `/opsx-archive`); en carriles y en `--check` su desfase es solo aviso y no rompe el CI. Así se evitan choques entre PRs y pasos manuales tras cada bloque.
@@ -127,6 +128,7 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 ## Módulos opcionales
 
 - `codegraph`: índice local de código por MCP, **desactivado por defecto**. No es una dependencia del template ni de CI. Guía: `docs/codegraph.md`.
+- `hooks`: guards locales de Git, **desactivados hasta instalarlos**. `npm run hooks` instala `pre-commit` (ejecuta `check-secrets.mjs` y `docs-sync.mjs --check`) y `commit-msg` (comprueba los trailers `Brief-*`/`Review-*` cuando el mensaje los usa). Los shims POSIX delegan en `scripts/run-hook.mjs`; `node scripts/install-hooks.mjs --force` sobrescribe hooks ajenos y `--remove` retira solo los gestionados. Se pueden saltar con `git commit --no-verify`.
 
 ## Estructura
 
@@ -137,9 +139,11 @@ La v0.1 usa **OpenCode como implementación de referencia**. `.opencode/agents/`
 | `opencode.jsonc` | Configuración del adaptador OpenCode; `codegraph` queda desactivado por defecto. |
 | `.opencode/agents/` | Subagentes del adaptador OpenCode. |
 | `.opencode/commands/` | Comandos del adaptador OpenCode. |
-| `scripts/docs-sync.mjs` | Índices, memoria, compactación de tareas y plan ejecutable. |
+| `scripts/docs-sync.mjs` | CLI: índices, memoria, compactación de tareas, plan ejecutable, estado y decisión. |
+| `scripts/docs-sync-*.mjs` | Módulos internos del motor (`runtime`, `plan`, `git`, `state`, `log`, `decision`). |
 | `scripts/worktree-deps.mjs` | Enlace seguro de directorios compartidos en worktrees y limpieza al cerrar. |
 | `scripts/check-secrets.mjs` | Gate de secretos y términos prohibidos. |
+| `scripts/install-hooks.mjs`, `scripts/run-hook.mjs` | Instalador y lógica de hooks opcionales de Git. |
 | `docs/` | Operación y decisiones. Empieza por `docs/index.md`. |
 | `docs/codegraph.md` | Módulo opcional de exploración de código. |
 | `openspec/changes/` | Cambios activos. |
