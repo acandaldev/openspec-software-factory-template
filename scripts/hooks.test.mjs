@@ -146,6 +146,23 @@ test("check-range valida trailers en feat/fix y exige Brief-* fuera de openspec/
     const docs = check(docsRoot, "main..HEAD", "docs/guia");
     assert.equal(docs.status, 0, docs.stderr);
 
+    // docs(openspec): solo exime si no toca código fuera de openspec/.
+    const openspecRoot = await makeRepo("openspec-subject");
+    git(openspecRoot, ["switch", "-c", "feat/x-3"]);
+    await mkdir(path.join(openspecRoot, "openspec", "changes", "x"), { recursive: true });
+    await writeFile(path.join(openspecRoot, "openspec", "changes", "x", "tasks.md"), "# Tareas\n", "utf8");
+    git(openspecRoot, ["add", "."]);
+    commit(openspecRoot, "docs(openspec): aprueba x\n");
+    const onlySpec = check(openspecRoot, "main..HEAD", "feat/x-3");
+    assert.equal(onlySpec.status, 0, onlySpec.stderr);
+
+    await writeFile(path.join(openspecRoot, "src", "app.js"), "export const c = 3;\n", "utf8");
+    git(openspecRoot, ["add", "."]);
+    commit(openspecRoot, "docs(openspec): toca código\n");
+    const specAndCode = check(openspecRoot, "main..HEAD", "feat/x-3");
+    assert.notEqual(specAndCode.status, 0);
+    assert.match(specAndCode.stderr, /Brief-\* completo/);
+
     // Trailer fuera del último párrafo: falla aunque la rama no sea feat/fix.
     const malformedRoot = await makeRepo("malformed");
     git(malformedRoot, ["switch", "-c", "docs/mal"]);

@@ -216,7 +216,6 @@ function checkRange(args) {
       // (y Review-Causa en CAMBIOS NECESARIOS) por el asunto de revisión.
       continue;
     }
-    if (/^docs\(openspec\):/i.test(subject)) continue;
     const filesOut = gitText(cwd, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha]);
     const files = (filesOut ?? "")
       .split(/\r?\n/)
