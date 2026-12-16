@@ -67,6 +67,18 @@ test("la tabla de comandos vive en README.md", async () => {
   }
 });
 
+test("el gate de trailers vive en un workflow sin filtro paths y sin duplicarse en docs.yml", async () => {
+  const trailers = await readFile(path.join(ROOT, ".github/workflows/trailers.yml"), "utf8");
+  const docs = await readFile(path.join(ROOT, ".github/workflows/docs.yml"), "utf8");
+  assert.match(trailers, /pull_request:/);
+  assert.doesNotMatch(trailers, /paths:/);
+  assert.match(trailers, /fetch-depth: 0/);
+  assert.match(trailers, /startsWith\(github\.head_ref, 'feat\/'\)/);
+  assert.match(trailers, /startsWith\(github\.head_ref, 'fix\/'\)/);
+  assert.match(trailers, /check-range/);
+  assert.doesNotMatch(docs, /check-range/);
+});
+
 test("opencode.jsonc deja codegraph desactivado por defecto", async () => {
   const config = JSON.parse(await readFile(path.join(ROOT, "opencode.jsonc"), "utf8"));
   const server = config.mcp?.servers?.codegraph;

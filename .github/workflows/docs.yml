@@ -49,16 +49,10 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-
-      - name: Trailers en PR de código o fix
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/') || startsWith(github.head_ref, 'fix/'))
-        run: node scripts/run-hook.mjs check-range "origin/${{ github.base_ref }}..HEAD" --branch "${{ github.head_ref }}"
 
       # Falla si un .md de docs/ no tiene "type", si un "stale_after" venció,
       # si falta comandos.md o hay marcadores de mutación. El desfase de
